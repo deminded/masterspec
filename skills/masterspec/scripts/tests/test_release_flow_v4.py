@@ -1,0 +1,143 @@
+"""Real branches, dependency order and overlap handling across feature PRs."""
+
+from functools import partial
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+
+fixture_path = Path(__file__).with_name("test_workflow_v4.py")
+spec = importlib.util.spec_from_file_location("release_workflow_fixture", fixture_path)
+fixtures = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixtures)
+release = fixtures.flow.release
+
+
+class ReleaseFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.case = fixtures.WorkflowTest()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.root = self.case.root
+
+    def test_preserve_release_lineage_and_early_dirty_failure(self):
+        current = self.case.git("branch", "--show-current")
+        self.assertEqual(current, "feature/one/send")
+        with self.assertRaisesRegex(ValueError, "previous release branch"):
+            release.start(self.root, "illegal")
+        self.assertEqual(self.case.git("branch", "--show-current"), current)
+        self.case.git("switch", "release/one")
+        spec_doc = self.case.specs / fixtures.TARGET
+        spec_doc.write_text("Uncommitted normative change", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Commit or resolve"):
+            release.start(self.root, "two")
+        self.assertEqual(self.case.git("branch", "--show-current"), "release/one")
+        self.assertEqual(spec_doc.read_text(encoding="utf-8"), "Uncommitted normative change")
+
+    def test_recover_start_interrupted_between_branch_switch_and_registry_write(self):
+        self.case.git("switch", "release/one")
+        sha = self.case.git("rev-parse", "HEAD")
+        put = release.kernel().write_json
+        def stop_at_registry(path, data):
+            if path.name == ".mspx-release.json":
+                raise OSError("interrupted after switch")
+            put(path, data)
+        with patch.object(release.kernel(), "write_json", side_effect=stop_at_registry):
+            with self.assertRaisesRegex(OSError, "interrupted after switch"):
+                release.start(self.root, "two")
+        self.assertEqual(self.case.git("branch", "--show-current"), "release/two")
+        result = release.start(self.root, "two")
+        self.assertEqual(result["base_commit"], sha)
+        self.assertEqual(self.case.git("rev-parse", "release/one"), sha)
+        self.assertEqual(release.registry(self.root)["previous_release"], "one")
+        with self.assertRaisesRegex(ValueError, "Commit or resolve"):
+            release.feature(self.root, "new-work")
+        self.case.commit("Initialize release/two")
+        self.assertEqual(release.feature(self.root, "new-work")["pr_base"], "release/two")
+
+    def test_conflicting_feature_prs_need_order_and_resolution(self):
+        c = self.case
+        original_cli = c.cli
+        c.staged()
+        c.planned()
+        c.commit("Feature send ready for PR")
+        c.git("switch", "release/one")
+        release.feature(self.root, "other")
+        c.change = c.changes / "other"
+        c.cli = partial(original_cli, name="other")
+        c.staged()
+        c.planned()
+        c.commit("Feature other ready for PR")
+        with self.assertRaisesRegex(ValueError, "release branch"):
+            release.plan_release(self.root, ["other"], [], [])
+        c.git("switch", "release/one")
+        for name in ("send", "other"):
+            c.git("merge", "--no-ff", "feature/one/" + name, "-m", "Merge reviewed " + name)
+        # Even a committed change on an unrelated normative path is premature.
+        unexpected = c.specs / "unexpected.md"
+        c.write(unexpected, "Published in a feature before the release sync")
+        c.commit("Accidentally include normative changes")
+        with self.assertRaisesRegex(ValueError, "release baseline"):
+            release.plan_release(self.root, ["send", "other"], [], [])
+        unexpected.unlink()
+        c.commit("Restore normative baseline")
+        for order, dep, resolutions, expected in [
+                (["send"], [], [], "exactly once"),
+                (["send","other"], ["send:other"], [], "conflicts with"),
+                (["send","other"], ["other:send"], [], "conflict decisions")]:
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
+                release.plan_release(self.root, order, dep, resolutions)
+        record = release.plan_release(self.root, ["send","other"], ["other:send"],
+                                      [fixtures.TARGET + "=Preserve delivery and validation"])
+        self.assertEqual(record["overlaps"], {fixtures.TARGET: ["send","other"]})
+        self.assertEqual(record["dependencies"], [["other", "send"]])
+        self.assertFalse(release.context(self.root, "other", release.changes(self.root)["other"])["plan_ready"])
+        c.commit("Integration plan")
+        self.assertEqual(c.cli("status")["next"], "wait-sync")
+        self.assertEqual(original_cli("status", name="send")["next"], "sync")
+        proposal = (c.change / "proposal.md").read_bytes()
+        c.write(c.change / "proposal.md", "A different proposal")
+        self.assertFalse(release.context(self.root, "other", release.changes(self.root)["other"])["plan_ready"])
+        (c.change / "proposal.md").write_bytes(proposal)
+
+        def publish(name, text):
+            c.cli = partial(original_cli, name=name)
+            c.change = c.changes / name
+            c.cli("gate", "sync")
+            target = c.specs / fixtures.TARGET
+            before = fixtures.flow.file_hash(target)
+            c.write(target, fixtures.ORIGINAL.replace("# Send", text))
+            c.write(c.change / "apply-transaction.json", json.dumps({
+                "baseline_sha": c.git("rev-parse", "HEAD"),
+                "targets": [{"path": fixtures.TARGET, "before_sha256": before,
+                             "after_sha256": fixtures.flow.file_hash(target)}]}))
+            c.write(c.change / "apply-report.md", "Published\ncertification: pending")
+            c.cli("record", "sync")
+            c.commit("Publish " + name)
+
+        publish("send", "# Sent")
+        self.assertEqual(c.cli("status")["next"], "wait-release-sync")
+        c.cli = partial(original_cli, name="other")
+        c.change = c.changes / "other"
+        self.assertEqual(c.cli("status")["next"], "review")
+        c.approved()
+        c.cli("record", "tasks")
+        c.commit("Review other against the published send specification")
+        publish("other", "# Sent with validation")
+        for name in ("send", "other"):
+            c.cli = partial(original_cli, name=name)
+            c.change = c.changes / name
+            c.verified()
+            self.assertEqual(c.certified()["next"], "release-complete")
+            c.commit("Certify " + name)
+        previous = c.git("rev-parse", "HEAD")
+        successor = release.start(self.root, "two")
+        self.assertEqual(len(successor["archived"]), 2)
+        self.assertEqual(c.git("rev-parse", "release/one"), previous)
+        self.assertFalse(release.changes(self.root))
+
+
+if __name__ == "__main__":
+    unittest.main()

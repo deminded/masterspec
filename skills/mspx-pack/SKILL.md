@@ -85,7 +85,7 @@ allowed-tools:
 
 ## Селекторы applies_to (словарь)
 И-логика внутри правила (все ключи должны совпасть). Значения — из мета-модели kernel:
-- `operation`: `intake | derive | gen | evolve | verify | testgen`
+- `operation`: `intake | derive | gen | evolve | verify | testgen`. Это значения селектора данных. `evolve` выбирает `/mspx-propose`, `verify` выбирает вычитку документов `/mspx-review`. Эти правила не применяются автоматически к проверке фактического кода командой `/mspx-verify`.
 - `layer`: `req | spec | code`
 - `element_type`: `fn | nfr | cdm` (req) · `cmp | scn | api | data | alg` (spec) ·
   `cmap | trace | dmap` (code) — актуальный список в `../masterspec/meta_model.md`;

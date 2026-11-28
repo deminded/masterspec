@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Create bounded prepare workspaces and project canonical drafts into copies.
 
-This is not apply-change: it never writes the factory, promotes status, updates
-dates, rebuilds the index, or certifies a change. Semantic blockers remain open.
-Existing destination metadata is parsed with the kernel dependency PyYAML.
-The returned write roots are an agent
-contract, not an operating-system sandbox for unrelated commands.
+This prepares a native import without writing the factory, promoting status, updating
+dates, rebuilding the index, or certifying a change. Semantic blockers remain open.
+The destination belongs to an active release feature. Returned write roots bound
+agent output; the helper validates every path it reads or writes.
 """
 from __future__ import annotations
 
@@ -18,13 +17,14 @@ import sys
 import uuid
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "masterspec/scripts"))
+import release_flow
 import check_import
 from openspec_inventory import check_saved, digest, inventory, safe_path, visible_lines
 
 
 SCOPE = check_import.SCOPE
 require = SCOPE.require
-IMPORT_METADATA = "schema: masterspec-v4\nmspx_route: spec-only\n"
 LIMITATIONS = ["not-production-apply", "no-approval-or-certification",
                "status-and-dates-unchanged", "index-is-baseline-copy",
                "code-native-specs-and-other-changes-excluded"]
@@ -109,6 +109,22 @@ def same_origin(work: Path, identity: dict) -> bool:
     return matching
 
 
+def require_feature(change: Path, factory: Path) -> None:
+    metadata = safe_path(change / ".openspec.yaml")
+    require(metadata.is_file(), "no matching registered destination; open a spec-only feature with /mspx-new first")
+    import yaml
+    try:
+        values = yaml.safe_load(regular(metadata).read_text(encoding="utf-8-sig"))
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid destination metadata") from exc
+    require(isinstance(values, dict) and values.get("schema") == "masterspec-v4" and
+            values.get("mspx_route") == "spec-only", "destination has foreign schema or route")
+    context = release_flow.context(factory.parents[1], change.name, values)
+    require(context["role"] == "feature" and values.get("mspx_release") == context["release"]
+            and values.get("mspx_feature_branch") == context["feature_branch"],
+            "run prepare on this package's registered feature branch")
+
+
 def init_workspace(change: Path, factory: Path, source: Path, specs: Path,
                    run: str | None = None) -> dict:
     identity = roots(change, factory, source, specs)
@@ -120,28 +136,18 @@ def init_workspace(change: Path, factory: Path, source: Path, specs: Path,
     SCOPE.relative_path(run)
     workspace = safe_path(change / ".work" / run)
     require(not workspace.exists(), f"workspace already exists: {workspace}")
-    metadata = safe_path(change / ".openspec.yaml")
-    if metadata.exists():
-        import yaml
-        try:
-            values = yaml.safe_load(regular(metadata).read_text(encoding="utf-8-sig"))
-        except yaml.YAMLError as exc:
-            raise ValueError("invalid destination metadata") from exc
-        require(isinstance(values, dict) and values.get("schema") == "masterspec-v4" and
-                values.get("mspx_route") == "spec-only", "destination has foreign schema or route")
-    if change.exists():
-        require(change.is_dir(), "destination must be a directory")
-        if any(change.iterdir()):
-            matching = False
-            work = safe_path(change / ".work")
-            if work.exists():
-                require(work.is_dir(), ".work must be a directory")
-                matching = same_origin(work, identity)
-            snapshot = safe_path(change / "source-inventory.json")
-            if snapshot.exists() and metadata.exists() and not matching:
-                check_saved(regular(snapshot), inventory(Path(identity["source"]), Path(identity["specs"])))
-                matching = True
-            require(matching, "occupied destination has no matching workspace or source inventory")
+    require_feature(change, Path(identity["factory"]))
+    if any(entry.name not in {".openspec.yaml", ".mspx.lock"} for entry in change.iterdir()):
+        matching = False
+        work = safe_path(change / ".work")
+        if work.exists():
+            require(work.is_dir(), ".work must be a directory")
+            matching = same_origin(work, identity)
+        snapshot = safe_path(change / "source-inventory.json")
+        if snapshot.exists() and not matching:
+            check_saved(regular(snapshot), inventory(Path(identity["source"]), Path(identity["specs"])))
+            matching = True
+        require(matching, "occupied destination has no matching workspace or source inventory")
     document = {"schema_version": 1, "kind": "openspec-prepare", "run": run,
                 "paths": identity, "work_root": str(workspace), "write_roots": [str(workspace)],
                 "limitations": LIMITATIONS}
@@ -152,7 +158,7 @@ def init_workspace(change: Path, factory: Path, source: Path, specs: Path,
         work.mkdir(parents=True, exist_ok=False)
     else:
         require(same_origin(work, identity) or
-                (metadata.exists() and (change / "source-inventory.json").is_file()),
+                (change / "source-inventory.json").is_file(),
                 "occupied workspace has no completed origin record")
     workspace.mkdir(parents=True, exist_ok=False)
     (workspace / "logs").mkdir()
@@ -160,9 +166,6 @@ def init_workspace(change: Path, factory: Path, source: Path, specs: Path,
     with manifest.open("x", encoding="utf-8", newline="\n") as stream:
         json.dump(document, stream, ensure_ascii=False, indent=2)
         stream.write("\n")
-    if not metadata.exists():
-        with metadata.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write(IMPORT_METADATA)
     return {"result": "workspace-created", "workspace": str(manifest), **document}
 
 
@@ -376,6 +379,7 @@ def project_plan(change: Path, factory: Path, baseline: dict[str, bytes]) -> dic
 
 def project_workspace(manifest: Path) -> dict:
     _, workspace, paths = validate_workspace(manifest)
+    require_feature(paths["change"], paths["factory"])
     for name in ("baseline", "after", "projection.json"):
         require(not safe_path(workspace / name).exists(), f"projection output already exists: {name}")
     baseline = spec_slice(paths["factory"])

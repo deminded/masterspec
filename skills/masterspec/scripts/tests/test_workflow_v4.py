@@ -28,28 +28,57 @@ flow = module("masterspec_v4_workflow", SCRIPT)
 telemetry = module("workflow_telemetry_fixture", Path(__file__).with_name("test_check_verify_report.py"))
 
 
+TARGET = "01-requirements/02-functions/fn-send.md"
+ORIGINAL = ("---\ntype: function\nslug: fn-send\ncriticality: low\n---\n# Send\n"
+            "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n")
+
+
 class WorkflowTest(unittest.TestCase):
     def setUp(self):
+        self.fixture()
+
+    def fixture(self, nested=False):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name) / "project"
+        repository = Path(temp.name) / "project"
+        self.root = repository / "tenant" if nested else repository
         self.specs = self.root / "openspec" / "specs"
         self.changes = self.specs.parent / "changes"
         self.change = self.changes / "send"
         self.changes.mkdir(parents=True)
         self.specs.mkdir()
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
         self.write(self.specs.parent / "config.yml", "schema: masterspec-v4\n")
         self.write(self.specs.parent / "schemas" / "masterspec-v4" / "schema.yaml", "name: masterspec-v4\n")
+        self.write(self.specs / TARGET, ORIGINAL)
+        passport = self.specs / "01-requirements/01-system/as-demo.md"
+        self.write(passport, "---\ntype: passport-as\nslug: as-demo\n---\n# System\n")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "core.autocrlf", "false")
+        self.commit("baseline")
+        flow.release.start(self.root, "one")
+        self.commit("release")
+        flow.release.feature(self.root, "send")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.root), *args], stderr=subprocess.DEVNULL,
+                                       text=True, encoding="utf-8").strip()
+
+    def commit(self, message):
+        self.git("add", "-A", "--", ".", ":(exclude)**/.mspx.lock", ":(exclude)**/.mspx-sync.lock")
+        self.git("commit", "--allow-empty", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
 
     def write(self, path, content):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
 
-    def cli(self, verb, *args, ok=True, name="send"):
+    def cli(self, verb, *args, ok=True, name=None):
         out, err = StringIO(), StringIO()
         with redirect_stderr(err), redirect_stdout(out):
-            code = flow.main(["--root", str(self.root), verb, name, *args])
+            code = flow.main(["--root", str(self.root), verb, name or self.change.name, *args])
         self.assertEqual(code, 0 if ok else 1, err.getvalue() + out.getvalue())
         return json.loads(out.getvalue() if ok else err.getvalue())
 
@@ -57,14 +86,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.cli("new", "--route", route, *args)["next"], "proposal")
         self.write(self.change / "proposal.md", "# Why\nDeliver messages.\n")
         self.assertEqual(self.cli("status")["next"], "change")
-        target = "01-requirements/02-functions/fn-send.md"
-        self.write(self.specs / target, "---\ntype: function\nslug: fn-send\n---\n# Send\n")
-        subprocess.run(["git", "-C", str(self.root), "add", "openspec/specs"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
-                        "commit", "-qm", "Baseline"], check=True)
-        self.baseline = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
-        self.write(self.change / "change.md", f"""# Change: send
-> **Статус**: На согласовании
+        target = TARGET
+        self.write(self.change / "change.md", f"""# Change: {self.change.name}
+> **Статус**: Черновик
 > **Область**: spec-only
 ## 2. Затронутые артефакты
 ### 2.1. MODIFIED
@@ -106,49 +130,86 @@ class WorkflowTest(unittest.TestCase):
         lines[1] = "> **Статус**: " + status
         self.write(path, "\n".join(lines) + "\n")
 
-    def test_spec_only_review_approval_sync_and_partial_recertification(self):
-        self.staged()
-        self.cli("gate", "sync", ok=False)
-        self.cli("record", "review", ok=False)
-        self.assertEqual(self.approved()["next"], "sync")
-        self.cli("gate", "apply", ok=False)
+    def planned(self, route="spec-only"):
+        state = self.approved()
+        if route == "implementation":
+            self.assertEqual(state["next"], "design")
+            self.write(self.change / "design.md", "Design")
+            self.cli("record", "design")
+        self.write(self.change / "tasks.md", "## 1. Plan\n- [ ] Delivery\n")
+        self.assertEqual(self.cli("record", "tasks")["next"], "feature-pr")
+
+    def integrate(self):
+        self.commit("feature plan")
+        self.git("switch", "release/one")
+        self.git("merge", "--no-ff", "feature/one/send", "-m", "Integrate reviewed feature")
+        self.assertEqual(self.cli("status")["next"], "release-plan")
+        flow.release.plan_release(self.root, ["send"], [], [])
+        self.cli("gate", "sync", ok=False)  # uncommitted integration plan
+        self.baseline = self.commit("order changes")
+        self.assertEqual(self.cli("status")["next"], "sync")
+
+    def publish(self, check_stray=False, expected="commit-sync", result="# Sent"):
         self.cli("gate", "sync")
         self.assertEqual(self.cli("status")["next"], "recover-sync")
         self.cli("gate", "sync", ok=False)
-        fn = "01-requirements/02-functions/fn-send.md"
-        old = hashlib.sha256((self.specs / fn).read_bytes()).hexdigest()
-        self.write(self.specs / fn, "---\ntype: function\nslug: fn-send\n---\n# Sent\n")
-        new = hashlib.sha256((self.specs / fn).read_bytes()).hexdigest()
-        self.write(self.specs / "00-masterspec-index.md", "Index after sync")
-        self.cli("abort-sync", ok=False)
-        self.write(self.change / "apply-report.md", "Applied the revised requirement\ncertification: partial")
-        journal = {"baseline_sha": self.baseline, "targets": [
-            {"path": fn, "before_sha256": old, "after_sha256": new},
-            {"path": "00-masterspec-index.md", "before_sha256": None,
-             "after_sha256": hashlib.sha256((self.specs / "00-masterspec-index.md").read_bytes()).hexdigest()}]}
+        target = self.specs / TARGET
+        old = flow.file_hash(target)
+        self.write(target, ORIGINAL.replace("# Send", result))
+        self.write(self.change / "apply-report.md", "Applied delivery\ncertification: pending")
+        journal = {"baseline_sha": self.git("rev-parse", "HEAD"), "targets": [
+            {"path": TARGET, "before_sha256": old, "after_sha256": flow.file_hash(target)}]}
         self.write(self.change / "apply-transaction.json", json.dumps(journal))
-        self.set_status("Применено, не сертифицировано")
-        stray = self.specs / "01-requirements" / "extra.md"
-        self.write(stray, "Unexpected side effect")
-        self.assertIn("Unjournaled", self.cli("record", "sync", "--verdict", "partial", ok=False)["error"])
-        stray.unlink()
-        self.assertEqual(self.cli("record", "sync", "--verdict", "partial")["next"], "certify")
-        self.cli("gate", "archive", ok=False)
+        self.write(self.specs / ".work" / "run" / "report.txt", "scratch does not publish")
+        if check_stray:
+            stray = self.specs / "01-requirements/extra.md"
+            self.write(stray, "stray")
+            self.assertIn("Unjournaled", self.cli("record", "sync", ok=False)["error"])
+            self.cli("abort-sync", ok=False)
+            stray.unlink()
+        self.assertEqual(self.cli("record", "sync")["next"], expected)
+        self.cli("gate", "verify", ok=False)
+        shutil.rmtree(self.specs / ".work")
+        self.commit("publish change")
+
+    def verified(self, verdict="na"):
+        self.cli("begin", "verify")
+        word = {"na": "N/A", "pass": "PASS", "fail": "FAIL"}[verdict]
+        self.write(self.change / "implementation-verification.md", f"EVIDENCE: Documented observation\nVERDICT: {word}\n")
+        return self.cli("record", "verify", "--verdict", verdict)
+
+    def certified(self, partial=False):
         self.cli("gate", "certify")
-        self.set_status("Реализовано")
-        self.cli("record", "sync", ok=False)
-        self.write(self.change / "apply-report.md", "Applied the revised requirement\ncertification: full")
-        self.assertEqual(self.cli("record", "sync")["next"], "archive")
-        self.write(self.specs / "00-masterspec-index.md", "Another change regenerated the shared index")
-        self.write(self.specs / "01-requirements" / "other.md", "Independent change")
-        self.cli("gate", "archive")
-        self.write(self.specs / fn, "Someone edited this specific target")
+        label = "partial" if partial else "full"
+        self.write(self.change / "certification-report.md", f"EVIDENCE: Recorded checks\ncertification: {label}\n")
+        return self.cli("record", "certify", "--verdict", "partial" if partial else "pass")
+
+    def test_full_release_and_partial_recertification(self):
+        self.staged()
+        self.assertEqual(self.cli("status")["status"], "Черновик")
+        self.planned()
+        self.assertEqual(self.cli("status")["status"], "Согласовано")
+        for action in ["sync","apply","verify","archive"]:
+            self.cli("gate", action, ok=False)
+        self.integrate()
+        self.publish(check_stray=True)
+        self.assertEqual(self.verified()["next"], "certify")
+        self.assertEqual(self.certified(True)["next"], "certify")
         self.cli("gate", "archive", ok=False)
-        self.set_status("Черновик")
+        self.assertEqual(self.certified()["next"], "release-complete")
         self.cli("gate", "archive", ok=False)
+        self.commit("certify")
+        before = self.git("rev-parse", "release/one")
+        flow.release.start(self.root, "two")
+        self.assertEqual(self.git("rev-parse", "release/one"), before)
+        self.assertFalse(self.change.is_dir())
+        self.assertEqual(len(list((self.changes / "archive").glob("*-send"))), 1)
+        self.assertIn("Реализовано", self.git("show", "release/one:openspec/changes/send/change.md"))
 
     def test_changed_review_inputs_and_contradictory_verdict(self):
         self.staged()
+        change = self.change / "change.md"
+        change.write_bytes(b"\xef\xbb\xbf" + "---\nstatus: Черновик\n---\n".encode() + change.read_bytes())
         self.cli("begin", "review")
         self.write_review()
         self.write(self.change / "proposal.md", "Updated intent")
@@ -157,57 +218,170 @@ class WorkflowTest(unittest.TestCase):
         self.write_review("yes\n- cascade_ready: no")
         self.cli("record", "review", ok=False)
         self.write_review("no")
-        self.assertEqual(self.cli("record", "review", "--verdict", "fail")["checks"]["review"], "fail")
+        self.assertEqual(self.cli("record", "review", "--verdict", "fail")["status"], "Заблокировано")
         self.approved()
-        self.write(self.specs / "00-masterspec-index.md", "Index changed concurrently")
-        status = self.cli("status")
-        self.assertEqual(status["checks"]["approval"], "stale")
-        self.assertEqual(status["approval_basis"], "Owner confirmed delivery")
-        self.assertEqual(status["next"], "review")
+        self.write(self.specs / "00-masterspec-index.md", "Independent reindex")
+        self.assertEqual(self.cli("status")["checks"]["approval"], "pass")
+        self.write(self.specs / TARGET, ORIGINAL + "changed normative contract")
+        state = self.cli("status")
+        self.assertEqual(state["checks"]["approval"], "stale")
+        self.assertEqual(state["next"], "review")
 
-    def test_external_code_change_invalidates_verify_and_reopens_gate(self):
+    def test_external_code_fingerprint_and_reconciliation(self):
         repo = self.root.parent / "service"
         repo.mkdir()
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         self.write(repo / "main.txt", "first")
         self.staged("implementation", "--code-root", str(repo))
-        self.assertEqual(self.approved()["code_roots"], ["../service"])
-        self.write(self.change / "design.md", "Design for service")
-        self.assertEqual(self.cli("record", "design")["next"], "tasks")
-        tasks = "## 1. Service\n- [ ] Delivery\n## Проверка\nAccept a message\n"
-        self.write(self.change / "tasks.md", tasks)
-        self.assertEqual(self.cli("record", "tasks")["next"], "apply")
+        self.planned("implementation")
+        self.integrate()
+        self.publish()
+        self.assertEqual(self.cli("status")["next"], "apply")
         self.cli("gate", "apply")
         self.cli("begin", "verify", ok=False)
-        self.write(self.change / "tasks.md", tasks.replace("[ ]", "[x]"))
+        self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery\n")
         self.cli("begin", "verify")
-        self.write(self.change / "implementation-verification.md", "EVIDENCE: Test message accepted\nVERDICT: PASS")
-        self.write(repo / "main.txt", "changed while verifying")
-        self.cli("record", "verify", ok=False)
-        self.cli("begin", "verify")
-        self.assertEqual(self.cli("record", "verify")["next"], "sync")
-        self.write(repo / "new-file.txt", "Additional source")
-        self.cli("gate", "sync", ok=False)
+        self.write(self.change / "implementation-verification.md", "EVIDENCE: no\nVERDICT: N/A")
+        self.assertIn("reconciliation applies", self.cli("record", "verify", "--verdict", "na", ok=False)["error"])
+        self.write(self.change / "implementation-verification.md", "EVIDENCE: Tested\nVERDICT: PASS")
+        self.write(repo / "result.log", "untracked output")
+        self.assertIn("untracked-files", self.cli("record", "verify", ok=False)["error"])
+        (repo / "result.log").unlink()
+        self.assertEqual(self.cli("record", "verify")["next"], "certify")
+        self.cli("gate", "certify")
+        self.write(self.change / "certification-report.md", "certification: full\nEVIDENCE: checks\n")
+        self.assertIn("Commit the verified source", self.cli("record", "certify", ok=False)["error"])
+        subprocess.run(["git", "-C", str(repo), "add", "main.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "verified service"], check=True)
+        tip = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        status = self.certified()
+        self.assertEqual(status["next"], "release-complete")
+        self.assertEqual(status["certified_revisions"][0]["commit"], tip)
+        self.commit("certify external implementation")
+        self.write(repo / "main.txt", "new development")
+        subprocess.run(["git", "-C", str(repo), "add", "main.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "unreleased service revision"], check=True)
         self.assertEqual(self.cli("status")["next"], "verify")
-        self.write(self.change / "tasks.md", tasks.replace("[ ]", "[x]").replace("a message", "two messages"))
-        self.assertEqual(self.cli("status")["next"], "tasks")
+        self.cli("gate", "archive", ok=False)
+        flow.release.start(self.root, "two")
+        archived = next((self.changes / "archive").glob("*-send"))
+        receipt = json.loads((archived / ".mspx-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt["certify"]["code_revisions"][0]["commit"], tip)
+
+    def test_nested_project_default_code_root_excludes_planning_tree(self):
+        self.fixture(nested=True)
+        root = self.root.parent
+        self.write(root / "service.py", "revision = 1\n")
+        self.git("add", "../service.py")
+        self.commit("monorepo")
+        self.staged("implementation")
+        self.assertEqual(self.cli("status")["code_roots"], [".."])
+        self.planned("implementation")
+        self.integrate()
+        self.publish()
+        self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery\n")
+        self.cli("begin", "verify")
+        self.write(self.change / "implementation-verification.md", "EVIDENCE: observed\nVERDICT: PASS")
+        self.write(self.changes / ".scratch.txt", "unrelated planning data")
+        self.assertEqual(self.cli("record", "verify")["next"], "certify")
+        (self.changes / ".scratch.txt").unlink()
+        self.certified()
+        self.commit("certify local code")
+        self.write(root / "service.py", "revision = 2\n")
+        self.git("add", "../service.py")
+        self.commit("unreviewed local change")
+        self.assertEqual(self.cli("status")["next"], "verify")
+        with self.assertRaisesRegex(ValueError, "certif"):
+            flow.release.start(self.root, "two")
+
+    def test_two_merged_features_share_target_and_archive_together_in_successor(self):
+        self.staged()
+        self.planned()
+        self.commit("prepare first")
+        self.git("switch", "release/one")
+        flow.release.feature(self.root, "second")
+        self.change = self.changes / "second"
+        self.staged()
+        self.planned()
+        self.commit("prepare second")
+        self.git("switch", "release/one")
+        for name in ["send", "second"]:
+            self.git("merge", "--no-ff", "feature/one/" + name, "-m", "Integrate " + name)
+        order = ["send", "second"]
+        with self.assertRaisesRegex(ValueError, "conflict"):
+            flow.release.plan_release(self.root, order, ["second:send"], [])
+        flow.release.plan_release(self.root, order, ["second:send"], [TARGET+"=Reconcile the second wording after the first"])
+        self.commit("record order and resolution")
+        self.assertEqual(self.cli("status")["next"], "wait-sync")
+        self.change = self.changes / "send"
+        self.publish(expected="wait-release-sync")
+        self.change = self.changes / "second"
+        self.assertEqual(self.cli("status")["next"], "review")
+        self.approved()
+        self.cli("record", "tasks")
+        self.publish(result="# Confirmed")
+        for name in order:
+            self.change = self.changes / name
+            self.assertEqual(self.cli("status")["next"], "verify")
+            self.verified()
+            self.assertEqual(self.certified()["next"], "release-complete")
+            self.cli("gate", "archive", ok=False)
+        self.commit("certify both")
+        published = self.git("rev-parse", "release/one")
+        flow.release.start(self.root, "two")
+        self.assertEqual(self.git("rev-parse", "release/one"), published)
+        for name in order:
+            self.assertFalse((self.changes/name).exists())
+            self.assertTrue(any((self.changes/"archive").glob("*-"+name)))
+            self.assertIn("Реализовано", self.git("show", f"release/one:openspec/changes/{name}/change.md"))
+
+    def test_stamp_allows_only_certificate_metadata_of_a_declared_passport(self):
+        self.staged()
+        name = "01-requirements/01-system/as-demo.md"
+        target = self.specs / name
+        canon = self.change / "change.md"
+        content = canon.read_text(encoding="utf-8").replace(TARGET, name)
+        self.write(canon, content.replace("| function | fn-send |", "| passport-as | as-demo |"))
+        self.planned()
+        self.integrate()
+        self.cli("gate", "sync")
+        old = flow.file_hash(target)
+        self.write(target, target.read_text(encoding="utf-8").replace("# System", "# Delivery system"))
+        self.write(self.change / "apply-report.md", "certification: pending")
+        self.write(self.change / "apply-transaction.json", json.dumps({"baseline_sha": self.baseline,
+            "targets":[{"path":name, "before_sha256":old, "after_sha256":flow.file_hash(target)}]}))
+        self.cli("record", "sync")
+        self.commit("sync passport")
+        self.verified()
+        self.certified()
+        stamped = target.read_text(encoding="utf-8").replace("slug: as-demo", 'slug: as-demo\nmeta_model_version: "3.0"\nupdated: 2026-11-28')
+        self.write(target, stamped)
+        self.commit("stamp certified release")
+        self.assertEqual(self.cli("status")["next"], "release-complete")
+        self.write(target, stamped.replace("3.0", "8.0"))
+        self.assertEqual(self.cli("status")["next"], "inspect-sync")
+        self.write(target, stamped.replace("# Delivery system", "# Different meaning"))
+        self.assertEqual(self.cli("status")["next"], "inspect-sync")
 
     def test_repeated_new_conflicts_and_legacy(self):
         self.cli("new")
-        state = self.cli("new")
-        self.assertEqual(state["next"], "proposal")
+        self.assertEqual(self.cli("new")["next"], "proposal")
         self.cli("new", "--route", "implementation", ok=False)
-        self.write(self.change / ".openspec.yaml", "schema: spec-driven\n")
+        self.write(self.change / ".openspec.yaml", "schema: masterspec-v4\n")
         self.assertEqual(self.cli("status")["next"], "use-original-version")
         self.cli("begin", "review", ok=False)
-        self.assertFalse((self.change / ".mspx.lock").exists())
+        self.write(self.change / ".openspec.yaml", "schema: spec-driven\n")
+        self.assertEqual(self.cli("status")["next"], "use-original-version")
         for name in ("../outside", "archive", "CON", "lpt1", "a\\b", "a:b"):
             with self.subTest(name=name):
                 self.cli("new", name=name, ok=False)
 
-    def test_gate_abort_without_target_writes_and_stale_new_inputs(self):
+    def test_abort_pending_sync_and_stale_new_inputs(self):
         self.staged()
-        self.approved()
+        self.planned()
+        self.integrate()
         self.cli("gate", "sync")
         self.assertEqual(self.cli("abort-sync")["next"], "sync")
         self.cli("gate", "sync")
@@ -215,14 +389,23 @@ class WorkflowTest(unittest.TestCase):
         self.cli("record", "sync", ok=False)
         self.assertEqual(self.cli("abort-sync")["next"], "review")
 
-    def test_parallel_changes_reserve_one_sync_at_a_time(self):
+    def test_partial_cannot_be_upgraded_with_detector_failures(self):
         self.staged()
-        self.approved()
-        shutil.copytree(self.change, self.changes / "other")
+        self.planned()
+        self.integrate()
         self.cli("gate", "sync")
-        self.assertIn("Unfinished sync", self.cli("gate", "sync", name="other", ok=False)["error"])
-        self.cli("abort-sync")
-        self.cli("gate", "sync", name="other")
+        target = self.specs / TARGET
+        old = flow.file_hash(target)
+        self.write(target, "---\ntype: function\nslug: fn-send\n---\n# Broken requirement\n")
+        self.write(self.change / "apply-report.md", "certification: pending")
+        self.write(self.change / "apply-transaction.json", json.dumps({"baseline_sha":self.baseline,
+            "targets":[{"path":TARGET,"before_sha256":old,"after_sha256":flow.file_hash(target)}]}))
+        self.cli("record", "sync")
+        self.commit("publish")
+        self.verified()
+        self.cli("gate", "certify")
+        self.write(self.change / "certification-report.md","certification: full\nEVIDENCE: assertion\n")
+        self.assertIn("BLOCKER", self.cli("record","certify", ok=False)["error"])
 
     def test_redirected_change_is_rejected(self):
         target = self.root.parent / "other"

@@ -201,7 +201,7 @@ class OpenspecLayoutAcceptance(ProjectCase):
             (change / path).write_text("# Example", encoding="utf-8")
         states = {a["id"]: a["status"] for a in native("status")["artifacts"]}
         self.assertEqual(states, {"proposal": "done", "change": "done", "review": "done",
-                                  "design": "ready", "tasks": "blocked"})
+                                  "design": "ready", "tasks": "ready"})
         instructions = native("instructions", "design")
         self.assertEqual(instructions["outputPath"], "design.md")
         self.assertIn("/mspx-continue", instructions["template"])

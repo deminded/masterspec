@@ -27,7 +27,8 @@ guardrail_packs:
 ## Резолв и применение
 Перед операцией скилл собирает активный набор: фильтр `applies_to` по контексту (operation, layer, element_type, input_type, boundary, tags; И-логика внутри правила). `boundary` (`../boundary-registry.md`) резолвит security-правила по уровню границы `api` — так профиль безопасности per-boundary приходит нормой-пакетом, не зашит в kernel. Применение:
 - генерация: conformance-пункты активных правил входят в приёмочные критерии элемента (`patterns/generation-loop.md`);
-- verify: чек-листы активных правил = дополнительные оси (пометка происхождения: `guardrail:<pack>/<rule-id>`);
+- `operation: evolve` выбирает правила для `/mspx-propose`;
+- `operation: verify` выбирает правила для `/mspx-review` (вычитка документов). У проверки реализации `/mspx-verify` отдельные критерии change. Для вычитки чек-листы активных правил = дополнительные оси (пометка происхождения: `guardrail:<pack>/<rule-id>`);
 - testgen: только правила, где `testgen` ЯВНО есть в `applies_to.operation` (исключение из «без ключа — ко всем»): нормы к самим автотестам; все пункты — кодеру, `[llm]` — слепому верификатору, `[machine]` — детерминированному гейту; нормы к артефактам спеки testgen не применяет (`../../../mspx-testgen/SKILL.md`);
 - intake: чек-листы достаточности входящих (`patterns/intake-gate.md`).
 

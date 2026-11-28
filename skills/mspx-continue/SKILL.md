@@ -4,20 +4,23 @@ description: Продолжить активный change на один шаг �
 argument-hint: "[<change>]"
 ---
 
-# /mspx-continue
+# Один следующий шаг
 
-Примени правила выбора change из `mspx-status`, запусти `python <kernel>/scripts/workflow.py --root <project> status <change>`. Если нужны инструкции артефакта из проектной схемы, получи их через `openspec instructions <artifact-id> --change <change> --json` в корне проекта. Порядок из `next` учитывает проверки, маршрут и решение владельца.
-
-Выполни **одну** строку диспетчера:
+Выбери заявку по правилам `/mspx-status`. Из проекта вызови `python "<kernel>/scripts/workflow.py" --root "<project>" status <change>`. При необходимости получи описание артефакта командой `openspec instructions <artifact-id> --change <change> --json`.
 
 | next | Действие |
 |---|---|
-| proposal | `mspx-propose step=proposal` в открытом change |
-| change | `mspx-propose step=change` в том же change: канон, new/ и проекция |
-| review | `mspx-review layer=change` по текущим источникам; для отрицательного вердикта сообщи дефекты |
-| approval | Покажи предмет и существующее основание. При явном решении человека именно для этой редакции вызови `record <change> approve --basis "<ссылка или точное сообщение и условия>"`. Для другого объёма или невыполненного условия нужен новый выбор |
-| design / tasks | `mspx-impl-plan step=design` или `step=tasks`: ровно один выход с записью результата через workflow.py |
-| apply / verify / sync / archive / certify | Планирование дошло до явной операции. Покажи соответствующую команду; её выполнение начинается по запросу владельца |
-| recover-sync / inspect-sync / use-original-version | Покажи диагностику и состояние транзакции или схему change |
+| proposal, change | Вызови `/mspx-propose <change> step=proposal` или `step=change` согласно статусу. |
+| review | Вызови `/mspx-review <change> layer=change`. При успешной регистрации движок переводит черновик на согласование. При FAIL покажи блокеры. |
+| approval | Покажи редакцию и спроси решение владельца. Зафиксируй действующее явное разрешение через `python "<kernel>/scripts/workflow.py" --root "<project>" record <change> approve --basis "<решение и его источник>"`. |
+| design, tasks | Выполни указанный шаг `/mspx-impl-plan <change> step=design` или `step=tasks`. Для spec-only нужен план задач по спецификации. |
+| feature-pr | Пакет готов к PR из ветки фичи в её релизную ветку. Укажи обе ветки и подготовленные файлы. |
+| release-plan, wait-sync | Покажи порядок из `/mspx-release status` или предложи `/mspx-release plan`. Назови пакет, который требуется опубликовать первым. |
+| sync | Назови `/mspx-sync <change>` для публикации выбранного пакета. |
+| wait-release-sync, commit-sync | Покажи оставшиеся пакеты или перечисли результаты публикации, которые требуется зафиксировать в Git. Сверка кода начинается после всех публикаций и коммитов. |
+| apply, verify, certify | Назови следующий явный вызов: `/mspx-apply`, `/mspx-verify` или `/mspx-sync <change> certify`. |
+| release-complete | Покажи результат сертификации. Пакет остаётся в активном списке текущего релиза. |
+| archive | Для унаследованного сертифицированного пакета используй `/mspx-archive` в новой релизной ветке. |
+| recover-sync, inspect-sync, switch-branch, use-original-version | Покажи состояние журнала, расхождение либо исходную схему и требуемое действие. |
 
-В конце перечитай status и покажи созданное и следующий шаг. Открытый выбор, FAIL или устаревший отчёт предъяви с причиной. Нет второго комплекта файлов для возобновления.
+После одного шага перечитай status и покажи результат. Если для текущего перехода нужно решение, остановись и дождись ответа. Исполнение кода, sync, сертификация и архивирование вызываются явно.

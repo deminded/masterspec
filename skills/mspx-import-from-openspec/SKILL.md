@@ -2,9 +2,10 @@
 name: mspx-import-from-openspec
 description: >
   Перенести native OpenSpec change (specs/**/spec.md с ADDED/MODIFIED/REMOVED/RENAMED)
-  в spec-only MasterSpec change и, после согласования, синхронизировать через mspx-sync.
+  в spec-only MasterSpec change. Публикует согласованный пакет через mspx-sync по плану релизной ветки.
   Используй для «импорт из OpenSpec», «обнови MasterSpec по OpenSpec», переноса
   требований и сценариев OpenSpec в существующую фабрику. Не реализует код.
+argument-hint: "source=<каталог-native-change> factory=<specs-root> [specs=<native-specs-root>] [name=<destination>] [mode=prepare|apply] [context=lean|full]"
 ---
 
 # OpenSpec → MasterSpec
@@ -14,7 +15,7 @@ description: >
 `[mode=prepare|apply]` `[context=lean|full]`.
 
 По умолчанию `mode=prepare`, `context=lean`, имя `from-openspec-<source-name>`.
-`apply` выполняет подготовку, проверки и обычный lifecycle `mspx-sync`.
+`mode=apply` означает запрос на публикацию через `/mspx-sync` в релизной ветке по её утверждённому плану. В ветке фичи доступна подготовка к PR. Для отдельного анализа native delta можно выполнить только inventory.
 Если согласование ещё не состоялось, результат — подготовленный change и точный блокер.
 
 **Выход:** отдельный `<changes-root>/<name>/` с `change.md`, `new/` при добавлениях,
@@ -53,7 +54,9 @@ read-only no-op **до** pre-apply gates; порядок и случай отд�
 изменений сохраняет `blocked` или готовность к review, но сама по себе не даёт no-op
 (подробности — [mapping.md](references/mapping.md#источник-и-повторные-запуски)).
 
-До первой записи проверь, что конфигурация целевого проекта (openspec/config.yaml или config.yml) выбирает masterspec-v4 и в проекте установлена эта схема. Создай workspace командой `init` по [workspace.md](references/workspace.md). После init выполни `python "<kernel>/scripts/workflow.py" --root "<project>" status <name>` и проверь schema и route. Подготовку чужой схемы прекрати.
+**Уже подготовленный пакет в релизной ветке, `mode=apply`.** Выполни `python "<kernel>/scripts/workflow.py" --root "<project>" status <name>`. Сверь релиз-владелец, `branch_role=release`, схему и маршрут spec-only. При `next=sync` прочитай сохранённые inventory, map, review и таблицу покрытия. Проверь неизменность source/target snapshots командой `python "<skill-dir>/scripts/check_import.py" --change "<destination>" --factory "<factory>" --source "<source>" --specs "<native-specs-root>"`. После успешных проверок перейди прямо к §5 и вызови `/mspx-sync <name>`. Пропусти создание ветки, регистрацию и workspace, а также подготовительные §§3–4. При `recover-sync` продолжай действующую транзакцию в `mspx-sync`. При ином `next` или stale input покажи блокер, следующий шаг и материал для повторной вычитки. Снимки подготовленного пакета не перезаписывай.
+
+**Новый или незавершённый импорт в feature-ветке.** Перед записью проверь, что конфигурация целевого проекта (openspec/config.yaml или config.yml) выбирает masterspec-v4 и в проекте установлена эта схема. Для нового пакета создай ветку фичи `/mspx-release feature <name>` и зарегистрируй `/mspx-new <name> spec-only`. При возобновлении используй ту же ветку и уже зарегистрированные метаданные. Создай рабочую зону командой `init` по [workspace.md](references/workspace.md). Затем выполни `python "<kernel>/scripts/workflow.py" --root "<project>" status <name>`, проверь schema и route.
 Логи и временные файлы размещай в возвращённом `work_root`; его же передавай делегатам.
 
 ```bash
@@ -133,13 +136,7 @@ change требует сверки с основанием согласован�
 
 ## 5. Примени через существующий lifecycle
 
-В `prepare` выдай пути, краткий diff и блокеры и остановись. В `apply` после
-согласования конкретного change и dry-run вызывай соседний `mspx-sync`
-с точными `change-dir`, `specs-root`, `changes-root` и `certify=req-spec`; его gates, rollback, reindex,
-verification и сертификация обязательны. Предшествующее явное разрешение пользователя
-учитывается; не выдавай генерацию OpenSpec или завершение coding tasks за согласование.
-Не создавай отдельный упрощённый механизм production-мержа в этом скилле.
-Отсутствие Git/HEAD/точки отката — блокер apply, но не подготовки (review-policy).
+В `prepare` выдай пути и результаты. В ветке фичи после согласования `/mspx-impl-plan <name> step=tasks` подготавливает задачи переноса норм и их проверки. Открой PR в ветку этого релиза. В режиме `apply` делегируй запись постоянной модели `/mspx-sync <name>` только после merge и выбора пакета утверждённым планом релиза. Перед публикацией снова сверь source/target snapshots и таблицу покрытия. Независимую сверку реализации и сертификацию релиза проводят после всех sync. Параметр импорта `mode=apply` относится к публикации норм; программирование вызывается командой `/mspx-apply`.
 
 В apply-report добавь `inventory_id`, соответствие каждой операции итоговым
 нормам/сценариям и результат проверки исходных постусловий по таблице покрытия.

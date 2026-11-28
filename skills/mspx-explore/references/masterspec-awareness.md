@@ -23,7 +23,7 @@ ls openspec/specs/ 2>/dev/null
 | Есть `openspec/changes/` | Есть история изменений. Проверь `changes/<name>/` — возможно, есть активный change. |
 | Ничего из вышеперечисленного | Фабрика ещё не описана — `target=factory-spec` должен создавать артефакты с нуля через вызывающий скил. |
 
-Если `masterspec/` отсутствует — предложи сначала запустить `mspx-derive layer=req` (создать слой требований и индекс).
+Если `openspec/specs/` отсутствует — предложи сначала запустить `mspx-derive layer=req` (создать слой требований и индекс).
 
 ---
 
@@ -85,7 +85,7 @@ stat -c '%Y' openspec/specs/.research-notes.md 2>/dev/null || stat -f '%m' opens
 | `target=factory-spec`, фабрики ещё нет | `derive layer=req` (использует `.research-notes.md` как черновой материал) |
 | `target=factory-spec`, фабрика есть, но не актуальна | `mspx-review` (аудит) или `recover source=code` |
 | `target=factory-change`, `source=docs` | `mspx-propose` (только требования/контракты из research) |
-| `target=factory-change`, `source=code` | `recover source=code` → проверка восстановленных контрактов; evolve получает проверенные артефакты `01-`/`02-`, не кодовый research |
+| `target=factory-change`, `source=code` | `recover source=code` → проверка восстановленных контрактов; mspx-propose получает проверенные артефакты `01-`/`02-`, не кодовый research |
 
 ---
 

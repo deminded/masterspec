@@ -1,11 +1,8 @@
 """Actual gate, interrupted finalization, and collision behavior of /mspx-archive."""
 
 from datetime import datetime, timezone
-import hashlib
 import importlib.util
-import json
 from pathlib import Path
-import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -24,39 +21,29 @@ class ArchiveTests(unittest.TestCase):
         self.case.setUp()
         self.addCleanup(self.case.doCleanups)
         self.case.staged()
-        root = self.case.root
-        def git(*args):
-            return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.STDOUT)
-        git("init", "-q")
-        git("add", "--", "openspec/specs")
-        git("-c", "user.name=ArchiveFixture", "-c", "user.email=fixture@example.invalid",
-            "commit", "--allow-empty", "-qm", "Baseline for archive test")
-        self.baseline = git("rev-parse", "HEAD").decode().strip()
-        self.case.approved()
+        self.case.planned()
+        self.case.integrate()
 
     def publish(self, partial=False):
-        c = self.case
-        c.cli("gate", "sync")
-        name = "01-requirements/02-functions/fn-send.md"
-        fn = c.specs / name
-        before = hashlib.sha256(fn.read_bytes()).hexdigest()
-        c.write(fn, "# Sent\n")
-        c.write(c.change / "apply-transaction.json", json.dumps({
-            "baseline_sha": self.baseline, "targets": [{"path": name, "before_sha256": before,
-            "after_sha256": hashlib.sha256(fn.read_bytes()).hexdigest()}]}))
-        c.write(c.change / "apply-report.md", "certification: " + ("partial" if partial else "full"))
-        c.set_status("Применено, не сертифицировано" if partial else "Реализовано")
-        c.cli("record", "sync", "--verdict", "partial" if partial else "pass")
+        self.case.publish()
+        self.case.verified()
+        self.case.certified(partial)
+        self.case.commit("Certified outcome")
 
     def run_archive(self):
         return archiver.archive_change(self.case.root, "send")
 
-    def test_rejected_before_or_after_partial_sync(self):
+    def start(self):
+        with patch.object(fixtures.flow.release, "archive_module", return_value=archiver):
+            return fixtures.flow.release.start(self.case.root, "two")
+
+    def test_rejected_before_or_after_partial_certification(self):
         with self.assertRaisesRegex(ValueError, "Cannot archive"):
             self.run_archive()
         self.publish(partial=True)
-        with self.assertRaisesRegex(ValueError, "Cannot archive"):
-            self.run_archive()
+        with self.assertRaisesRegex(ValueError, "Complete verification/certification"):
+            self.start()
+        self.assertEqual(self.case.git("branch", "--show-current"), "release/one")
         self.assertTrue(self.case.change.is_dir())
         self.assertFalse((self.case.change / archiver.RECEIPT).exists())
 
@@ -64,23 +51,48 @@ class ArchiveTests(unittest.TestCase):
         self.publish()
         dest = self.case.changes / "archive" / (datetime.now(timezone.utc).date().isoformat() + "-send")
         self.case.write(dest / "note.md", "existing")
+        self.case.commit("Existing archive")
         with self.assertRaisesRegex(ValueError, "destination exists"):
-            self.run_archive()
+            self.start()
         self.assertTrue(self.case.change.is_dir())
         self.assertFalse((self.case.change / archiver.RECEIPT).exists())
         self.assertEqual((dest / "note.md").read_text(encoding="utf-8"), "existing")
 
     def test_interruption_after_rename_then_retry_and_repeat(self):
+        self.case.write(self.case.root / ".gitignore", ".work/\n")
+        self.case.write(self.case.change / ".work" / "projection.md", "Local import scratch")
         self.publish()
+        previous_head = self.case.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(ValueError, "Cannot archive"):
+            self.run_archive()
         with patch.object(archiver, "finalize", side_effect=OSError("interrupted")):
             with self.assertRaisesRegex(OSError, "interrupted"):
-                self.run_archive()
+                self.start()
         self.assertFalse(self.case.change.exists())
-        result = self.run_archive()
-        dest = Path(result["archive"])
-        self.assertEqual(result["result"], "archived")
+        self.case.commit("Save interrupted successor")
+        self.case.git("switch", "-c", "feature/two/premature")
+        with self.assertRaisesRegex(ValueError, "rollover incomplete"):
+            fixtures.flow.release.context(self.case.root, "premature", {})
+        self.case.git("switch", "release/two")
+        result = self.start()
+        dest = Path(result["archived"][0])
         self.assertIn("**Статус**: Архивировано", (dest / "change.md").read_text(encoding="utf-8"))
         self.assertTrue((dest / "apply-transaction.json").is_file())
+        self.assertEqual(self.run_archive()["result"], "already-archived")
+        self.assertEqual(self.case.git("rev-parse", "release/one"), previous_head)
+        self.assertIn("Реализовано", self.case.git("show", "release/one:openspec/changes/send/change.md"))
+        self.case.commit("Archived previous release")
+        self.case.git("switch", "release/one")
+        with self.assertRaisesRegex(ValueError, "Cannot archive"):
+            self.run_archive()
+        self.case.git("switch", "release/two")
+        cert = dest / "certification-report.md"
+        original = cert.read_bytes()
+        cert.write_bytes(b"unrecorded certificate")
+        with self.assertRaisesRegex(ValueError, "evidence changed"):
+            self.start()
+        cert.write_bytes(original)
+        (dest / ".work" / "projection.md").unlink()
         self.assertEqual(self.run_archive()["result"], "already-archived")
         (dest / "change.md").write_bytes(b"manual edits")
         with self.assertRaisesRegex(ValueError, "was edited"):

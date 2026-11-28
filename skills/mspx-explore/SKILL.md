@@ -19,7 +19,6 @@ when_to_use: >
   картируй сервис, research codebase, разобрать сырьё в 00-source-data,
   размётка входящих материалов, research по документам, explore docs
 argument-hint: "[source=code|docs] [target=factory-spec|factory-change] roots=<пути к коду> | docs=<пути к материалам> [factory=<slug>] [name=<change>] [anchor=<paths|slugs>]"
-license: MIT
 compatibility: >
   Использует bash/git и встроенный tool запуска read-only субагента (при отсутствии — sequential sweep, research-orchestration §8)
   (имя и subagent_type — по таблице § 3.1 references/invocation-contract.md).
@@ -38,8 +37,8 @@ allowed-tools:
 
 Conversational-режим **не поддерживается** — для размытого обсуждения используй обычный чат без скилла.
 
-**Граница вызывающей операции:** evolve может использовать только `source=docs` для
-требований/контрактов. При caller=evolve `source=code`, codemap-scope и кодовые research
+**Граница вызывающей операции:** mspx-propose может использовать только `source=docs` для
+требований/контрактов. При caller=mspx-propose `source=code`, codemap-scope и кодовые research
 не запускаются, даже если документы ссылаются на исходники. Нужен фактический контракт
 из кода — вернуть дозапрос для отдельного `recover`; не переключать источник автоматически.
 
@@ -65,7 +64,7 @@ Conversational-режим **не поддерживается** — для ра�
 - `references/research-orchestration.md` — классификация размера, оси декомпозиции, группировка, агрегация, fallback, таблица «слой → коллекции».
 - `references/research-roles.md` — промпт-шаблоны ролей с YAML-контрактами: 5 для кода (requirements-scope, components-scope, scenarios-scope, data-scope, codemap-scope) + адаптация под factory-change; для сырья — `docs-inventory` (фаза A), docs-вариант scope-ролей и опциональная `testcases-scope` (фаза B).
 - `references/code-analysis-priority.md` — приоритет инструментов: Serena → LSP → embeddings → MCP → Grep/Glob.
-- `references/masterspec-awareness.md` — осведомлённость о `masterspec/`, активных changes, переиспользовании существующего codemap.
+- `references/masterspec-awareness.md` — осведомлённость о `openspec/specs/`, активных changes, переиспользовании существующего codemap.
 
 ---
 
@@ -93,7 +92,7 @@ Conversational-режим **не поддерживается** — для ра�
 
 ## Шаги — `source=code`
 
-1. **Awareness.** Проверь `masterspec/` и активные changes. Подробности — [`references/masterspec-awareness.md`](references/masterspec-awareness.md).
+1. **Awareness.** Проверь `openspec/specs/` и активные changes. Подробности — [`references/masterspec-awareness.md`](references/masterspec-awareness.md).
 
    **Reuse — только по манифесту, не по mtime.** Каждый прогон пишет `<research-dir>/.research/<source>/_meta.yaml`: `source`, `target`, `roots`/`docs` (список), `anchor`, `run_id`, время, и отпечаток входа: для кода — `git rev-parse HEAD` + `git status --short`; для docs — sha256 нормализованного манифеста `path+size+sha256` по каждому файлу (число файлов и слов НЕ отпечаток: правка внутри файла их не меняет, а корпус уже другой). Переиспользуй прошлый research (субагентов не запускай) ТОЛЬКО если ВСЕ поля манифеста совпали с текущими параметрами и отпечаток входа тот же. Манифеста нет — собирай заново. mtime сам по себе ничего не доказывает: он не отличает другой `source`, другие `roots` и изменившийся корпус.
 

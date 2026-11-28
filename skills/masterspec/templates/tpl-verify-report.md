@@ -10,13 +10,15 @@ finished_at: YYYY-MM-DDThh:mm:ssZ
 ---
 # Verify-report: <factory> / <scope>
 
-<!-- Штатный отчёт verify. Все поля обязательны; неизвестное значение записывается как
-     `N/A — причина`, не пустой строкой. last_verified меняет только verify, не derive/evolve. -->
+<!-- Штатный отчёт вычитки /mspx-review. Все поля обязательны; неизвестное значение записывается как
+     `N/A — причина`, не пустой строкой. last_verified меняет только /mspx-review. -->
 
 ## Результат
 - holes: {O1,O2,O3,O4a,O4b,O5[,O0,O6,O7,O_T1..O_T6]} = <total>
 - by_severity: blocker=<N>; major=<N>; minor=<N>
-- spec_ready / codegen_ready / cascade_ready: <yes | no | N/A — не этот scope>
+- spec_ready: <yes | no | N/A — не этот scope>
+- codegen_ready: <yes | no | N/A — не этот scope>
+- cascade_ready: <yes | no для scope=change, иначе N/A — не этот scope>
 - OE: <дословная строка `OE metrics:` валидатора | N/A — метрики не выданы, см. exit code и диагностику>
 - top_holes: <ось; элемент; дефект; severity>
 

@@ -24,15 +24,15 @@ artifacts:
     description: Проектирование реализации согласованного изменения
     generates: design.md
     template: design.md
-    instruction: Вызови /mspx-continue. Для маршрута spec-only после review доступны согласование и sync.
+    instruction: Вызови /mspx-continue. Design нужен для implementation. Для spec-only после согласования доступен облегчённый tasks.
     requires: [review]
   - id: tasks
     description: Задачи реализации изменения
     generates: tasks.md
     template: tasks.md
-    instruction: Вызови /mspx-continue для подготовки задач по согласованному change и design.
-    requires: [design]
+    instruction: Вызови /mspx-continue для подготовки задач по согласованному change; для implementation сначала зарегистрируй design.
+    requires: [review]
 apply:
   requires: [tasks]
   tracks: tasks.md
-  instruction: Вызови /mspx-apply для реализации, /mspx-verify для проверки кода и /mspx-sync для публикации согласованных спецификаций.
+  instruction: После PR и утверждения релизного плана выполни /mspx-sync для каждого пакета. Затем сверяй реализацию через /mspx-verify и сертифицируй её в той же ветке.

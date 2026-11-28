@@ -22,11 +22,15 @@ import yaml
 SCHEMA = "masterspec-v4"
 ROUTES = ("spec-only", "implementation")
 REPORT = {"review": "verify-report.md", "verify": "implementation-verification.md",
-          "sync": "apply-report.md", "design": "design.md", "tasks": "tasks.md"}
+          "sync": "apply-report.md", "certify": "certification-report.md", "design": "design.md", "tasks": "tasks.md"}
 SCRIPTS = Path(__file__).resolve().parent
 scope_module = spec_from_file_location("mspx_scope", SCRIPTS / "check-change-scope.py")
 scope = module_from_spec(scope_module)
 scope_module.loader.exec_module(scope)
+# Resolve the module from this installed extension even when invoked via importlib.
+release_spec = spec_from_file_location("mspx_release", SCRIPTS / "release_flow.py")
+release = module_from_spec(release_spec)
+release_spec.loader.exec_module(release)
 CHANGE_STATUS = re.compile(r"(?m)^>[ \t]*\*\*Статус\*\*:[^\n]*$".encode())
 NUMBERED = re.compile(r"^##\s+\d+\.\s")
 CHECKBOX = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+\S")
@@ -150,8 +154,12 @@ def git_output(root, *args):
     return proc.stdout
 
 
+def repo_root(path):
+    return Path(os.fsdecode(git_output(path, "rev-parse", "--show-toplevel")).strip()).resolve()
+
+
 def git_root(root):
-    ensure(Path(os.fsdecode(git_output(root, "rev-parse", "--show-toplevel")).strip()).resolve() == root,
+    ensure(repo_root(root) == root,
            f"Implementation verification requires a Git working tree root: {root}")
 
 
@@ -159,16 +167,50 @@ def dirty_specs(root):
     prefix = os.fsdecode(git_output(root, "rev-parse", "--show-prefix")).rstrip("\r\n") + "openspec/specs/"
     changed = git_output(root, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
                          "--", "openspec/specs")
-    return {os.fsdecode(row[3:]).removeprefix(prefix) for row in changed.split(b"\0") if row}
+    paths = {os.fsdecode(row[3:]).removeprefix(prefix) for row in changed.split(b"\0") if row}
+    return {name for name in paths if not name.startswith(".work/")}
+
+
+def passport_stamp(path):
+    """Separate the two certificate metadata fields from the reviewed passport content."""
+    content = optional(path)
+    header = re.match(rb"\A((?:\xef\xbb\xbf)?---\r?\n)(.*?)(^---(?:\r?\n|$))", content, re.M | re.S)
+    if not header:
+        return None, False
+    body = header[2]
+    fields = yaml.safe_load(body) or {}
+    if not isinstance(fields, dict):
+        return None, False
+    mask = rb"(?m)^(?:updated|meta_model_version):[^\r\n]*(?:\r?\n|$)"
+    semantic = digest(content[:header.start(2)] + re.sub(mask, b"", body) + content[header.end(2):])
+    valid = (str(fields.get("meta_model_version")) == "3.0" and
+             re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(fields.get("updated"))) is not None)
+    return semantic, valid
+
+
+def is_passport(name):
+    return bool(re.fullmatch(r"01-requirements/01-system/as-[^/]+\.md", name))
+
+
+def code_pathspec(root, project):
+    exclusions = []
+    if project.is_relative_to(root):
+        prefix = project.relative_to(root)
+        for folder in ("openspec", ".work"):
+            exclusions.append(":(top,exclude,literal)" + (prefix / folder).as_posix())
+    return [".", *exclusions]
+
+
+def code_files(root, project):
+    git_root(root)
+    paths = git_output(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                       "--", *code_pathspec(root, project)).split(b"\0")
+    return sorted(set(os.fsdecode(name) for name in paths if name))
 
 
 def code_revision(root, project, selected):
-    git_root(root)
-    exclusions = [":(exclude)openspec/**", ":(exclude).work/**"] if root == project else []
-    paths = git_output(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-                       "--", ".", *exclusions).split(b"\0")
     result = []
-    for raw in sorted(set(filter(None, paths))):
+    for raw in code_files(root, project):
         item = child(root, *Path(os.fsdecode(raw)).parts)
         if item.is_dir():
             ensure(item in selected, f"Include nested Git working tree with --code-root: {item}")
@@ -209,8 +251,9 @@ class Workflow:
         return sorted(roots)
 
     def new(self, route, code_roots=None):
-        ensure(not code_roots or route == "implementation", "Only implementation uses code roots")
-        roots = self.normalize_roots(code_roots) if code_roots else None
+        branch = release.context(self.root, self.name, {})
+        ensure(branch["role"] == "feature", "Create the feature branch with /mspx-new before opening a package")
+        roots = self.normalize_roots(code_roots or [repo_root(self.root)])
         config = child(self.root, "openspec", "config.yaml")
         if not config.exists():
             config = child(self.root, "openspec", "config.yml")
@@ -223,11 +266,12 @@ class Workflow:
             ensure(meta.get("schema") == SCHEMA and meta.get("mspx_route", "spec-only") == route,
                    "Existing change has different schema or route")
             result = self.status()
-            ensure(roots is None or roots == result.get("code_roots"), "Different code roots; use code-roots")
+            ensure(not code_roots or roots == result.get("code_roots"), "Different code roots; use code-roots")
             return result
         self.change.mkdir()
         try:
-            metadata = {"schema": SCHEMA, "mspx_route": route}
+            metadata = {"schema": SCHEMA, "mspx_route": route, "mspx_release": branch["release"],
+                        "mspx_feature_branch": branch["feature_branch"]}
             if roots:
                 metadata["mspx_code_roots"] = roots
             self.meta.write_text(yaml.safe_dump(metadata, sort_keys=False), encoding="utf-8")
@@ -250,13 +294,16 @@ class Workflow:
             ensure(isinstance(self.state, dict) and self.state.get("version") == 1, "Invalid workflow state")
         else:
             self.state = {"version": 1}
+        self.branch = release.context(self.root, self.name, meta) if meta.get("mspx_release") else {
+            "role": "unassigned", "release": None, "owner": None, "order": [], "plan_ready": False,
+            "reason": "Legacy package has no release owner; finish with its original workflow or prepare a new feature package"}
         self.code_roots = self.state.get("code_roots", meta.get("mspx_code_roots", ["."]))
         ensure(isinstance(self.code_roots, list) and self.code_roots and
                all(isinstance(p, str) and p for p in self.code_roots), "Invalid code roots")
 
     def configure_roots(self, values):
-        ensure(self.route == "implementation" and "sync_ticket" not in self.state and
-               "sync" not in self.state, "Only an active implementation change accepts code roots")
+        ensure(self.branch["role"] in ("feature", "release") and "sync_ticket" not in self.state and
+               "sync" not in self.state, "Configure code roots during preparation")
         self.code_roots = self.normalize_roots(values)
         self.state["code_roots"] = self.code_roots
         self.code = None
@@ -271,7 +318,7 @@ class Workflow:
         self.lifecycle = statuses[0].strip() if len(statuses) == 1 else None
         # Lifecycle metadata changes while the approved requirement body stays the same.
         canonical = CHANGE_STATUS.sub(b"", canonical, count=1)
-        canonical = re.sub(rb"\A(---\r?\n)(.*?)(\r?\n---(?:\r?\n|$))",
+        canonical = re.sub(rb"\A((?:\xef\xbb\xbf)?---\r?\n)(.*?)(\r?\n---(?:\r?\n|$))",
                            lambda m: m[1] + re.sub(rb"(?m)^status:.*$", b"", m[2]) + m[3],
                            canonical, count=1, flags=re.S)
         proposal = optional(child(self.change, "proposal.md"))
@@ -285,13 +332,65 @@ class Workflow:
                              for name in ("00-masterspec-index.md", "00-glossary.md", "01-requirements",
                                           "02-specifications", "04-decisions")
                              for p in files(child(self.specs, name))}
-        self.master = key(self.master_files)
-        self.review_input = key(self.delta, self.master)
-        self.design_hash, self.tasks_hash, self.checkboxes = None, None, []
-        if self.route == "implementation":
-            self.design_hash = digest(optional(child(self.change, "design.md")))
-            self.tasks_hash, self.checkboxes = tasks_info(child(self.change, "tasks.md"))
+        self.review_input = key(self.delta, self.review_dependencies())
+        self.design_hash = digest(optional(child(self.change, "design.md"))) if self.route == "implementation" else None
+        self.tasks_hash, self.checkboxes = tasks_info(child(self.change, "tasks.md"))
         self.code = None
+        self.revisions = None
+
+    def review_dependencies(self):
+        """Pin declared targets, companions, and normative documents linked to their scope."""
+        try:
+            affected = set(self.operations())
+        except ValueError:
+            # Staged work may still be a draft; record review validates complete declarations.
+            return self.master_files
+        documents = {Path(name).stem: name for name in self.master_files if name.endswith(".md")}
+        links = re.compile(r"(?:->|→)\s*\x60?([a-z][a-z0-9-]+)")
+        refs = {name: set(links.findall((self.specs / name).read_text(encoding="utf-8-sig")))
+                for name in documents.values() if name != "00-masterspec-index.md"}
+        seeds = {Path(name).stem for name in affected}
+        affected.update(name for name, dependencies in refs.items() if seeds & dependencies)
+        staged = self.change_text + "\n" + "\n".join(
+            p.read_text(encoding="utf-8-sig") for p in files(child(self.change, "new")) if p.suffix == ".md")
+        affected.update(documents[slug] for slug in links.findall(staged) if slug in documents)
+        pending = list(affected)
+        while pending:
+            for slug in refs.get(pending.pop(), ()):
+                if slug in documents and documents[slug] not in affected:
+                    affected.add(documents[slug])
+                    pending.append(documents[slug])
+        for name in list(affected):
+            if name.endswith(".md"):
+                path = child(self.specs, *Path(name).parts)
+                if path.is_file():
+                    fields = scope.frontmatter(path, optional=True) or {}
+                    companion = scope.sidecar(fields, path.stem, removing=True)
+                    if companion:
+                        affected.add(Path(name).with_name(companion).as_posix())
+        return {name: self.master_files.get(name) for name in affected}
+
+    def set_lifecycle(self, status):
+        """Record authored lifecycle transitions without touching the reviewed body."""
+        path = child(self.change, "change.md")
+        content = path.read_bytes()
+        result, count = re.subn(rb"(?m)^(>[ \t]*\*\*"+ "Статус".encode()
+                                + rb"\*\*:[ \t]*)[^\r\n]*",
+                                lambda m: m[1] + status.encode(), content, count=1)
+        ensure(count == 1 and self.lifecycle, "Expected a unique change status header")
+        # Native import also carries a YAML status.
+        result = re.sub(rb"\A((?:\xef\xbb\xbf)?---\r?\n)(.*?)(\r?\n---(?:\r?\n|$))",
+                        lambda m: m[1] + re.sub(rb"(?m)^(status:[ \t]*)[^\r\n]+",
+                            lambda h: h[1] + status.encode(), m[2]) + m[3], result, count=1, flags=re.S)
+        if content != result:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+                temp = Path(out.name)
+                out.write(result)
+            try:
+                os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
+        self.lifecycle = status
 
     def stamp(self, event, fingerprint, verdict="pass", **kwargs):
         self.state[event] = dict(inputs=fingerprint, verdict=verdict,
@@ -309,7 +408,7 @@ class Workflow:
         return digest(optional(child(self.change, REPORT[event])))
 
     def sync_evidence(self):
-        return key(self.lifecycle, self.report_hash("sync"),
+        return key(self.report_hash("sync"),
                    digest(optional(child(self.change, "apply-transaction.json"))))
 
     def operations(self):
@@ -320,7 +419,7 @@ class Workflow:
     def possible_targets(self, declared):
         """Include companions, the regenerated index and the certificate passport."""
         allowed = declared | {"00-masterspec-index.md"} | {
-            name for name in self.master_files if re.fullmatch(r"01-requirements/01-system/as-[^/]+\.md", name)}
+            name for name in self.master_files if is_passport(name)}
         for name in declared:
             target = Path(name)
             if target.suffix != ".md":
@@ -334,6 +433,7 @@ class Workflow:
         return allowed
 
     def abort_sync(self):
+        ensure(self.branch["role"] == "release", "Recovery belongs to the owning release branch")
         ticket = self.state.get("sync_ticket")
         ensure(ticket and self.lifecycle == ticket["status"], "Restore the change status before aborting sync")
         original = ticket["files"]
@@ -363,7 +463,7 @@ class Workflow:
                 pending = json.loads(journal.read_text(encoding="utf-8")).get("sync_ticket")
                 ensure(not pending, f"Unfinished sync in {entry.name}; finish or recover it before syncing")
 
-    def receipt(self, ticket, prior, verdict):
+    def receipt(self, ticket):
         """Bind the completed journal to its original inputs and the published target bytes."""
         journal = json.loads(optional(child(self.change, "apply-transaction.json")) or b"null")
         ensure(isinstance(journal, dict), "Missing apply-transaction.json")
@@ -375,7 +475,7 @@ class Workflow:
         ensure(isinstance(rows, list) and rows, "Missing transaction targets")
         operations = self.operations()
         declared = set(operations)
-        original = prior["before"] if prior else ticket["files"]
+        original = ticket["files"]
         before, tracked = {}, {}
         for row in rows:
             ensure(isinstance(row, dict) and {"path", "before_sha256", "after_sha256"} <= row.keys(),
@@ -390,14 +490,15 @@ class Workflow:
                    and old == original.get(name), f"Before hash mismatch: {name}")
             ensure(new == self.master_files.get(name), f"After hash mismatch: {name}")
             ensure(old is not None or new is not None, f"Missing transaction target: {name}")
-            if verdict == "pass" and name in declared:
+            if name in declared:
                 kind = operations[name]
                 ensure(old != new and (old is None) == (kind == "add") and (new is None) == (kind == "remove"),
                        f"Unfulfilled {kind} operation: {name}")
             before[name] = old
-            # The generated index and the certificate-only passport are shared by all changes.
-            passport = re.fullmatch(r"01-requirements/01-system/as-[^/]+\.md", name)
-            if name in declared or (not passport and name != "00-masterspec-index.md"):
+            # The release-wide certificate stamp comes after all transactions.
+            if is_passport(name) and name not in declared:
+                ensure(old == new, "Declare a passport change before publishing it")
+            if name in declared or (not is_passport(name) and name != "00-masterspec-index.md"):
                 tracked[name] = new
         ensure(declared <= before.keys(), "Transaction must cover the declared scope")
         ensure(before.keys() <= set(ticket["allowed"]),
@@ -406,12 +507,9 @@ class Workflow:
                    if ticket["files"].get(name) != self.master_files.get(name)}
         changed.update(dirty_specs(self.root) - set(ticket["dirty"]))
         ensure(changed <= before.keys(), f"Unjournaled factory edits: {sorted(changed - before.keys())}")
-        if prior:
-            ensure(before == prior["before"] and sha == prior["baseline_sha"], "Transaction baseline changed")
-        cert = re.findall(r"(?im)^certification:[ \t]*(full|partial|none)[ \t]*\r?$",
+        cert = re.findall(r"(?im)^certification:[ \t]*(\S+)[ \t]*\r?$",
                           optional(child(self.change, REPORT["sync"])).decode("utf-8-sig"))
-        ensure(len(cert) == 1 and cert[0].lower() in (("full",) if verdict == "pass" else ("partial", "none")),
-               "Certification report does not match sync verdict")
+        ensure([v.lower() for v in cert] == ["pending"], "Expected certification: pending in apply-report.md")
         return sha, before, tracked
 
     def checks(self):
@@ -425,138 +523,314 @@ class Workflow:
     def code_fingerprint(self):
         if self.code is None:
             selected = {p: (self.root / p).resolve(strict=True) for p in self.code_roots}
-            self.code = key([(name, code_revision(path, self.root, selected.values()))
-                             for name, path in selected.items()])
+            self.revisions = {name: code_revision(path, self.root, selected.values()) for name, path in selected.items()}
+            self.code = key(sorted(self.revisions.items()))
         return self.code
 
-    def verify_input(self):
-        return key(self.review_input, self.report_hash("review"), self.design_hash, self.tasks_hash,
-                   self.checkboxes, self.code_fingerprint())
+    def committed_code_revisions(self):
+        """Include the exact commit behind each reconciled working tree in the certificate."""
+        commits = []
+        for name in self.code_roots:
+            root = (self.root / name).resolve(strict=True)
+            dirty = git_output(root, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
+                               "--", *code_pathspec(root, self.root))
+            ensure(not dirty, f"Commit the verified source and tests in {root} before full certification")
+            head = git_output(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+            commits.append({"root": name, "commit": head, "content_sha256": self.revisions[name]})
+        return commits
 
-    def sync_subject(self, recorded_code=None):
-        evidence = [self.delta, self.report_hash("review")]
-        if self.route == "implementation":
-            evidence.extend([self.code_roots, self.design_hash, self.tasks_hash, self.checkboxes,
-                             recorded_code or self.code_fingerprint(), self.report_hash("verify")])
-        return key(*evidence)
+    def sync_subject(self):
+        return key(self.name, self.branch["owner"], self.delta, self.report_hash("review"),
+                   self.code_roots, self.design_hash, self.tasks_hash)
+
+    def sync_intact(self):
+        sync = self.state.get("sync", {})
+        return sync.get("inputs") == key(self.sync_subject(), self.sync_evidence())
+
+    def release_progress(self):
+        """Replay ordered overlapping receipts. Only the latest writer's bytes must be live."""
+        order = self.branch.get("order", [])
+        receipts, published, passports = {}, {}, {}
+        complete = True
+        for name in order:
+            path = child(self.change.parent, name, ".mspx-state.json")
+            other = self.state if name == self.name else json.loads(optional(path) or b"{}")
+            sync = other.get("sync")
+            if not sync:
+                complete = False
+                continue
+            directory = child(self.change.parent, name)
+            journal_hash = key(digest(optional(child(directory, REPORT["sync"]))),
+                               digest(optional(child(directory, "apply-transaction.json"))))
+            if not complete or sync.get("release") != self.branch["owner"] or sync.get("audit") != journal_hash:
+                return receipts, False, "Sync receipts disagree with the release plan"
+            for target, after in sync["targets"].items():
+                if target in published and sync["before"][target] != published[target]:
+                    return receipts, False, f"Broken chain of release receipts for {target}"
+                published[target] = after
+            passports.update(sync.get("passports", {}))
+            receipts[name] = sync
+        for p, expected in published.items():
+            if self.master_files.get(p) == expected:
+                continue
+            if p in passports:
+                semantic, valid = passport_stamp(child(self.specs, *Path(p).parts))
+                if valid and semantic and semantic == passports[p]:
+                    continue
+            return receipts, False, f"Published specification differs from the release receipts: {p}"
+        return receipts, complete and bool(receipts), None
+
+    def committed_receipt(self, name, receipt):
+        prefix = os.fsdecode(git_output(self.root, "rev-parse", "--show-prefix")).strip()
+        spec = "HEAD:" + prefix + f"openspec/changes/{name}/.mspx-state.json"
+        result = subprocess.run(["git", "-C", str(self.root), "show", spec], capture_output=True)
+        if result.returncode or json.loads(result.stdout).get("sync") != receipt:
+            return False
+        # A commit of state alone does not publish its journal, report and target files.
+        prefix = f"openspec/changes/{name}/"
+        for filename in (REPORT["sync"], "apply-transaction.json"):
+            path = prefix + filename
+            if not git_output(self.root, "ls-files", "--", path).strip():
+                return False
+            if git_output(self.root, "diff", "--name-only", "HEAD", "--", path).strip():
+                return False
+        return not dirty_specs(self.root).intersection(receipt["before"])
+
+    def verify_input(self):
+        receipts = self.release_progress()[0]
+        codemap = {p.relative_to(self.specs).as_posix(): file_hash(p)
+                   for p in files(child(self.specs, "03-codemap"))}
+        return key(self.sync_subject(), {n: x["inputs"] for n, x in receipts.items()},
+                   self.checkboxes, codemap, self.code_fingerprint())
+
+    def certification_basis(self, original_passports=None):
+        # A later factory-wide stamp may change only version/date in an already certified passport.
+        result = dict(self.master_files)
+        for name, hashed in self.master_files.items():
+            if is_passport(name):
+                semantic, stamped = passport_stamp(child(self.specs, *Path(name).parts))
+                if semantic and (original_passports is None or original_passports.get(name) == hashed or stamped):
+                    result[name] = semantic
+        return result
+
+    def may_skip_code(self):
+        if self.route != "spec-only" or any(files(child(self.specs, "03-codemap"))):
+            return False
+        source = repo_root(self.root)
+        selected = [(self.root / r).resolve() for r in self.code_roots]
+        if selected != [source]:
+            return False
+        return all(Path(name).suffix.lower() in {".md", ".rst", ".txt"}
+                   or Path(name).name.lower() in {".gitignore", ".gitattributes", "license"}
+                   for name in code_files(source, self.root))
+
+    def ready_for_rollover(self):
+        """Validate the preserved release against its recorded external code commits."""
+        self.load()
+        if self.schema != SCHEMA or self.branch["role"] != "release":
+            return False
+        self.inputs()
+        cert = self.state.get("certify", {})
+        recorded = cert.get("code_revisions", [])
+        if cert.get("verdict") != "pass" or [r["root"] for r in recorded] != self.code_roots:
+            return False
+        local = repo_root(self.root)
+        selected = {r["root"]: (self.root / r["root"]).resolve() for r in recorded}
+        revisions = {}
+        for row in recorded:
+            name = row["root"]
+            if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", row["commit"]):
+                return False
+            if not re.fullmatch(r"[0-9a-f]{64}", row["content_sha256"]):
+                return False
+            revisions[name] = (code_revision(local, self.root, selected.values())
+                               if selected[name] == local else row["content_sha256"])
+        self.code = key(sorted(revisions.items()))
+        return self.snapshot()["next"] == "release-complete"
+
+    def rollover_ready(self):
+        # Source branch is immutable to this action. Use committed receipts from the fork;
+        # a subsequent code checkout or an intentional later change to a shared target is OK.
+        if self.lifecycle != "Реализовано" or self.state.get("certify", {}).get("verdict") != "pass" or not self.sync_intact():
+            return False
+        base = self.branch["base_commit"]
+        relative = f"openspec/changes/{self.name}"
+        tracked = git_output(self.root, "ls-tree", "-r", "--name-only", base, "--", relative).splitlines()
+        if not any(row.endswith(b"/.mspx-state.json") for row in tracked):
+            return False
+        if git_output(self.root, "diff", "--name-only", base, "--", relative).strip():
+            return False
+        extra = git_output(self.root, "ls-files", "--others", "--exclude-standard", "-z", "--", relative).split(b"\0")
+        return all(os.fsdecode(n) in {relative + "/.mspx.lock", relative + "/.mspx-archive.json"}
+                   for n in extra if n)
 
     def snapshot(self):
         checks = self.checks()
-        checks["verify"] = "missing"
-        # A spec-only operation must never read implementation files.
+        checks.update(sync="missing", verify="missing", certify="missing")
+        role = self.branch["role"]
         prior = self.state.get("sync")
-        if self.route == "implementation" and "verify" in self.state and not prior:
-            checks["verify"] = self.result("verify", key(self.verify_input(), self.report_hash("verify")))
+        reason = self.branch.get("reason", "")
         if prior:
-            checks = dict(prior["checks"])
-            targets = {name: self.master_files.get(name) for name in prior["targets"]}
-            checks["sync"] = self.result("sync", key(self.sync_subject(prior["code"]), targets, self.sync_evidence()))
+            checks.update(prior.get("checks", {}))
+            checks["sync"] = "pass" if self.sync_intact() else "stale"
+        if role not in ("feature", "release", "rollover"):
+            step = "use-original-version" if role == "unassigned" else "switch-branch"
+        elif role == "rollover":
+            step = "archive" if self.rollover_ready() else "inspect-sync"
+            checks["certify"] = "pass" if step == "archive" else "stale"
+        elif "sync_ticket" in self.state:
+            step = "recover-sync" if role == "release" else "switch-branch"
+        elif not prior and not self.has_proposal:
+            step = "proposal"
+        elif not prior and not self.has_change:
+            step = "change"
+        elif not prior and (checks["review"] != "pass" or self.lifecycle not in
+                            ("На согласовании", "Согласовано", "В реализации")):
+            step = "review"
+        elif not prior and checks["approval"] != "pass":
+            step = "approval"
+        elif not prior and self.route == "implementation" and checks["design"] != "pass":
+            step = "design"
+        elif not prior and checks["tasks"] != "pass":
+            step = "tasks"
+        elif role == "feature":
+            step = "feature-pr"
+        elif not self.branch["plan_ready"] or self.name not in self.branch["order"]:
+            step = "release-plan"
         else:
-            checks["sync"] = "missing"
-        if "sync_ticket" in self.state:
-            next_step = "recover-sync"
-        elif "sync" in self.state:
-            next_step = {"pass": "archive", "partial": "certify"}.get(checks["sync"], "inspect-sync")
-        elif not self.has_proposal:
-            next_step = "proposal"
-        elif not self.has_change:
-            next_step = "change"
-        elif checks["review"] != "pass":
-            next_step = "review"
-        elif self.lifecycle not in ("На согласовании", "Согласовано", "В реализации"):
-            next_step = "review"
-        elif checks["approval"] != "pass":
-            next_step = "approval"
-        elif self.route == "implementation" and checks["design"] != "pass":
-            next_step = "design"
-        elif self.route == "implementation" and checks["tasks"] != "pass":
-            next_step = "tasks"
-        elif self.route == "implementation" and not (self.checkboxes and all(self.checkboxes)):
-            next_step = "apply"
-        elif self.route == "implementation" and checks["verify"] != "pass":
-            next_step = "verify"
-        else:
-            next_step = "sync"
-        return dict(change=self.name, schema=self.schema, route=self.route, next=next_step, checks=checks,
+            receipts, complete, issue = self.release_progress()
+            if issue or prior and checks["sync"] == "stale":
+                step, reason = "inspect-sync", issue or "Modified package or journal after sync"
+            elif not prior:
+                order = self.branch["order"]
+                preceding = order[:order.index(self.name)]
+                step = "sync" if all(n in receipts for n in preceding) else "wait-sync"
+            elif not complete:
+                step = "wait-release-sync"
+            elif not all(self.committed_receipt(n, receipt) for n, receipt in receipts.items()):
+                step = "commit-sync"
+            elif self.route == "implementation" and not all(self.checkboxes):
+                step = "apply"
+            else:
+                vi = self.verify_input()
+                checks["verify"] = self.result("verify", key(vi, self.report_hash("verify")))
+                previous = self.state.get("certify", {})
+                checks["certify"] = self.result("certify", key(vi, self.report_hash("verify"), self.report_hash("certify"),
+                                                              self.certification_basis(previous.get("passports")),
+                                                              previous.get("code_revisions", [])))
+                if checks["verify"] not in ("pass", "na"):
+                    step = "verify"
+                elif checks["certify"] == "pass" and self.lifecycle == "Реализовано":
+                    step = "release-complete"
+                else:
+                    step = "certify"
+        return dict(change=self.name, schema=self.schema, route=self.route, next=step, checks=checks,
                     artifacts={"proposal": self.has_proposal, "change": self.has_change},
-                    status=self.lifecycle,
-                    approval_basis=self.state.get("approve", {}).get("basis"),
-                    code_roots=self.code_roots if self.route == "implementation" else [],
-                    tasks_complete=sum(self.checkboxes), tasks_total=len(self.checkboxes))
+                    certified_revisions=self.state.get("certify", {}).get("code_revisions", []),
+                    status=self.lifecycle, release=self.branch["owner"], branch=self.branch.get("branch"),
+                    branch_role=role, reason=reason, approval_basis=self.state.get("approve", {}).get("basis"),
+                    code_roots=self.code_roots, tasks_complete=sum(self.checkboxes), tasks_total=len(self.checkboxes))
 
     def status(self):
         self.load()
         if self.schema != SCHEMA:
-            message = ("No explicit schema; a native project default is not proof that this is a v4 change; "
-                       "use its original workflow" if self.schema is None else
-                       "Existing change belongs to another schema; use its original workflow")
             return dict(change=self.name, schema=self.schema, next="use-original-version",
-                        message=message)
+                        message="No explicit v4 schema; use the original workflow of this package")
         self.inputs()
         return self.snapshot()
 
     def begin(self, event):
-        s = self.snapshot()
         if event == "review":
-            ensure(self.has_proposal and self.has_change and "sync" not in self.state
-                   and "sync_ticket" not in self.state, "A staged change before sync is required")
+            ensure(self.branch["role"] in ("feature", "release") and self.has_proposal and self.has_change and
+                   "sync" not in self.state and "sync_ticket" not in self.state,
+                   "Review requires a prepared package in its feature or owning release branch before sync")
             self.state["review_ticket"] = self.review_input
         else:
-            self.require("verify", s)
+            self.require("verify", self.snapshot())
             self.state["verify_ticket"] = self.verify_input()
-        # Rechecking invalidates the previous result until a new check finishes.
+            self.state.pop("certify", None)
+            if self.lifecycle == "Реализовано":
+                self.set_lifecycle("Применено, не сертифицировано")
         self.state.pop(event, None)
 
-    def require(self, action, s):
-        if action == "certify":
-            prior = self.state.get("sync", {})
-            ensure("sync_ticket" not in self.state and prior.get("verdict") == "partial"
-                   and prior.get("subject") == self.sync_subject()
-                   and all(self.master_files.get(p) == h for p, h in prior["targets"].items()),
-                   "Certification requires an applied partial change with unchanged inputs")
-            return
-        allowed = {"plan": ("design", "tasks", "apply", "verify", "sync"),
-                   "apply": ("apply", "verify"), "verify": ("verify", "sync"),
-                   "sync": ("sync",), "archive": ("archive",)}[action]
-        ensure(s["next"] in allowed and (action not in ("plan", "apply", "verify") or
-               self.route == "implementation"), f"Cannot {action}: next={s['next']}")
+    def require(self, action, status):
+        allowed = {"plan": ("design", "tasks", "feature-pr", "release-plan"),
+                   "apply": ("apply", "verify"), "verify": ("verify", "certify", "release-complete"),
+                   "sync": ("sync",), "certify": ("certify",), "archive": ("archive",)}
+        ensure(status["next"] in allowed[action] and (action != "apply" or self.route == "implementation"),
+               f"Cannot {action}: next={status['next']}. {status.get('reason', '')}")
 
     def gate(self, action):
         s = self.snapshot()
         self.require(action, s)
-        if action in ("sync", "certify"):
+        if action == "sync":
             self.check_other_transactions()
-            declared = set(self.operations())
+            baseline = git_output(self.root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+            receipts = self.release_progress()[0]
+            ensure(all(self.committed_receipt(n, r) for n, r in receipts.items()),
+                   "Commit the preceding synchronized package and its normative changes first")
+            allowed = self.possible_targets(set(self.operations()))
             dirty = dirty_specs(self.root)
-            if action == "sync":
-                baseline = git_output(self.root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
-                allowed = self.possible_targets(declared)
-                ensure(not (dirty & allowed), "Commit or resolve existing target edits before sync")
-                required = {"openspec/specs/" + p for p in allowed if p in self.master_files}
-                tracked = {os.fsdecode(p) for p in git_output(self.root, "ls-files", "-z", "--", "openspec/specs").split(b"\0")}
-                ensure(required <= tracked, "Existing sync targets must be tracked in the Git baseline")
-            else:
-                baseline = self.state["sync"]["baseline_sha"]
-                allowed = set(self.state["sync"]["before"])
-            self.state["sync_ticket"] = {"action": action, "subject": self.sync_subject(), "master": self.master,
-                                         "files": self.master_files, "checks": s["checks"],
+            ensure(not (dirty & allowed), "Commit or resolve existing target edits before sync")
+            required = {"openspec/specs/" + p for p in allowed if p in self.master_files}
+            tracked = {os.fsdecode(p) for p in git_output(self.root, "ls-files", "-z", "--", "openspec/specs").split(b"\0")}
+            ensure(required <= tracked, "Existing sync targets must be tracked in the Git baseline")
+            self.state["sync_ticket"] = {"subject": self.sync_subject(), "files": self.master_files, "checks": s["checks"],
                                          "baseline_sha": baseline, "status": self.lifecycle,
                                          "allowed": sorted(allowed), "dirty": sorted(dirty)}
+        if action == "certify":
+            self.state["certify_ticket"] = key(self.verify_input(), self.report_hash("verify"), self.certification_basis())
         return dict(s, next_action=action)
 
+    def certify(self, verdict):
+        ensure(verdict in ("pass", "partial"), "Certification verdict must be pass or partial")
+        self.require("certify", self.snapshot())
+        vi = self.verify_input()
+        ensure(self.state.get("certify_ticket") == key(vi, self.report_hash("verify"), self.certification_basis()), "Open the certification gate again")
+        report = optional(child(self.change, REPORT["certify"])).decode("utf-8-sig")
+        cert = re.findall(r"(?im)^certification:[ \t]*(full|partial)[ \t]*\r?$", report)
+        ensure([s.lower() for s in cert] == ["full" if verdict == "pass" else "partial"]
+               and re.search(r"(?im)^EVIDENCE:[ \t]*\S", report), "Certification report needs its matching verdict and EVIDENCE")
+        layers = ["req"]
+        if self.route == "implementation" or child(self.specs, "02-specifications").is_dir():
+            layers.append("spec")
+        if self.route == "implementation" or any(files(child(self.specs, "03-codemap"))):
+            layers.append("code")
+        revisions = []
+        if verdict == "pass":
+            for layer in layers:
+                self.validate("check-operational-envelope.py", [self.specs, "--layer", layer])
+            self.inputs()
+            vi = self.verify_input()
+            ensure(self.state["certify_ticket"] == key(vi, self.report_hash("verify"), self.certification_basis()),
+                   "Certification inputs changed during validation")
+            revisions = self.committed_code_revisions()
+        self.set_lifecycle("Реализовано" if verdict == "pass" else "Применено, не сертифицировано")
+        self.stamp("certify", key(vi, self.report_hash("verify"), self.report_hash("certify"), self.certification_basis(), revisions),
+                   verdict, layers=layers, code_revisions=revisions,
+                   passports={p: h for p, h in self.master_files.items() if is_passport(p)})
+        del self.state["certify_ticket"]
+
+    def validate(self, script, args):
+        result = subprocess.run([sys.executable, SCRIPTS / script, *args], capture_output=True,
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        ensure(result.returncode == 0, (result.stdout + result.stderr).decode(errors="replace"))
+
     def record(self, event, verdict, basis):
-        ensure(event in ("review", "verify", "sync") or verdict == "pass", f"Invalid verdict for {event}")
-        ensure("sync" not in self.state or event == "sync", "Change already synchronized")
+        ensure(self.branch["role"] in ("feature", "release"), "Switch to the package's feature or owning release branch")
+        ensure(event in ("review", "verify", "sync", "certify") or verdict == "pass", f"Invalid verdict for {event}")
+        ensure("sync" not in self.state or event in ("verify", "certify"), "Package already synchronized")
         ensure("sync_ticket" not in self.state or event == "sync", "Pending sync transaction")
         rr = key(self.review_input, self.report_hash("review"))
         s = self.snapshot()
         if event in ("review", "verify"):
             ticket = event + "_ticket"
             expected = self.review_input if event == "review" else self.verify_input()
-            ensure(self.state.get(ticket) == expected, "Inputs changed or begin missing; rerun the check")
+            ensure(self.state.get(ticket) == expected, "Inputs changed or begin missing; inspect git status --porcelain "
+                   "--untracked-files=all and direct generated test output outside code roots before retrying")
             report = child(self.change, REPORT[event])
             body = optional(report).decode("utf-8-sig")
-            ensure(body.strip() and verdict in ("pass", "fail"), "Report and pass/fail verdict required")
+            ensure(body.strip() and (verdict in ("pass", "fail") or event == "verify" and verdict == "na"), "Invalid report verdict")
             if event == "review" and verdict == "pass":
                 ready = re.findall(r"(?im)^\s*[-*]?\s*cascade_ready:[ \t]*([^\r\n]+)", body)
                 ensure([v.strip().lower() for v in ready] == ["yes"], "Expected a single cascade_ready: yes")
@@ -564,48 +838,53 @@ class Workflow:
                 fields = yaml.safe_load(frontmatter[1]) if len(frontmatter) == 3 else None
                 ensure(isinstance(fields, dict) and not frontmatter[0].strip() and fields.get("scope") == "change",
                        "Review must cover this change")
-                for script, args in [("check-verify-report.py", [report]),
-                                     ("check-change-scope.py", [self.change, "--factory", self.specs])]:
-                    p = subprocess.run([sys.executable, SCRIPTS / script, *args], capture_output=True)
-                    ensure(p.returncode == 0, (p.stdout + p.stderr).decode(errors="replace"))
-            if event == "verify":
+                self.validate("check-verify-report.py", [report])
+                self.validate("check-change-scope.py", [self.change, "--factory", self.specs])
+            if event == "review":
+                ensure(self.lifecycle in ("Черновик", "Заблокировано", "На согласовании", "Согласовано", "В реализации"),
+                       "Invalid pre-sync change status")
+                self.set_lifecycle("На согласовании" if verdict == "pass" else "Заблокировано")
+                self.state.pop("approve", None)
+            else:
                 self.require("verify", s)
-                lines = re.findall(r"(?im)^VERDICT:\s*(PASS|FAIL)\s*$", body)
-                ensure([v.lower() for v in lines] == [verdict], "Verification report verdict mismatch")
-                ensure(verdict != "pass" or re.search(r"(?im)^EVIDENCE:[ \t]*\S", body),
-                       "PASS requires a recorded EVIDENCE line")
+                lines = re.findall(r"(?im)^VERDICT:[ \t]*(PASS|FAIL|N/A)[ \t]*\r?$", body)
+                ensure([v.upper() for v in lines] == [{"pass":"PASS", "fail":"FAIL", "na":"N/A"}[verdict]],
+                       "Verification report verdict mismatch")
+                ensure(verdict == "fail" or re.search(r"(?im)^EVIDENCE:[ \t]*\S", body),
+                       "PASS or N/A requires a recorded EVIDENCE line")
+                ensure(verdict != "na" or self.may_skip_code(), "Code reconciliation applies; provide checked evidence")
+                self.state.pop("certify", None)
             self.stamp(event, key(expected, self.report_hash(event)), verdict)
             del self.state[ticket]
         elif event == "approve":
             ensure(s["checks"]["review"] == "pass" and basis.strip(), "Fresh review and human consent basis required")
             ensure(self.lifecycle in ("На согласовании", "Согласовано", "В реализации"),
                    "Change is not ready for approval")
+            self.set_lifecycle("Согласовано")
             self.stamp(event, rr, basis=basis.strip())
         elif event in ("design", "tasks"):
             self.require("plan", s)
             ensure(optional(child(self.change, REPORT[event])).strip(), "Missing planning artifact")
             if event == "design":
+                ensure(self.route == "implementation", "Design belongs to implementation packages")
                 self.stamp(event, key(rr, self.code_roots, self.design_hash))
             else:
-                ensure(s["checks"]["design"] == "pass" and self.checkboxes, "Current design and numbered tasks required")
+                ensure((self.route == "spec-only" or s["checks"]["design"] == "pass") and self.checkboxes, "Current design and numbered tasks required")
                 self.stamp(event, key(rr, self.code_roots, self.design_hash, self.tasks_hash))
         elif event == "sync":
-            ensure(verdict in ("pass", "partial"), "Sync verdict must be pass or partial")
+            ensure(self.branch["role"] == "release" and self.branch["plan_ready"] and verdict == "pass",
+                   "Sync records a complete planned publication on the owning release; certification follows separately")
             ticket = self.state.get("sync_ticket")
-            prior = self.state.get("sync", {})
             ensure(ticket and ticket["subject"] == self.sync_subject(), "Missing sync gate or changed sync inputs")
-            if prior:
-                ensure(ticket["action"] == "certify" and prior.get("subject") == ticket["subject"]
-                       and prior.get("verdict") == "partial", "Missing partial certification gate")
-            expected = "Реализовано" if verdict == "pass" else "Применено, не сертифицировано"
-            ensure(self.lifecycle == expected, f"Expected change status: {expected}")
-            ensure(optional(child(self.change, REPORT[event])).strip(), "Missing apply-report.md")
-            sha, before, targets = self.receipt(ticket, prior, verdict)
-            subject = self.sync_subject()
-            checks = prior["checks"] if prior else ticket["checks"]
-            self.stamp(event, key(subject, targets, self.sync_evidence()), verdict, subject=subject,
-                       baseline_sha=sha, before=before, targets=targets, checks=checks, code=self.code)
-            self.state.pop("sync_ticket", None)
+            sha, before, targets = self.receipt(ticket)
+            self.set_lifecycle("Применено, не сертифицировано")
+            passports = {p: passport_stamp(child(self.specs, *Path(p).parts))[0] for p in targets if is_passport(p)}
+            self.stamp(event, key(self.sync_subject(), self.sync_evidence()), release=self.branch["owner"],
+                       baseline_sha=sha, before=before, targets=targets, checks=ticket["checks"],
+                       audit=self.sync_evidence(), passports=passports)
+            del self.state["sync_ticket"]
+        elif event == "certify":
+            self.certify(verdict)
 
 
 def main(argv=None):
@@ -625,7 +904,7 @@ def main(argv=None):
             p.add_argument("action", choices=("plan", "apply", "verify", "sync", "archive", "certify"))
         if verb == "record":
             p.add_argument("event", choices=(*REPORT, "approve"))
-            p.add_argument("--verdict", choices=("pass", "fail", "partial"), default="pass")
+            p.add_argument("--verdict", choices=("pass", "fail", "partial", "na"), default="pass")
             p.add_argument("--basis", default="")
     args = parser.parse_args(argv)
     try:

@@ -33,8 +33,13 @@ def archived_content(content: bytes) -> bytes:
 
 
 def evidence(directory: Path) -> dict:
-    return {name: workflow.file_hash(workflow.child(directory, name))
-            for name in (".openspec.yaml", ".mspx-state.json", "apply-report.md", "apply-transaction.json")}
+    records = {}
+    for item in directory.iterdir():
+        if item.name in {"change.md", RECEIPT, ".mspx.lock", ".work"} or item.name.startswith(".mspx-archive-"):
+            continue
+        for path in workflow.files(item):
+            records[path.relative_to(directory).as_posix()] = workflow.file_hash(path)
+    return records
 
 
 def check_gate(flow):
@@ -46,7 +51,8 @@ def check_gate(flow):
 
 def read_receipt(directory: Path, name: str) -> dict:
     receipt = json.loads(workflow.child(directory, RECEIPT).read_bytes())
-    pattern = r"\d{4}-\d{2}-\d{2}-" + re.escape(name)
+    previous = receipt.get("previous_release", "") if isinstance(receipt, dict) else ""
+    pattern = r"\d{4}-\d{2}-\d{2}-" + re.escape(name) + r"(?:" + re.escape("--" + previous) + r")?"
     workflow.ensure(isinstance(receipt, dict) and receipt.get("name") == name and
                     isinstance(receipt.get("archive"), str) and re.fullmatch(pattern, receipt["archive"]),
                     "Archive receipt name mismatch")
@@ -83,6 +89,11 @@ def finalize(directory: Path, name: str) -> bool:
 
 def archive_change(project: Path, name: str) -> dict:
     flow = workflow.Workflow(project, name)
+    registry = workflow.release.registry(flow.root)
+    workflow.ensure(registry and registry["branch"] == workflow.release.branch_name(flow.root)
+                    and registry.get("previous_release") and name in registry["inherited"],
+                    "Cannot archive: only inherited packages on their successor release branch can be archived")
+    origin = {key: registry[key] for key in ("previous_release", "release", "base_commit")}
     archive = workflow.child(flow.change.parent, "archive")
     if not archive.is_dir():
         workflow.ensure(flow.change.is_dir(), f"Unknown change: {name}")
@@ -96,24 +107,35 @@ def archive_change(project: Path, name: str) -> dict:
             marker = workflow.child(flow.change, RECEIPT)
             if marker.exists():
                 receipt = read_receipt(flow.change, name)
+                workflow.ensure(all(receipt.get(k) == v for k, v in origin.items()), "Archive release mismatch")
                 dest = workflow.child(archive, receipt["archive"])
                 before = workflow.file_hash(workflow.child(flow.change, "change.md"))
                 workflow.ensure(before == receipt["before"], "Pending archive input changed")
             else:
                 date = datetime.now(timezone.utc).date().isoformat()
                 dest = workflow.child(archive, f"{date}-{name}")
+                if dest.exists() and workflow.child(dest, RECEIPT).is_file():
+                    old = read_receipt(dest, name)
+                    if old.get("previous_release") != origin["previous_release"]:
+                        dest = workflow.child(archive, f"{date}-{name}--{origin['previous_release']}")
                 workflow.ensure(not dest.exists(), f"Archive destination exists: {dest}")
                 before = workflow.child(flow.change, "change.md").read_bytes()
                 receipt = dict(name=name, archive=dest.name, before=workflow.digest(before),
-                               after=workflow.digest(archived_content(before)), evidence=evidence(flow.change))
+                               after=workflow.digest(archived_content(before)), evidence=evidence(flow.change), **origin)
                 workflow.write_json(marker, receipt)
             workflow.ensure(not dest.exists(), f"Archive destination exists: {dest}")
             flow.change.rename(dest)
             finalize(dest, name)
             result = "archived"
         else:
-            candidates = [workflow.plain(p) for p in archive.iterdir()
-                          if re.fullmatch(r"\d{4}-\d{2}-\d{2}-" + re.escape(name), p.name)]
+            pattern = (r"\d{4}-\d{2}-\d{2}-" + re.escape(name)
+                       + r"(?:" + re.escape("--" + origin["previous_release"]) + r")?")
+            candidates = []
+            for path in archive.iterdir():
+                if re.fullmatch(pattern, path.name) and workflow.child(workflow.plain(path), RECEIPT).is_file():
+                    receipt = json.loads(workflow.child(path, RECEIPT).read_bytes())
+                    if all(receipt.get(k) == v for k, v in origin.items()):
+                        candidates.append(path)
             workflow.ensure(len(candidates) == 1, f"Missing or ambiguous archive for {name}: {candidates}")
             dest = candidates[0]
             result = "archived" if finalize(dest, name) else "already-archived"

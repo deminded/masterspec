@@ -35,7 +35,7 @@ Read-only по отношению к артефактам: я нахожу ды�
   **Гейт расхождений (если фабрика восстановлена из двух источников).** Есть `recover/_reconciliation.yaml` — прочитай его: неразрешённые `spec-drift`, `declared-not-implemented` и `ambiguous_matches[]` — **блокеры codegen_ready**. Спека, у которой заявленное и фактическое разошлись, к кодогенерации не готова по определению: неизвестно, какую из двух правд кодировать. Свободный текст §7 оси не читают — читается манифест.
 - `layer=change` — полнота каскада: каскад-вниз-к-верификации (правка/подъём → AC), обе стороны контракта, scope-fence (вердикт каждому соседу), правило немого вердикта и немого подъёма. Сверь в обе стороны proposal.md (Why / What Changes / Impact) с §1/§2/§7 канонического change.md. И лишний факт, и потеря затронутого артефакта блокируют cascade_ready. Критерий выхода: **cascade_ready** (нет немых вердиктов и немых подъёмов, нет недоведённого каскад-AC, каждый сосед покрыт вердиктом scope-fence, нет `contract-both-sides: missing`, нет открытых `blockers` по узлам) — симметричен spec_ready/codegen_ready, делает результат change-аудита однозначным для gate. Покрывает ВЕСЬ контракт layer=change (включая обе стороны контракта и блокеры узлов), не только четыре списка-метрики.
 - `context=full` / `context=lean` (дефолт) — при standalone-аудите большого слоя в `lean` проверка декомпозируется по файловому контракту (`../masterspec/references/patterns/context-isolation.md §Lean в других скиллах`): `layer=req|spec` — субагент на ЭЛЕМЕНТ (оси элемента разделами в `verify/<elem>.md`), негатив-ось O5 и O0/O6/O7 — отдельными `verify/_negative.md` / `verify/_spec-o0o6o7.md`; `layer=change` — discovery узлов каскада (отдельный субагент → `verify/_change-nodes.md`, считает каскад ЗАНОВО от change-якорей), затем субагент на каждый узел (`verify/<node>.md` нормированного формата: cascade-AC / contract-both-sides / scope-fence / silent-verdict / silent-raise / blockers). verify-оркестратор сводит частичные `verify/*.md` в `verify-report.md`, сам слой не читает; `.work/<run-id>/` чистится. Для ограниченного контекста.
-- `guardrails=auto|off|<paths>` — внешние корпоративные правила (`patterns/guardrails.md`): `auto` (дефолт) берёт пакеты из `masterspec-config.yaml` фабрики; активный набор режется селекторами `applies_to`; применённые правила и конфликты фиксируются в route-run секцией «Guardrails applied».
+- `guardrails=auto|off|<paths>` — внешние корпоративные правила (`patterns/guardrails.md`): `auto` (дефолт) берёт пакеты из `masterspec-config.yaml` фабрики; используй значение `operation: verify` для вычитки и остальные селекторы `applies_to`; применённые правила и конфликты фиксируются в route-run секцией «Guardrails applied».
 
 ## Метод
 
@@ -85,7 +85,7 @@ jsonschema и его зависимости. Отсутствующая зави
    с oracle целевых AC по таблице покрытия с учётом семантики операций из mapping:
    допустимый вход и отказ для другого входа
    не доказывают положительный исход. Пропуск или сужение нормы — блокер переноса.
-   Для change от evolve соблюдать spec-only границу из `layer-discipline.md`: обход только
+   Для change от mspx-propose соблюдать spec-only границу из `layer-discipline.md`: обход только
    `01-`/`02-` и относящихся решений `04-`; нижние рёбра — `deferred-to-implementation`,
    без чтения кода/codemap. Они не входят в ожидаемое множество каскада.
    До LLM-осей запустить `python "<kernel>/scripts/check-change-scope.py" "<change-dir>" --factory "<specs-root>"`.
@@ -131,10 +131,10 @@ scope_fence_uncovered: [соседи]  # соседи без вердикта
 сводка выше не заменяет поля телеметрии. В lean этот же `verify-report.md` собирается агрегатором из частичных `verify/*.md` и хранится ВНЕ `.work/` — в корне фабрики (`layer=req|spec`) или в `<changes-root>/<name>/` (`layer=change`; `openspec/changes/<name>/`), как `route-run` (переживает чистку — это метрики, не содержание).
 Блокеры → человеку на hard-gate. Метрики выносимы без содержания (приёмка, отчёт).
 
-Для layer=change запиши в verify-report.md `scope: change` и отдельную строку `- cascade_ready: yes` или `- cascade_ready: no`. После проверки отчёта выполни `python "<kernel>/scripts/workflow.py" --root "<project>" record <name> review --verdict pass|fail`, выбрав фактический результат. При изменившихся входах повтори аудит с begin. Независимый аудит layer=req|spec не регистрирует review конкретного change.
+Для layer=change запиши в verify-report.md `scope: change` и отдельную строку `- cascade_ready: yes` или `- cascade_ready: no`. После проверки отчёта выполни `python "<kernel>/scripts/workflow.py" --root "<project>" record <name> review --verdict pass|fail`, выбрав фактический результат. При PASS движок переводит `Черновик` или `Заблокировано` в `На согласовании`. При FAIL фиксируется `Заблокировано`. Перечитай status. При изменившихся входах повтори аудит с begin. Независимый аудит layer=req|spec не регистрирует review конкретного change.
 
 ## Немое решение (проверка дисциплины записей)
-Значимый выбор (был реальный выбор из ≥2 вариантов), не оставивший decision record (adr-/dr-), = НЕМОЕ РЕШЕНИЕ — флаг «недоведённое», как пустая ячейка состояний. verify помечает такие места: выбор сделан, обоснование не записано — его переоткроют. Тривиальные шаги (вариант один) записи не требуют.
+Значимый выбор (был реальный выбор из ≥2 вариантов), не оставивший decision record (adr-/dr-), = НЕМОЕ РЕШЕНИЕ — флаг «недоведённое», как пустая ячейка состояний. mspx-review помечает такие места: выбор сделан, обоснование не записано — его переоткроют. Тривиальные шаги (вариант один) записи не требуют.
 
 ## Без субагентов (`Task`)
 Отдельный проверяющий с чистым контекстом может быть той же моделью; укажи оба факта.

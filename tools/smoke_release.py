@@ -3,8 +3,9 @@
 Agent-authored prose, the reviewer's semantic judgment and the owner's approval
 are fixture inputs. Init, workflow gates, scope, telemetry, layout, OE and the
 example program's acceptance test execute from their normal command-line entry
-points. The fixture performs the documented sync writes and calls the packaged
-archive helper twice to verify archival and idempotence.
+points. A local feature merge represents the hosting service's merged PR. The
+fixture performs the sync writes, certifies in the release branch and opens its
+successor to check rollover while preserving the old release's committed tree.
 """
 
 import argparse
@@ -105,8 +106,9 @@ review verdict is supplied by the scenario for testing the workflow.
 
 
 def change_doc(name):
+    # This marker scopes the normative delta; the package metadata selects the code route.
     return f"""# Change: {name}
-> **Статус**: На согласовании
+> **Статус**: Черновик
 > **Область**: spec-only
 
 ## 1. Мотивация
@@ -176,22 +178,21 @@ class Acceptance(unittest.TestCase):
 """)
     run(project, "git", "init", "-q")
     run(project, "git", "config", "core.autocrlf", "false")
-    run(project, "git", "add", "--all")
-    run(project, "git", "-c", "user.name=Smoke Fixture", "-c", "user.email=fixture@localhost",
-        "commit", "-qm", "Baseline for packaged MasterSpec smoke")
+    run(project, "git", "config", "user.name", "Smoke Fixture")
+    run(project, "git", "config", "user.email", "fixture@localhost")
+    return commit(project, "Baseline for packaged MasterSpec smoke")
+
+
+def commit(project, message):
+    run(project, "git", "add", "--all", "--", ".", ":(exclude)**/.mspx.lock", ":(exclude)**/.mspx-sync.lock")
+    run(project, "git", "commit", "-qm", message)
     return run(project, "git", "rev-parse", "HEAD").stdout.strip()
 
 
 def implementation(project, change, action):
-    action("gate", "plan")
-    write(change / "design.md", "Use a zero lower bound in credits.balance.\n")
-    action("record", "design", next_step="tasks")
     tasks = change / "tasks.md"
-    write(tasks, "## 1. Billing\n- [ ] 1.1 Apply the AC-01 bound to credits.balance\n")
-    action("record", "tasks", next_step="apply")
     action("gate", "apply")
     replace(tasks, "[ ]", "[x]")
-    replace(change / "change.md", "Статус**: Согласовано", "Статус**: В реализации")
     action("status", next_step="verify")
     report = change / "implementation-verification.md"
     for verdict, rc in [("fail", 1), ("pass", 0)]:
@@ -211,21 +212,21 @@ def implementation(project, change, action):
         state = action("record", "verify", "--verdict", verdict)
         expect(state["checks"]["verify"] == verdict, str(state))
         if verdict == "fail":
-            action("gate", "sync", blocked=True)
+            action("gate", "certify", blocked=True)
     # A changed production file must invalidate the positive verification.
     original = (project / "credits.py").read_bytes()
     write(project / "credits.py", "def balance(value):\n    return -1\n")
-    action("gate", "sync", blocked=True)
+    action("gate", "certify", blocked=True)
     (project / "credits.py").write_bytes(original)
-    action("status", next_step="sync")
+    action("status", next_step="certify")
 
 
-def publish(project, change, scripts, action, baseline):
+def publish(project, change, scripts, action, baseline, route):
     root = project / "openspec/specs"
     action("gate", "sync")
     started = now()
     index = root / "00-masterspec-index.md"
-    targets = [root / FN, root / PASSPORT, index]
+    targets = [root / FN, index]
     rows = [{"path": p.relative_to(root).as_posix(), "before_sha256": sha(p)}
             for p in targets]
     manifest = {"baseline_sha": baseline, "specs_root": "openspec/specs",
@@ -237,7 +238,6 @@ def publish(project, change, scripts, action, baseline):
     oe = run(project, PY, scripts / "check-operational-envelope.py", root, "--layer", "req")
     layout = run(project, PY, scripts / "check-layout.py", project, "--check")
     expect("functions=1" in oe.stdout and "misplaced: 0" in layout.stdout, oe.stdout + layout.stdout)
-    replace(root / PASSPORT, "slug: as-billing", 'slug: as-billing\nmeta_model_version: "3.0"')
     for path, row in zip(targets, rows):
         row["after_sha256"] = sha(path)
     manifest["completed_at"] = utc(now())
@@ -245,24 +245,16 @@ def publish(project, change, scripts, action, baseline):
     write(change / "apply-report.md", f"# Applied AC-01\n\nBaseline: {baseline}\n\n"
           f"Owner basis: {BASIS}\n\nManifest: apply-transaction.json\n"
           f"req check: {oe.stdout.strip()}\n\nlayout: {layout.stdout.strip()}\n"
-          f"fn-credits postcondition: {NEW}\ncertification: full\n")
-    current = "В реализации" if (change / "tasks.md").exists() else "Согласовано"
-    replace(change / "change.md", f"Статус**: {current}", "Статус**: Реализовано")
-    action("record", "sync", "--verdict", "pass", next_step="archive")
+          f"fn-credits postcondition: {NEW}\ncertification: pending\n")
+    if route == "spec-only":
+        replace(change / "tasks.md", "[ ]", "[x]")
+    action("record", "sync", "--verdict", "pass", next_step="commit-sync")
+    commit(project, "Synchronize bound-credits and its receipt")
     # A changed published target must invalidate the recorded result.
     before = (root / FN).read_bytes()
     replace(root / FN, NEW, OLD)
-    action("gate", "archive", blocked=True)
+    action("status", next_step="inspect-sync")
     (root / FN).write_bytes(before)
-    action("gate", "archive")
-    archive_script = scripts.parents[1] / "mspx-archive/scripts/archive_change.py"
-    archive_cmd = [PY, archive_script, "--project", project, change.name]
-    first = json.loads(run(project, *archive_cmd).stdout)
-    repeat = json.loads(run(project, *archive_cmd).stdout)
-    expect(first["result"] == "archived" and repeat["result"] == "already-archived", str(repeat))
-    expect(first["archive"] == repeat["archive"] and repeat["status"] == "Архивировано", str(repeat))
-    archive = Path(first["archive"])
-    expect(not change.exists() and (archive / "apply-report.md").is_file(), "Archive incomplete")
     expect(NEW in (root / FN).read_text(encoding="utf-8"), "Canonical AC not published")
 
 
@@ -288,6 +280,12 @@ def exercise(installed, project, route, openspec):
             expect(response["next"] == next_step, str(response))
         return response
 
+    def release(*args):
+        return json.loads(run(project, PY, scripts / "release_flow.py", "--root", project, *args).stdout)
+
+    release("start", "one")
+    commit(project, "Open release one")
+    expect(release("feature", name)["pr_base"] == "release/one", "Incorrect feature PR base")
     action("new", "--route", route, next_step="proposal")
     status = json.loads(run(project, openspec, "status", "--change", name, "--json").stdout)
     expect(status["schemaName"] == "masterspec-v4", str(status))
@@ -304,16 +302,55 @@ def exercise(installed, project, route, openspec):
     write(change / "verify-report.md", review_report(started, now(), baseline))
     action("record", "review", "--verdict", "pass", next_step="approval")
     action("gate", "sync", blocked=True)
-    action("record", "approve", "--basis", BASIS, next_step="sync" if route == "spec-only" else "design")
-    replace(change / "change.md", "Статус**: На согласовании", "Статус**: Согласовано")
+    action("record", "approve", "--basis", BASIS, next_step="tasks" if route == "spec-only" else "design")
+    action("gate", "plan")
+    if route == "implementation":
+        write(change / "design.md", "Use a zero lower bound in credits.balance.\n")
+        action("record", "design", next_step="tasks")
+    task = ("Apply the AC-01 bound to credits.balance" if route == "implementation" else
+            "Publish the AC-01 bound and check the normative function and index")
+    write(change / "tasks.md", f"## 1. Billing\n- [ ] 1.1 {task}\n")
+    action("record", "tasks", next_step="feature-pr")
+    action("gate", "sync", blocked=True)
+    expect(OLD in (project / "openspec/specs" / FN).read_text(encoding="utf-8"),
+           "Feature planning changed normative content")
+    commit(project, "Prepare feature PR with plan")
+    run(project, "git", "switch", "release/one")
+    run(project, "git", "merge", "--no-ff", f"feature/one/{name}", "-m", "Merge fixture feature PR")
+    action("status", next_step="release-plan")
+    release("plan", "--order", name)
+    baseline = commit(project, "Record sync plan")
+    publish(project, change, scripts, action, baseline, route)
     if route == "implementation":
         implementation(project, change, action)
+        commit(project, "Implement AC-01 and commit its passing acceptance evidence")
     else:
-        for operation in ("plan", "apply", "verify"):
-            action("gate", operation, blocked=True)
-        expect(all(not (change / p).exists() for p in ("design.md", "tasks.md",
-                   "implementation-verification.md")), "Unexpected implementation artifacts")
-    publish(project, change, scripts, action, baseline)
+        action("gate", "apply", blocked=True)
+        action("begin", "verify")
+        write(change / "implementation-verification.md",
+              "VERDICT: N/A\nEVIDENCE: Tracked tree contains only the OpenSpec model.\n")
+        action("record", "verify", "--verdict", "na", next_step="certify")
+    action("gate", "certify")
+    write(change / "certification-report.md",
+          "certification: full\nEVIDENCE: Completed release verification, OE and layout checks.\n")
+    action("record", "certify", "--verdict", "pass", next_step="release-complete")
+    replace(project / "openspec/specs" / PASSPORT, "slug: as-billing",
+            f'slug: as-billing\nmeta_model_version: "3.0"\nupdated: {now().date().isoformat()}')
+    previous_sha = commit(project, "Certify the completed release including verification and code")
+    action("gate", "archive", blocked=True)
+    expect(change.is_dir(), "Owning release lost its active package")
+    moved = release("start", "two")
+    expect(moved["base_commit"] == previous_sha and len(moved["archived"]) == 1, str(moved))
+    archive = Path(moved["archived"][0])
+    expect(not change.exists() and (archive / "certification-report.md").is_file(), "Archive incomplete")
+    archive_cmd = [PY, installed / "skills/mspx-archive/scripts/archive_change.py", "--project", project, name]
+    repeat = json.loads(run(project, *archive_cmd).stdout)
+    expect(repeat["result"] == "already-archived" and Path(repeat["archive"]) == archive, str(repeat))
+    commit(project, "Open successor and retain archived evidence")
+    run(project, "git", "switch", "release/one")
+    expect(run(project, "git", "rev-parse", "HEAD").stdout.strip() == previous_sha, "Previous release moved")
+    expect((change / "certification-report.md").is_file(), "Previous release lost its active package")
+    action("status", next_step="release-complete")
 
 
 def main():
@@ -330,11 +367,11 @@ def main():
             package.extractall(installed)
         for route in ("spec-only", "implementation"):
             exercise(installed, temp / route, route, openspec)
-            print(f"PASS {route}: packaged init/schema, review, approval, sync and archive gates",
+            print(f"PASS {route}: packaged init, feature planning, release merge, sync, verification, certification and successor rollover",
                   flush=True)
     print("Implementation acceptance test: FAIL before code change, PASS after; stale gates blocked.")
     print("Fixture inputs: agent-authored documents, semantic review verdict and owner's consent. "
-          "The script performs the documented sync writes and invokes the packaged archive helper.")
+          "The script uses a local merge in place of the PR host and performs the documented sync writes.")
 
 
 if __name__ == "__main__":

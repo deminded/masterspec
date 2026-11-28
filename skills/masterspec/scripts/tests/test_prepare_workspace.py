@@ -16,7 +16,7 @@ SCRIPTS = ROOT / "mspx-import-from-openspec/scripts"
 FIXTURE = ROOT / "mspx-import-from-openspec/examples/code-factory"
 sys.path.insert(0, str(SCRIPTS))
 import prepare_workspace as helper
-sys.path.pop(0)
+sys.path.remove(str(SCRIPTS))
 FN = "01-requirements/02-functions/fn-calculate-quote.md"
 CMP = "02-specifications/01-components/cmp-quote-policy.md"
 ADDED = "01-requirements/08-test-cases/tc-acc-quote-breakdown.md"
@@ -24,20 +24,43 @@ ADDED = "01-requirements/08-test-cases/tc-acc-quote-breakdown.md"
 
 def tree(path):
     return {p.relative_to(path).as_posix(): p.read_bytes() for p in path.rglob("*")
-            if p.is_file() and ".work" not in p.relative_to(path).parts}
+            if p.is_file() and not ({".work", ".git"} & set(p.relative_to(path).parts))}
 
 
-class PrepareWorkspaceTests(unittest.TestCase):
+class WorkspaceCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        template = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(template.cleanup)
+        cls.template = Path(template.name) / "project"
+        shutil.copytree(FIXTURE / "before", cls.template)
+        subprocess.run([sys.executable, str(ROOT / "mspx-init/scripts/init_project.py"),
+                        "--project", str(cls.template), "--adopt-schema"], check=True, capture_output=True)
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(cls.template), *args], check=True, capture_output=True)
+
+        git("init", "-q")
+        git("config", "core.autocrlf", "false")
+        git("config", "user.name", "Import fixture")
+        git("config", "user.email", "fixture@localhost")
+        git("add", "--all")
+        git("commit", "-qm", "Native OpenSpec fixture")
+        helper.release_flow.start(cls.template, "fixture")
+        git("add", "openspec/.mspx-release.json")
+        git("commit", "-qm", "Open fixture release")
+        helper.release_flow.feature(cls.template, "from-openspec-quote-breakdown")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "project"
-        shutil.copytree(FIXTURE / "before", self.root)
+        shutil.copytree(self.template, self.root)
         self.factory = self.root / "openspec/specs"
         self.source = self.root / "openspec/changes/quote-breakdown"
         self.specs = self.root / "openspec/specs"
         self.change = self.root / "openspec/changes/from-openspec-quote-breakdown"
-        shutil.copytree(FIXTURE / "prepared/from-openspec-quote-breakdown", self.change)
+        helper.release_flow.kernel().Workflow(self.root, self.change.name).new("spec-only")
 
     def write(self, path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,6 +73,51 @@ class PrepareWorkspaceTests(unittest.TestCase):
 
     def project(self):
         return helper.project_workspace(self.workspace)
+
+class EmptyWorkspaceTests(WorkspaceCase):
+    def test_init_before_inventory_and_matching_origin_continuation(self):
+        self.init("first")
+        self.assertFalse((self.change / "source-inventory.json").exists())
+        self.write(self.workspace.parent / "logs/first.txt", "CLI output\n")
+        second = self.init("second")
+        self.assertEqual(second["result"], "workspace-created")
+        self.assertEqual((self.change / ".work/first/logs/first.txt").read_text(), "CLI output\n")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.init("second")
+        other_source = self.root / "openspec/changes/other"
+        shutil.copytree(self.source, other_source)
+        with self.assertRaisesRegex(ValueError, "different provenance"):
+            helper.init_workspace(self.change, self.factory, other_source, self.specs, "third")
+
+    def test_new_destination_has_v4_metadata_and_preserves_external_fields_on_resume(self):
+        self.init()
+        metadata = self.change / ".openspec.yaml"
+        original = metadata.read_text(encoding="utf-8")
+        self.assertIn("schema: masterspec-v4", original)
+        self.assertIn("mspx_release: fixture", original)
+        self.assertIn("mspx_feature_branch: feature/fixture/" + self.change.name, original)
+        source_bytes = (self.source / ".openspec.yaml").read_bytes()
+        extended = original + "created: 2026-09-27\n"
+        self.write(metadata, extended)
+        self.init("resume")
+        self.assertEqual(metadata.read_text(encoding="utf-8"), extended)
+        self.assertEqual((self.source / ".openspec.yaml").read_bytes(), source_bytes)
+
+    def test_added_only_init_allows_missing_native_main(self):
+        self.source = self.root / "openspec/changes/new-capability"
+        self.specs = self.root / "missing-native-main"
+        self.write(self.source / "specs/new/spec.md", "## ADDED Requirements\n### Requirement: New\n"
+                   "The system SHALL accept requests.\n#### Scenario: Accept\n"
+                   "- **WHEN** requested\n- **THEN** accept\n")
+        self.init()
+        self.assertFalse(self.specs.exists())
+
+
+class PrepareWorkspaceTests(WorkspaceCase):
+    def setUp(self):
+        super().setUp()
+        shutil.copytree(FIXTURE / "prepared" / self.change.name, self.change, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".openspec.yaml"))
 
     def update_change(self, transform):
         path = self.change / "change.md"
@@ -105,21 +173,6 @@ class PrepareWorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             self.project()
         self.assertEqual(tree(self.workspace.parent), before_second)
-
-    def test_init_before_inventory_and_matching_origin_continuation(self):
-        self.change = self.root / "openspec/changes/early-prepare"
-        self.init("first")
-        self.assertFalse((self.change / "source-inventory.json").exists())
-        self.write(self.workspace.parent / "logs/first.txt", "CLI output\n")
-        second = self.init("second")
-        self.assertEqual(second["result"], "workspace-created")
-        self.assertEqual((self.change / ".work/first/logs/first.txt").read_text(), "CLI output\n")
-        with self.assertRaisesRegex(ValueError, "already exists"):
-            self.init("second")
-        other_source = self.root / "openspec/changes/other"
-        shutil.copytree(self.source, other_source)
-        with self.assertRaisesRegex(ValueError, "different provenance"):
-            helper.init_workspace(self.change, self.factory, other_source, self.specs, "third")
 
     def test_generated_run_uses_portable_utc_minutes_and_unique_suffix(self):
         with patch.object(helper, "datetime") as clock:
@@ -234,18 +287,6 @@ class PrepareWorkspaceTests(unittest.TestCase):
         self.assertEqual(tree(self.change), originals)
         self.assertFalse((self.change / ".work").exists())
 
-    def test_new_destination_has_v4_metadata_and_preserves_external_fields_on_resume(self):
-        self.change = self.root / "openspec/changes/new-import"
-        self.init()
-        metadata = self.change / ".openspec.yaml"
-        self.assertEqual(metadata.read_text(encoding="utf-8"), helper.IMPORT_METADATA)
-        source_bytes = (self.source / ".openspec.yaml").read_bytes()
-        extended = helper.IMPORT_METADATA + "created: 2026-09-27\n"
-        self.write(metadata, extended)
-        self.init("resume")
-        self.assertEqual(metadata.read_text(encoding="utf-8"), extended)
-        self.assertEqual((self.source / ".openspec.yaml").read_bytes(), source_bytes)
-
     def test_an_unowned_change_with_a_copied_inventory_is_not_adopted(self):
         (self.change / ".openspec.yaml").unlink()
         with self.assertRaisesRegex(ValueError, "no matching"):
@@ -258,16 +299,6 @@ class PrepareWorkspaceTests(unittest.TestCase):
         for key in ("baseline", "after"):
             self.assertFalse((Path(report[key]) / "pricing").exists())
         self.assertTrue((self.factory / "pricing/quotes/spec.md").is_file())
-
-    def test_added_only_init_allows_missing_native_main(self):
-        self.source = self.root / "openspec/changes/new-capability"
-        self.specs = self.root / "missing-native-main"
-        self.change = self.root / "openspec/changes/early-added"
-        self.write(self.source / "specs/new/spec.md", "## ADDED Requirements\n### Requirement: New\n"
-                   "The system SHALL accept requests.\n#### Scenario: Accept\n"
-                   "- **WHEN** requested\n- **THEN** accept\n")
-        self.init()
-        self.assertFalse(self.specs.exists())
 
     def test_draft_edit_during_planning_invalidates_projection(self):
         self.init()
@@ -353,6 +384,14 @@ class PrepareWorkspaceTests(unittest.TestCase):
             self.skipTest("hardlinks unavailable")
         self.init()
         with self.assertRaisesRegex(ValueError, "hard-linked"):
+            self.project()
+        self.assert_no_projection()
+
+    def test_projection_requires_owning_feature_branch(self):
+        self.init()
+        subprocess.run(["git", "-C", str(self.root), "switch", "release/fixture"],
+                       check=True, capture_output=True)
+        with self.assertRaisesRegex(ValueError, "registered feature branch"):
             self.project()
         self.assert_no_projection()
 

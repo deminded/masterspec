@@ -5,7 +5,7 @@
 
 ## До первого лога
 
-Разреши source/factory/specs/destination без записи. Затем:
+Разреши source/factory/specs/destination без записи. Для нового пакета создай ветку командой `/mspx-release feature <name>` и зарегистрируй `/mspx-new <name> spec-only`. Для возобновления вернись в ту же feature-ветку. Затем выполни:
 
 ```text
 python "<skill-dir>/scripts/prepare_workspace.py" init --change "<destination>" --factory "<factory>" --source "<source>" --specs "<native-specs-root>"
@@ -13,7 +13,7 @@ python "<skill-dir>/scripts/prepare_workspace.py" init --change "<destination>" 
 
 Помощник создаёт отдельный `<destination>/.work/<run>/` и возвращает JSON с
 `workspace` и разрешёнными корнями записи. Для занятого destination проверяется
-происхождение и метаданные схемы. После привязки нового destination создаётся .openspec.yaml (masterspec-v4, spec-only). Источник, чужой change и прежние runs сохраняются. Необязательный
+происхождение, зарегистрированные в `.openspec.yaml` схему masterspec-v4, маршрут spec-only и соответствие feature-ветке. Источник, чужой change и прежние runs сохраняются. Необязательный
 `--run <slug>` выбирает имя нового run, но не произвольный путь.
 
 До init вывод остаётся в ответах инструментов. После init все логи, скрипты,
@@ -23,7 +23,7 @@ python "<skill-dir>/scripts/prepare_workspace.py" init --change "<destination>" 
 
 Каждому делегату передай абсолютные read roots, его конкретные output paths и
 work_root из JSON. Указанная вызывающим рабочая зона имеет приоритет над default
-путями evolve/verify. Делегат возвращает список созданных файлов; оркестратор
+путями mspx-propose/mspx-review. Делегат возвращает список созданных файлов; оркестратор
 проверяет разрешённые пути до принятия результата. В harness с filesystem sandbox
 ограничь делегату запись этими путями. Сам helper проверяет только собственные
 операции: он не изолирует произвольные shell-команды и не предотвращает чужие записи.

@@ -27,7 +27,7 @@ allowed-tools:
 источник истины; вид — ГЕНЕРИРУЕМЫЙ (`generated: true`), перезаписывается целиком, руками не правится
 (дисциплина полной перегенерации — как у `00-masterspec-index.md`, `../masterspec/references/index-canonical.md`).
 Мета-модель и слои — в kernel (`../masterspec/`). Поэлементную запись веду через `gen type=usage-contract`
-(узел-исполнение, `../masterspec/references/patterns/element-workflow.md`), как derive/evolve оркеструют gen.
+(узел-исполнение, `../masterspec/references/patterns/element-workflow.md`), как derive/mspx-propose оркеструют gen.
 
 > **Фильтр O0 (несущий инвариант):** в вид попадает ТОЛЬКО публичная поверхность + семантика +
 > гарантии/ошибки + примеры + версия. Отсекается устройство: codemap (`file:line`, `cmap-`/`trace-`/`dmap-`),
