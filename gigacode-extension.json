@@ -1,0 +1,8 @@
+{
+  "name": "masterspec",
+  "version": "4.0.0",
+  "description": "Требования, спецификации и изменения по метамодели MasterSpec 3.0",
+  "contextFileName": "GIGACODE.md",
+  "skills": "skills",
+  "commands": "commands"
+}

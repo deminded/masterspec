@@ -1,0 +1,6 @@
+schema: masterspec-v4
+
+context: |
+  Метамодель MasterSpec 3.0. Корпус живёт в openspec/specs/.
+  У каждого изменения есть каталог openspec/changes/<name>/. Его нормативные правки задаются в change.md.
+  Для семантической вычитки используй /mspx-review, для публикации согласованной редакции — /mspx-sync.

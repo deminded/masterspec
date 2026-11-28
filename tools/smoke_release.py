@@ -1,0 +1,341 @@
+"""Exercise a packaged extension in disposable git projects.
+
+Agent-authored prose, the reviewer's semantic judgment and the owner's approval
+are fixture inputs. Init, workflow gates, scope, telemetry, layout, OE and the
+example program's acceptance test execute from their normal command-line entry
+points. The fixture performs the documented sync writes and calls the packaged
+archive helper twice to verify archival and idempotence.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from zipfile import ZipFile
+
+
+FN = "01-requirements/02-functions/fn-credits.md"
+PASSPORT = "01-requirements/01-system/as-billing.md"
+OLD = "AC-01. Return the supplied balance."
+NEW = "AC-01. Return zero for a negative balance and preserve a non-negative balance."
+BASIS = "Smoke fixture owner approves this change and its declared AC-01."
+PY = sys.executable
+
+
+def write(path, contents):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(contents, encoding="utf-8", newline="\n")
+
+
+def replace(path, old, new):
+    contents = path.read_text(encoding="utf-8")
+    expect(contents.count(old) == 1, f"Expected one occurrence of {old} in {path}")
+    write(path, contents.replace(old, new))
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def utc(instant):
+    return instant.isoformat().replace("+00:00", "Z")
+
+
+def expect(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(project, *args, expected=0):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8",
+               DO_NOT_TRACK="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    result = subprocess.run(list(args), cwd=project, env=env, capture_output=True,
+                            encoding="utf-8", timeout=90)
+    if result.returncode != expected:
+        raise RuntimeError(f"{args}: expected exit {expected}, got {result.returncode}\n"
+                           f"{result.stdout}\n{result.stderr}")
+    return result
+
+
+def review_report(start, end, baseline):
+    day = end.date().isoformat()
+    return f"""---
+type: verify-report
+factory: billing
+scope: change
+preset: core
+last_verified: {day}
+verified_revision: {baseline}
+started_at: {utc(start)}
+finished_at: {utc(end)}
+---
+# Smoke semantic review fixture
+
+- cascade_ready: yes
+- last_verified: {day}
+- verification_age_days: 0
+- oldest_element_last_verified: {day}
+- oldest_element_age_days: 0
+- stale_after_days: N/A — no threshold in fixture
+- stale_elements: N/A — no threshold in fixture
+- wall_time_seconds: {(end - start).total_seconds():.6f}
+- agent_calls: 0
+- input_tokens: N/A — scripted fixture
+- output_tokens: N/A — scripted fixture
+- cached_input_tokens: 0
+- estimated_cost: N/A — scripted fixture
+- cost_basis: N/A — scripted fixture
+- axis_runs_total: 1
+- axis_runs_machine: 1
+- machine_axes_percent: 100.00
+
+The packaged change scope checker verified the declared target. The semantic
+review verdict is supplied by the scenario for testing the workflow.
+"""
+
+
+def change_doc(name):
+    return f"""# Change: {name}
+> **Статус**: На согласовании
+> **Область**: spec-only
+
+## 1. Мотивация
+Credit balances shown to the caller must be non-negative.
+
+## 2. Затронутые артефакты
+### 2.1. MODIFIED
+| # | Тип | Slug | Путь | Описание |
+|---|---|---|---|---|
+| 1 | function | fn-credits | `{FN}` | Update AC-01 |
+
+### 2.2. ADDED
+Нет изменений.
+
+### 2.3. REMOVED
+Нет изменений.
+
+## 3. Словарь
+Нет изменений.
+
+## 4. MODIFIED
+### 4.1. Lower bound
+**Файл**: `{FN}`
+**Раздел**: `## Acceptance`
+**Тип правки**: modify-bullet
+ДО:
+```
+{OLD}
+```
+ПОСЛЕ:
+```
+{NEW}
+```
+
+## 5. ADDED
+Нет изменений.
+
+## 6. REMOVED
+Нет изменений.
+
+## 7. Влияние
+Display balance for negative credit inputs.
+
+## 8. Критерии приёмки
+{NEW}
+"""
+
+
+def make_corpus(project, route):
+    root = project / "openspec/specs"
+    write(root / "00-masterspec-index.md", f"# Billing\n\n[fn-credits]({FN})\n")
+    write(root / PASSPORT, "---\ntype: automated-system\nslug: as-billing\n---\n# Billing\n")
+    write(root / FN, "---\ntype: function\nslug: fn-credits\ncriticality: low\n---\n"
+          "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
+          f"\n## Acceptance\n{OLD}\n")
+    if route == "implementation":
+        write(project / "credits.py", "def balance(value):\n    return value\n")
+        write(project / "test_credits.py", """import unittest
+from credits import balance
+
+
+class Acceptance(unittest.TestCase):
+    def test_ac01(self):
+        for value, expected in [(-2, 0), (0, 0), (2, 2)]:
+            with self.subTest(value=value):
+                self.assertEqual(balance(value), expected)
+""")
+    run(project, "git", "init", "-q")
+    run(project, "git", "config", "core.autocrlf", "false")
+    run(project, "git", "add", "--all")
+    run(project, "git", "-c", "user.name=Smoke Fixture", "-c", "user.email=fixture@localhost",
+        "commit", "-qm", "Baseline for packaged MasterSpec smoke")
+    return run(project, "git", "rev-parse", "HEAD").stdout.strip()
+
+
+def implementation(project, change, action):
+    action("gate", "plan")
+    write(change / "design.md", "Use a zero lower bound in credits.balance.\n")
+    action("record", "design", next_step="tasks")
+    tasks = change / "tasks.md"
+    write(tasks, "## 1. Billing\n- [ ] 1.1 Apply the AC-01 bound to credits.balance\n")
+    action("record", "tasks", next_step="apply")
+    action("gate", "apply")
+    replace(tasks, "[ ]", "[x]")
+    replace(change / "change.md", "Статус**: Согласовано", "Статус**: В реализации")
+    action("status", next_step="verify")
+    report = change / "implementation-verification.md"
+    for verdict, rc in [("fail", 1), ("pass", 0)]:
+        if verdict == "pass":
+            action("gate", "apply")
+            replace(project / "credits.py", "return value", "return max(0, value)")
+        action("gate", "verify")
+        action("begin", "verify")
+        result = run(project, PY, "-B", "-m", "unittest", "-v", "test_credits", expected=rc)
+        output = result.stdout + result.stderr
+        expect("test_ac01" in output and ("AssertionError" if rc else "OK") in output,
+               f"Unexpected unittest output: {output}")
+        write(report, f"# AC-01 implementation check\nVERDICT: {verdict.upper()}\n\n"
+              f"EVIDENCE: test_ac01 checked negative, zero and positive inputs; observed exit {rc}.\n"
+              f"Command: python -B -m unittest -v test_credits (project root), exit {rc}\n"
+              f"```text\n{output}\n```\n")
+        state = action("record", "verify", "--verdict", verdict)
+        expect(state["checks"]["verify"] == verdict, str(state))
+        if verdict == "fail":
+            action("gate", "sync", blocked=True)
+    # A changed production file must invalidate the positive verification.
+    original = (project / "credits.py").read_bytes()
+    write(project / "credits.py", "def balance(value):\n    return -1\n")
+    action("gate", "sync", blocked=True)
+    (project / "credits.py").write_bytes(original)
+    action("status", next_step="sync")
+
+
+def publish(project, change, scripts, action, baseline):
+    root = project / "openspec/specs"
+    action("gate", "sync")
+    started = now()
+    index = root / "00-masterspec-index.md"
+    targets = [root / FN, root / PASSPORT, index]
+    rows = [{"path": p.relative_to(root).as_posix(), "before_sha256": sha(p)}
+            for p in targets]
+    manifest = {"baseline_sha": baseline, "specs_root": "openspec/specs",
+                "approval_basis": BASIS, "started_at": utc(started), "targets": rows}
+    transaction = change / "apply-transaction.json"
+    write(transaction, json.dumps(manifest, indent=2))
+    replace(root / FN, OLD, NEW)
+    write(index, f"# Billing\n\n[fn-credits]({FN}) — AC-01 lower bound\n")
+    oe = run(project, PY, scripts / "check-operational-envelope.py", root, "--layer", "req")
+    layout = run(project, PY, scripts / "check-layout.py", project, "--check")
+    expect("functions=1" in oe.stdout and "misplaced: 0" in layout.stdout, oe.stdout + layout.stdout)
+    replace(root / PASSPORT, "slug: as-billing", 'slug: as-billing\nmeta_model_version: "3.0"')
+    for path, row in zip(targets, rows):
+        row["after_sha256"] = sha(path)
+    manifest["completed_at"] = utc(now())
+    write(transaction, json.dumps(manifest, indent=2))
+    write(change / "apply-report.md", f"# Applied AC-01\n\nBaseline: {baseline}\n\n"
+          f"Owner basis: {BASIS}\n\nManifest: apply-transaction.json\n"
+          f"req check: {oe.stdout.strip()}\n\nlayout: {layout.stdout.strip()}\n"
+          f"fn-credits postcondition: {NEW}\ncertification: full\n")
+    current = "В реализации" if (change / "tasks.md").exists() else "Согласовано"
+    replace(change / "change.md", f"Статус**: {current}", "Статус**: Реализовано")
+    action("record", "sync", "--verdict", "pass", next_step="archive")
+    # A changed published target must invalidate the recorded result.
+    before = (root / FN).read_bytes()
+    replace(root / FN, NEW, OLD)
+    action("gate", "archive", blocked=True)
+    (root / FN).write_bytes(before)
+    action("gate", "archive")
+    archive_script = scripts.parents[1] / "mspx-archive/scripts/archive_change.py"
+    archive_cmd = [PY, archive_script, "--project", project, change.name]
+    first = json.loads(run(project, *archive_cmd).stdout)
+    repeat = json.loads(run(project, *archive_cmd).stdout)
+    expect(first["result"] == "archived" and repeat["result"] == "already-archived", str(repeat))
+    expect(first["archive"] == repeat["archive"] and repeat["status"] == "Архивировано", str(repeat))
+    archive = Path(first["archive"])
+    expect(not change.exists() and (archive / "apply-report.md").is_file(), "Archive incomplete")
+    expect(NEW in (root / FN).read_text(encoding="utf-8"), "Canonical AC not published")
+
+
+def exercise(installed, project, route, openspec):
+    project.mkdir()
+    scripts = installed / "skills/masterspec/scripts"
+    init = installed / "skills/mspx-init/scripts/init_project.py"
+    for status in ("installed", "unchanged"):
+        actual = json.loads(run(project, PY, init, "--project", project).stdout)
+        expect(actual["status"] == status, str(actual))
+    run(project, openspec, "schema", "validate", "masterspec-v4")
+    baseline = make_corpus(project, route)
+    name = "bound-credits"
+    change = project / "openspec/changes" / name
+
+    def action(verb, *arguments, next_step=None, blocked=False):
+        command = [PY, scripts / "workflow.py", "--root", project, verb, name, *arguments]
+        result = run(project, *command, expected=1 if blocked else 0)
+        response = json.loads(result.stderr if blocked else result.stdout)
+        if blocked:
+            expect("error" in response, str(response))
+        if next_step is not None:
+            expect(response["next"] == next_step, str(response))
+        return response
+
+    action("new", "--route", route, next_step="proposal")
+    status = json.loads(run(project, openspec, "status", "--change", name, "--json").stdout)
+    expect(status["schemaName"] == "masterspec-v4", str(status))
+    write(change / "proposal.md", "## Why\nBalances must be non-negative.\n\n"
+          "## What Changes\nClamp negative credit balances to zero in AC-01.\n\n"
+          "## Impact\nDisplay balance for negative credit inputs.\n")
+    action("status", next_step="change")
+    write(change / "change.md", change_doc(name))
+    action("status", next_step="review")
+    action("gate", "sync", blocked=True)
+    action("begin", "review")
+    started = now()
+    run(project, PY, scripts / "check-change-scope.py", change, "--factory", project / "openspec/specs")
+    write(change / "verify-report.md", review_report(started, now(), baseline))
+    action("record", "review", "--verdict", "pass", next_step="approval")
+    action("gate", "sync", blocked=True)
+    action("record", "approve", "--basis", BASIS, next_step="sync" if route == "spec-only" else "design")
+    replace(change / "change.md", "Статус**: На согласовании", "Статус**: Согласовано")
+    if route == "implementation":
+        implementation(project, change, action)
+    else:
+        for operation in ("plan", "apply", "verify"):
+            action("gate", operation, blocked=True)
+        expect(all(not (change / p).exists() for p in ("design.md", "tasks.md",
+                   "implementation-verification.md")), "Unexpected implementation artifacts")
+    publish(project, change, scripts, action, baseline)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("zip", type=Path, help="packaged MasterSpec 4 extension")
+    args = parser.parse_args()
+    openspec = shutil.which("openspec")
+    if not openspec:
+        parser.error("OpenSpec CLI must be on PATH (tested with 1.13.2)")
+    with tempfile.TemporaryDirectory(prefix="mspx-smoke-") as temp:
+        temp = Path(temp)
+        installed = temp / "extension"
+        with ZipFile(args.zip) as package:
+            package.extractall(installed)
+        for route in ("spec-only", "implementation"):
+            exercise(installed, temp / route, route, openspec)
+            print(f"PASS {route}: packaged init/schema, review, approval, sync and archive gates",
+                  flush=True)
+    print("Implementation acceptance test: FAIL before code change, PASS after; stale gates blocked.")
+    print("Fixture inputs: agent-authored documents, semantic review verdict and owner's consent. "
+          "The script performs the documented sync writes and invokes the packaged archive helper.")
+
+
+if __name__ == "__main__":
+    main()
