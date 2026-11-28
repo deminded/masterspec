@@ -13,7 +13,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = ("gigacode-extension.json", "GIGACODE.md", "README.md", "PLAYBOOK.md", "CHANGELOG.md")
+DOCS = ("gigacode-extension.json", "GIGACODE.md", "README.md", "PLAYBOOK.md", "CHANGELOG.md", "masterspec.png")
 INTERNAL_SKILLS = {"masterspec", "mspx-gen"}
 IGNORED_DIRECTORIES = {".git", "__pycache__", ".pytest_cache", ".venv"}
 VERBATIM = "skills/masterspec/scripts/schemas/"
