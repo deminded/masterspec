@@ -4,6 +4,7 @@
 *.md text eol=lf
 *.yaml text eol=lf
 *.json text eol=lf
+*.svg text eol=lf
 # Import fixtures contain SHA256 snapshots; keep identical bytes on Windows/POSIX.
 skills/import-from-openspec/examples/code-factory/** text eol=lf
 # Preserve the upstream bytes checked against schemas/manifest.json SHA-256.

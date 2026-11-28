@@ -1,0 +1,298 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1612" viewBox="0 0 1800 1612" role="img" aria-labelledby="map-title map-description" lang="ru">
+<title id="map-title">Метамодель описания фабрики · MasterSpec, метамодель 3.0</title>
+<desc id="map-description">Карта структуры openspec/specs/. Слева десять типов требований и восемь граней контракта живой эксплуатации. В центре одиннадцать типов спецификаций и форматы машинных файлов. Справа четыре типа карт кода и пример чтения ссылок. Внизу индекс, глоссарий, архитектурные и локальные решения.</desc>
+<style>
+text {font-family:"Segoe UI","DejaVu Sans",Arial,sans-serif}
+.title {font-size:57px;font-weight:700;letter-spacing:-1.8px}
+.over {font-size:18px;font-weight:600;letter-spacing:1px}
+.head {font-size:32px;font-weight:700;letter-spacing:-.6px}
+.deck {font-size:21px}
+.hpath,.path,.m,.ref,.oe,.legendcode {font-family:Consolas,"DejaVu Sans Mono",monospace}
+.hpath {font-size:18px} .path {font-size:16px} .m {font-size:20px;font-weight:700}
+.rowtitle {font-size:23px;font-weight:650;letter-spacing:-.25px}
+.body {font-size:18.5px} .small {font-size:17px} .ref {font-size:18px}
+.inhead {font-size:22px;font-weight:700} .oe {font-size:16px;font-weight:700}
+.legendcode {font-size:21px} .foothead {font-size:27px;font-weight:700}
+</style>
+<rect x="0" y="0" width="1800" height="1612" rx="0" fill="#F7F7F2" stroke="none"/>
+<text x="48" y="47" class="over" fill="#45616A" >MasterSpec   /   Метамодель 3.0</text>
+<text x="45" y="106" class="title" fill="#192F3B" >Метамодель описания фабрики</text>
+<text x="1752" y="56" class="rowtitle" fill="#192F3B" text-anchor="end">29 типов артефактов</text>
+<text x="1752" y="88" class="body" fill="#354D56" text-anchor="end">Пути внутри колонок указаны от корня слоя.</text>
+<g id="root"><title>Корень постоянной мастер-спеки</title>
+<rect x="48" y="135" width="252" height="40" rx="7" fill="#192F3B" stroke="none"/>
+<path d="M 66 149 h 7 l 3 3 h 12 v 12 h -22 z" stroke="#F2F5EF" stroke-width="1.6" fill="none" stroke-linejoin="round"/>
+<text x="98" y="162" class="m" fill="#F4F7F6" >openspec/specs/</text>
+<line x1="300" y1="155" x2="1476" y2="155" stroke="#9EAFAE" stroke-width="2"/>
+<line x1="324" y1="155" x2="324" y2="184" stroke="#9EAFAE" stroke-width="2"/>
+<circle cx="324" cy="155" r="4" fill="#16496A"/>
+<line x1="900" y1="155" x2="900" y2="184" stroke="#9EAFAE" stroke-width="2"/>
+<circle cx="900" cy="155" r="4" fill="#12564E"/>
+<line x1="1476" y1="155" x2="1476" y2="184" stroke="#9EAFAE" stroke-width="2"/>
+<circle cx="1476" cy="155" r="4" fill="#794329"/>
+</g>
+<g id="requirements"><title>Требования</title>
+<rect x="48" y="184" width="552" height="1179" rx="13" fill="#FFFFFF" stroke="#D4DCDA"/>
+<path d="M 61 184 H 587 Q 600 184 600 197 V 290 H 48 V 197 Q 48 184 61 184 Z" fill="#16496A"/>
+<text x="70" y="225" class="head" fill="#FFFFFF" >Требования</text>
+<text x="70" y="252" class="deck" fill="#FFFFFF" >Что должна делать фабрика?</text>
+<text x="70" y="277" class="hpath" fill="#DBEAF0" >01-requirements/</text>
+<g id="type-passport-as"><title>Паспорт АС/ФП · 01-requirements/01-system/as-*.md</title>
+<text x="70" y="319" class="rowtitle" fill="#192F3B" >Паспорт АС/ФП</text>
+<text x="70" y="343" class="body" fill="#354D56" >Назначение, акторы и границы системы.</text>
+<text x="70" y="364" class="path" fill="#17516D" >01-system/as-*.md</text>
+<line x1="70" y1="373" x2="578" y2="373" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-function"><title>Функция АС/ФП · 01-requirements/02-functions/[&lt;блок&gt;/]fn-*.md</title>
+<text x="70" y="397" class="rowtitle" fill="#192F3B" >Функция АС/ФП</text>
+<text x="70" y="421" class="body" fill="#354D56" >Актор, действие, результат и критерии приёмки (AC).</text>
+<text x="70" y="442" class="path" fill="#17516D" >02-functions/[&lt;блок&gt;/]fn-*.md</text>
+<line x1="70" y1="451" x2="578" y2="451" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-nfr"><title>Нефункциональные требования · 01-requirements/03-nfr/nfr-*.md</title>
+<text x="70" y="475" class="rowtitle" fill="#192F3B" >Нефункциональные требования</text>
+<text x="70" y="499" class="body" fill="#354D56" >Измеримые цели качества, доступности и скорости.</text>
+<text x="70" y="520" class="path" fill="#17516D" >03-nfr/nfr-*.md</text>
+<line x1="70" y1="529" x2="578" y2="529" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-rules"><title>Бизнес- и инженерные правила · 01-requirements/04-rules/rules-*.md</title>
+<text x="70" y="553" class="rowtitle" fill="#192F3B" >Бизнес- и инженерные правила</text>
+<text x="70" y="577" class="body" fill="#354D56" >Политики, ограничения и инварианты.</text>
+<text x="70" y="598" class="path" fill="#17516D" >04-rules/rules-*.md</text>
+<line x1="70" y1="607" x2="578" y2="607" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-context-diagram"><title>Диаграмма окружения · 01-requirements/05-landscape/context-*.md</title>
+<text x="70" y="631" class="rowtitle" fill="#192F3B" >Диаграмма окружения</text>
+<text x="70" y="655" class="body" fill="#354D56" >Внешние акторы, системы и потоки через границу.</text>
+<text x="70" y="676" class="path" fill="#17516D" >05-landscape/context-*.md</text>
+<line x1="70" y1="685" x2="578" y2="685" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-func-diagram"><title>Функциональная диаграмма · 01-requirements/05-landscape/fd-*.md</title>
+<text x="70" y="709" class="rowtitle" fill="#192F3B" >Функциональная диаграмма</text>
+<text x="70" y="733" class="body" fill="#354D56" >Связи и зависимости между функциями.</text>
+<text x="70" y="754" class="path" fill="#17516D" >05-landscape/fd-*.md</text>
+<line x1="70" y1="763" x2="578" y2="763" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-conceptual-data-model"><title>Концептуальная модель данных · 01-requirements/06-data-model/cdm-*.md</title>
+<text x="70" y="787" class="rowtitle" fill="#192F3B" >Концептуальная модель данных</text>
+<text x="70" y="811" class="body" fill="#354D56" >Сущности предметной области и их связи.</text>
+<text x="70" y="832" class="path" fill="#17516D" >06-data-model/cdm-*.md</text>
+<line x1="70" y1="841" x2="578" y2="841" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-dictionary"><title>Справочник / классификатор · 01-requirements/07-dictionaries/dict-*.md</title>
+<text x="70" y="865" class="rowtitle" fill="#192F3B" >Справочник / классификатор</text>
+<text x="70" y="889" class="body" fill="#354D56" >Допустимые значения и их смысл.</text>
+<text x="70" y="910" class="path" fill="#17516D" >07-dictionaries/dict-*.md</text>
+<line x1="70" y1="919" x2="578" y2="919" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-test-acceptance"><title>Приёмочный тест · 01-requirements/08-test-cases/tc-acc-*.md</title>
+<text x="70" y="943" class="rowtitle" fill="#192F3B" >Приёмочный тест</text>
+<text x="70" y="967" class="body" fill="#354D56" >По AC и OE проверяет результат, видимый актору.</text>
+<text x="70" y="988" class="path" fill="#17516D" >08-test-cases/tc-acc-*.md</text>
+<line x1="70" y1="997" x2="578" y2="997" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-usage-contract"><title>Контракт использования библиотеки · 01-requirements/09-public-contract/uc-*.md</title>
+<text x="70" y="1021" class="rowtitle" fill="#192F3B" >Контракт использования библиотеки</text>
+<text x="70" y="1045" class="body" fill="#354D56" >Публичные гарантии и примеры от mspx:expose.</text>
+<text x="70" y="1066" class="path" fill="#17516D" >09-public-contract/uc-*.md</text>
+</g>
+<rect x="60" y="1084" width="528" height="267" rx="12" fill="#F1F7FA" stroke="none"/>
+<text x="73" y="1118" class="inhead" fill="#16496A" >Контракт живой эксплуатации (OE)</text>
+<text x="73" y="1145" class="body" fill="#354D56" >Внутри fn-* с внешним вводом или выводом</text>
+<text x="73" y="1176" class="oe" fill="#17516D" >OE-LOAD</text>
+<text x="73" y="1194" class="small" fill="#192F3B" >Нагрузка и рост</text>
+<text x="332" y="1176" class="oe" fill="#17516D" >OE-INPUT</text>
+<text x="332" y="1194" class="small" fill="#192F3B" >Формы входа</text>
+<text x="73" y="1212" class="oe" fill="#17516D" >OE-EVIDENCE</text>
+<text x="73" y="1230" class="small" fill="#192F3B" >Свидетельство результата</text>
+<text x="332" y="1212" class="oe" fill="#17516D" >OE-SOURCES</text>
+<text x="332" y="1230" class="small" fill="#192F3B" >Классы источников</text>
+<text x="73" y="1248" class="oe" fill="#17516D" >OE-SECURITY</text>
+<text x="73" y="1266" class="small" fill="#192F3B" >Безопасность</text>
+<text x="332" y="1248" class="oe" fill="#17516D" >OE-RESILIENCE</text>
+<text x="332" y="1266" class="small" fill="#192F3B" >Устойчивость</text>
+<text x="73" y="1284" class="oe" fill="#17516D" >OE-DELIVERY</text>
+<text x="73" y="1302" class="small" fill="#192F3B" >Доставка получателю</text>
+<text x="332" y="1284" class="oe" fill="#17516D" >OE-CONTROL</text>
+<text x="332" y="1302" class="small" fill="#192F3B" >Управляющий ввод</text>
+<line x1="73" y1="1310" x2="576" y2="1310" stroke="#C6D8E1" stroke-width="1"/>
+<text x="73" y="1336" class="small" fill="#354D56" >У внутренней функции одна строка «OE: N/A — internal-only».</text>
+</g>
+<g id="specifications"><title>Спецификации</title>
+<rect x="624" y="184" width="552" height="1179" rx="13" fill="#FFFFFF" stroke="#D4DCDA"/>
+<path d="M 637 184 H 1163 Q 1176 184 1176 197 V 290 H 624 V 197 Q 624 184 637 184 Z" fill="#12564E"/>
+<text x="646" y="225" class="head" fill="#FFFFFF" >Спецификации</text>
+<text x="646" y="252" class="deck" fill="#FFFFFF" >Как взаимодействуют части системы?</text>
+<text x="646" y="277" class="hpath" fill="#DEEBE5" >02-specifications/</text>
+<g id="type-component"><title>Компонент · 02-specifications/01-components/cmp-*.md</title>
+<text x="646" y="319" class="rowtitle" fill="#192F3B" >Компонент</text>
+<text x="646" y="343" class="body" fill="#354D56" >Ответственность и границы. Внутри — возможности cap-*.</text>
+<text x="646" y="364" class="path" fill="#126052" >01-components/cmp-*.md</text>
+<line x1="646" y1="373" x2="1154" y2="373" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-scenario"><title>Сценарий · 02-specifications/02-scenarios/scn-*.md</title>
+<text x="646" y="397" class="rowtitle" fill="#192F3B" >Сценарий</text>
+<text x="646" y="421" class="body" fill="#354D56" >Порядок вызова возможностей для выполнения функции.</text>
+<text x="646" y="442" class="path" fill="#126052" >02-scenarios/scn-*.md</text>
+<line x1="646" y1="451" x2="1154" y2="451" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-algorithm"><title>Алгоритм · 02-specifications/03-algorithms/alg-*.md</title>
+<text x="646" y="475" class="rowtitle" fill="#192F3B" >Алгоритм</text>
+<text x="646" y="499" class="body" fill="#354D56" >Шаги, ветвления и инварианты одной операции.</text>
+<text x="646" y="520" class="path" fill="#126052" >03-algorithms/alg-*.md</text>
+<line x1="646" y1="529" x2="1154" y2="529" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-api"><title>Спецификация API · 02-specifications/04-apis/{internal,external}/api-*.md</title>
+<text x="646" y="553" class="rowtitle" fill="#192F3B" >Спецификация API</text>
+<text x="646" y="577" class="body" fill="#354D56" >Контракт обмена. Область — internal или external.</text>
+<text x="646" y="598" class="path" fill="#126052" >04-apis/{internal,external}/api-*.md</text>
+<line x1="646" y1="607" x2="1154" y2="607" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-data-schema"><title>Схема данных · 02-specifications/05-data/data-*.md</title>
+<text x="646" y="631" class="rowtitle" fill="#192F3B" >Схема данных</text>
+<text x="646" y="655" class="body" fill="#354D56" >Логическая структура данных и ограничения полей.</text>
+<text x="646" y="676" class="path" fill="#126052" >05-data/data-*.md</text>
+<line x1="646" y1="685" x2="1154" y2="685" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-component-diagram"><title>Компонентная диаграмма · 02-specifications/06-diagrams/cd-*.md</title>
+<text x="646" y="709" class="rowtitle" fill="#192F3B" >Компонентная диаграмма</text>
+<text x="646" y="733" class="body" fill="#354D56" >Компоненты и связи между ними.</text>
+<text x="646" y="754" class="path" fill="#126052" >06-diagrams/cd-*.md</text>
+<line x1="646" y1="763" x2="1154" y2="763" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-nav"><title>Карта навигации · 02-specifications/06-diagrams/nav-*.md</title>
+<text x="646" y="787" class="rowtitle" fill="#192F3B" >Карта навигации</text>
+<text x="646" y="811" class="body" fill="#354D56" >Переходы между экранами по действиям пользователя.</text>
+<text x="646" y="832" class="path" fill="#126052" >06-diagrams/nav-*.md</text>
+<line x1="646" y1="841" x2="1154" y2="841" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-load-profile"><title>Профиль нагрузки · 02-specifications/07-load-profiles/lp-*.md</title>
+<text x="646" y="865" class="rowtitle" fill="#192F3B" >Профиль нагрузки</text>
+<text x="646" y="889" class="body" fill="#354D56" >Частота, объёмы и пики для сценариев.</text>
+<text x="646" y="910" class="path" fill="#126052" >07-load-profiles/lp-*.md</text>
+<line x1="646" y1="919" x2="1154" y2="919" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-test-integration"><title>Интеграционный тест · 02-specifications/08-test-cases/tc-int-*.md</title>
+<text x="646" y="943" class="rowtitle" fill="#192F3B" >Интеграционный тест</text>
+<text x="646" y="967" class="body" fill="#354D56" >Проверяет взаимодействия и исход ветви сценария.</text>
+<text x="646" y="988" class="path" fill="#126052" >08-test-cases/tc-int-*.md</text>
+<line x1="646" y1="997" x2="1154" y2="997" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-test-fault-catalog"><title>Каталог отказов · 02-specifications/08-test-cases/tc-flt-*.md</title>
+<text x="646" y="1021" class="rowtitle" fill="#192F3B" >Каталог отказов</text>
+<text x="646" y="1045" class="body" fill="#354D56" >Строка FLT-* связывает точку сбоя, исход и тест.</text>
+<text x="646" y="1066" class="path" fill="#126052" >08-test-cases/tc-flt-*.md</text>
+<line x1="646" y1="1075" x2="1154" y2="1075" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-ui-view"><title>Экран / форма (UI View) · 02-specifications/09-ui-views/ui-view-*.md</title>
+<text x="646" y="1099" class="rowtitle" fill="#192F3B" >Экран / форма (UI View)</text>
+<text x="646" y="1123" class="body" fill="#354D56" >Элементы, состояния и исходящие переходы экрана.</text>
+<text x="646" y="1144" class="path" fill="#126052" >09-ui-views/ui-view-*.md</text>
+</g>
+<rect x="636" y="1162" width="528" height="189" rx="12" fill="#EFF6F2" stroke="none"/>
+<text x="649" y="1197" class="inhead" fill="#12564E" >Машинные файлы рядом с описанием</text>
+<text x="649" y="1226" class="body" fill="#354D56" >Для API и схем данных сайдкар обязателен.</text>
+<text x="649" y="1248" class="body" fill="#354D56" >Примеры форматов — OpenAPI, AsyncAPI и JSON Schema.</text>
+<text x="649" y="1279" class="body" fill="#354D56" >Сайдкар задаёт структуру, Markdown — смысл и связи.</text>
+<line x1="649" y1="1294" x2="1150" y2="1294" stroke="#C7DCD3" stroke-width="1"/>
+<text x="649" y="1317" class="small" fill="#354D56" >Для scn-* и alg-* формат зависит от нотации.</text>
+<text x="649" y="1339" class="small" fill="#354D56" >Для cd-* возможен файл Mermaid (.mmd).</text>
+</g>
+<g id="codemap"><title>Карта кода</title>
+<rect x="1200" y="184" width="552" height="1179" rx="13" fill="#FFFFFF" stroke="#D4DCDA"/>
+<path d="M 1213 184 H 1739 Q 1752 184 1752 197 V 290 H 1200 V 197 Q 1200 184 1213 184 Z" fill="#794329"/>
+<text x="1222" y="225" class="head" fill="#FFFFFF" >Карта кода</text>
+<text x="1222" y="252" class="deck" fill="#FFFFFF" >Где это реализовано и проверено?</text>
+<text x="1222" y="277" class="hpath" fill="#F3E4D8" >03-codemap/</text>
+<g id="type-repo-map"><title>Карта репозиториев · 03-codemap/00-repo-map.md</title>
+<text x="1222" y="319" class="rowtitle" fill="#192F3B" >Карта репозиториев</text>
+<text x="1222" y="343" class="body" fill="#354D56" >Репозитории, стек, сборка и размещение</text>
+<text x="1222" y="364" class="body" fill="#354D56" >компонентов в исходном дереве.</text>
+<text x="1222" y="386" class="path" fill="#7D4028" >00-repo-map.md</text>
+<line x1="1222" y1="395" x2="1730" y2="395" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-component-map"><title>Карта компонента · 03-codemap/01-component-maps/cmap-*.md</title>
+<text x="1222" y="419" class="rowtitle" fill="#192F3B" >Карта компонента</text>
+<text x="1222" y="443" class="body" fill="#354D56" >Для каждой возможности cap-* указывает модуль,</text>
+<text x="1222" y="464" class="body" fill="#354D56" >класс или метод и позицию file:line.</text>
+<text x="1222" y="486" class="path" fill="#7D4028" >01-component-maps/cmap-*.md</text>
+<line x1="1222" y1="495" x2="1730" y2="495" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-scenario-trace"><title>Трасса сценария · 03-codemap/02-scenario-traces/trace-*.md</title>
+<text x="1222" y="519" class="rowtitle" fill="#192F3B" >Трасса сценария</text>
+<text x="1222" y="543" class="body" fill="#354D56" >Привязывает шаги к коду, грани OE — к реализации,</text>
+<text x="1222" y="564" class="body" fill="#354D56" >автотесту и свидетельству либо остаточному риску.</text>
+<text x="1222" y="586" class="path" fill="#7D4028" >02-scenario-traces/trace-*.md</text>
+<line x1="1222" y1="595" x2="1730" y2="595" stroke="#D2DDDC" stroke-width="1"/>
+</g>
+<g id="type-data-map"><title>Карта данных · 03-codemap/03-data-maps/dmap-*.md</title>
+<text x="1222" y="619" class="rowtitle" fill="#192F3B" >Карта данных</text>
+<text x="1222" y="643" class="body" fill="#354D56" >Связывает логические сущности со схемой хранения,</text>
+<text x="1222" y="664" class="body" fill="#354D56" >таблицами, коллекциями и моделями в коде.</text>
+<text x="1222" y="686" class="path" fill="#7D4028" >03-data-maps/dmap-*.md</text>
+</g>
+<rect x="1222" y="709" width="508" height="42" rx="6" fill="#FAF4EE" stroke="none"/>
+<text x="1235" y="736" class="body" fill="#794329" >Все четыре карты имеют generated: true.</text>
+<rect x="1212" y="776" width="528" height="575" rx="12" fill="#FAF4EE" stroke="none"/>
+<text x="1225" y="813" class="inhead" fill="#794329" >Как читать ссылки между слоями</text>
+<text x="1225" y="841" class="body" fill="#354D56" >Пример из фабрики доставки уведомлений.</text>
+<rect x="1226" y="873" width="500" height="65" rx="7" fill="#FFFFFF" stroke="#DFDAD2"/>
+<rect x="1226" y="879" width="4" height="53" rx="2" fill="#794329" stroke="none"/>
+<text x="1241" y="899" class="m" fill="#794329" >trace-send-notification</text>
+<text x="1241" y="923" class="small" fill="#354D56" >Указывает метод отправки и автотест доставки.</text>
+<path d="M 1248 946 v 18 m -5 -6 l 5 6 5 -6" fill="none" stroke="#786F63" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1267" y="962" class="small" fill="#45616A" >ссылается на</text>
+<rect x="1226" y="986" width="500" height="65" rx="7" fill="#FFFFFF" stroke="#DFDAD2"/>
+<rect x="1226" y="992" width="4" height="53" rx="2" fill="#12564E" stroke="none"/>
+<text x="1241" y="1012" class="m" fill="#12564E" >scn-send-notification</text>
+<text x="1241" y="1036" class="small" fill="#354D56" >Фиксирует, как система узнаёт конечный статус.</text>
+<path d="M 1248 1059 v 18 m -5 -6 l 5 6 5 -6" fill="none" stroke="#786F63" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1267" y="1075" class="small" fill="#45616A" >ссылается на</text>
+<rect x="1226" y="1099" width="500" height="65" rx="7" fill="#FFFFFF" stroke="#DFDAD2"/>
+<rect x="1226" y="1105" width="4" height="53" rx="2" fill="#16496A" stroke="none"/>
+<text x="1241" y="1125" class="m" fill="#16496A" >fn-send-notification/OE-DELIVERY</text>
+<text x="1241" y="1149" class="small" fill="#354D56" >Задаёт, что считать доставкой получателю.</text>
+<line x1="1226" y1="1188" x2="1726" y2="1188" stroke="#DFD6CA" stroke-width="1"/>
+<text x="1226" y="1220" class="body" fill="#192F3B" >Ещё два пути от реализации к её описанию</text>
+<text x="1226" y="1256" class="ref" fill="#7D4028" >cmap-* → cmp-&lt;имя&gt;/cap-&lt;имя&gt;</text>
+<text x="1226" y="1279" class="small" fill="#354D56" >От точки в коде к возможности компонента.</text>
+<text x="1226" y="1312" class="ref" fill="#7D4028" >dmap-* → data-* → cdm-*</text>
+<text x="1226" y="1335" class="small" fill="#354D56" >От хранения к схеме и сущности предметной области.</text>
+</g>
+<g id="root-and-decisions"><title>Корневые документы и решения</title>
+<text x="48" y="1410" class="foothead" fill="#192F3B" >Корневые документы и решения</text>
+<line x1="503" y1="1401" x2="1752" y2="1401" stroke="#B7C6C5" stroke-width="1.5"/>
+<g id="type-masterspec-index"><title>Индекс фабрики</title>
+<rect x="48" y="1432" width="420" height="140" rx="9" fill="#EDF0EB" stroke="none"/>
+<path d="M 66 1454 h 10 l 5 5 v 13 h -15 z m 10 0 v 5 h 5 M 69 1464 h 9 m -9 4 h 7" fill="none" stroke="#426265" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="93" y="1471" class="rowtitle" fill="#192F3B" >Индекс фабрики</text>
+<text x="66" y="1500" class="ref" fill="#31545B" >00-masterspec-index.md</text>
+<text x="66" y="1532" class="body" fill="#354D56" >В корне мастер-спеки. Навигация</text>
+<text x="66" y="1555" class="body" fill="#354D56" >по артефактам и открытым вопросам.</text>
+</g>
+<g id="type-glossary"><title>Глоссарий</title>
+<rect x="476" y="1432" width="420" height="140" rx="9" fill="#EDF0EB" stroke="none"/>
+<path d="M 494 1454 h 10 l 5 5 v 13 h -15 z m 10 0 v 5 h 5 M 497 1464 h 9 m -9 4 h 7" fill="none" stroke="#426265" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="521" y="1471" class="rowtitle" fill="#192F3B" >Глоссарий</text>
+<text x="494" y="1500" class="ref" fill="#31545B" >00-glossary.md</text>
+<text x="494" y="1532" class="body" fill="#354D56" >В корне мастер-спеки. Термины</text>
+<text x="494" y="1555" class="body" fill="#354D56" >предметной области и их определения.</text>
+</g>
+<g id="type-adr"><title>Архитектурное решение</title>
+<rect x="904" y="1432" width="420" height="140" rx="9" fill="#EDF0EB" stroke="none"/>
+<path d="M 922 1454 h 10 l 5 5 v 13 h -15 z m 10 0 v 5 h 5 M 925 1464 h 9 m -9 4 h 7" fill="none" stroke="#426265" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="949" y="1471" class="rowtitle" fill="#192F3B" >Архитектурное решение</text>
+<text x="922" y="1500" class="ref" fill="#31545B" >04-decisions/adr-NNN-*.md</text>
+<text x="922" y="1532" class="body" fill="#354D56" >Общий выбор для нескольких артефактов,</text>
+<text x="922" y="1555" class="body" fill="#354D56" >его альтернативы и последствия.</text>
+</g>
+<g id="type-decision-record"><title>Локальное решение</title>
+<rect x="1332" y="1432" width="420" height="140" rx="9" fill="#EDF0EB" stroke="none"/>
+<path d="M 1350 1454 h 10 l 5 5 v 13 h -15 z m 10 0 v 5 h 5 M 1353 1464 h 9 m -9 4 h 7" fill="none" stroke="#426265" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="1377" y="1471" class="rowtitle" fill="#192F3B" >Локальное решение</text>
+<text x="1350" y="1500" class="ref" fill="#31545B" >dr-&lt;артефакт&gt;-&lt;тема&gt;.md</text>
+<text x="1350" y="1532" class="body" fill="#354D56" >Отдельный файл рядом с владельцем</text>
+<text x="1350" y="1555" class="body" fill="#354D56" >в требованиях или спецификациях.</text>
+</g>
+</g>
+</svg>
