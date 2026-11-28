@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 
-WORKFLOW = (Path(__file__).resolve().parents[3] / "mspx-sync" /
+WORKFLOW = (Path(__file__).resolve().parents[3] / "sync" /
             "references" / "merge-workflow.md")
 
 

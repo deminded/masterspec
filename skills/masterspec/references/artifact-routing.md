@@ -1,6 +1,6 @@
 # Маршрутизация артефактов: тип → шаблон → путь → slug
 
-Справочник используют `mspx-propose` (при создании change в `changes/<name>/new/`), `mspx-sync` (при копировании new/ в целевые директории фабрики), `derive` и `recover`.
+Справочник используют `mspx:propose` (при создании change в `changes/<name>/new/`), `mspx:sync` (при копировании new/ в целевые директории фабрики), `derive` и `recover`.
 
 ---
 

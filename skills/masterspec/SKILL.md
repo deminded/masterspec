@@ -45,9 +45,9 @@ allowed-tools:
 | Лаконичная строгая запись | `references/spec-writing.md` | При генерации, правке и вычитке артефакта |
 | Контракт живой эксплуатации (`OE`) | `references/operational-envelope.md` | При генерации/проверке `fn`, `tc`, `scn`, `lp`, `api`, `trace` |
 | Промышленный tc-стандарт | `references/test-case-standard.md` | При генерации/проверке `tc-acc`, `tc-int`, `tc-flt` |
-| Детерминированный OE pre-gate | `scripts/check-operational-envelope.py` | Перед LLM-осями `mspx-review layer=req|spec` |
+| Детерминированный OE pre-gate | `scripts/check-operational-envelope.py` | Перед LLM-осями `mspx:review layer=req|spec` |
 | Gate телеметрии verify-report | `scripts/check-verify-report.py` | После сборки каждого `verify-report.md` |
-| Граница change от mspx-propose | `scripts/check-change-scope.py` | Перед mspx-review и mspx-sync |
+| Граница change от mspx:propose | `scripts/check-change-scope.py` | Перед mspx:review и mspx:sync |
 | Маршрутизация тип→шаблон→путь→slug | `references/artifact-routing.md` | При создании/размещении артефакта |
 | Переносимые имена и UTC timestamp `YYYYMMDDTHHMMZ` | `references/file-naming.md` | Перед созданием файла/каталога, включая служебные; при переименовании старых отчётов |
 | Раскладки: два корня (specs-root/changes-root), резолвинг, режим openspec | `references/layout-modes.md` | При старте любой операции — шаг «найди фабрику» |
@@ -94,6 +94,8 @@ allowed-tools:
 
 ## 4. Карта команд GigaCode
 
+В чате команда вычитки пишется `/mspx-review`, а сервис вызывает скилл по имени `mspx:review`. Эта пара форм действует для каждой операции в таблице.
+
 | Задача | Команды |
 |---|---|
 | Подключить проект, создать change, посмотреть состояние | `/mspx-init`, `/mspx-new`, `/mspx-status` |
@@ -106,7 +108,7 @@ allowed-tools:
 | Исследовать источники, породить слой, восстановить модель | `/mspx-explore`, `/mspx-derive`, `/mspx-recover` |
 | Преобразовать форму артефакта, собрать проекцию, пакет правил или автотесты | `/mspx-migrate`, `/mspx-expose`, `/mspx-pack`, `/mspx-testgen` |
 
-Оркестратор делегирует создание отдельного артефакта скиллу `mspx-gen`. Перестроение индекса — общая операция по `references/index-canonical.md`.
+Оркестратор делегирует создание отдельного артефакта скиллу `mspx:gen`. Перестроение индекса — общая операция по `references/index-canonical.md`.
 
 ## 5. Ключевые правила ведения
 
@@ -115,7 +117,7 @@ allowed-tools:
 3. **YAML-фронтматтер обязателен** (codemap: + `generated: true`).
 4. **Связи по slug:** `-> slug`, снизу вверх. Ссылки на код — только в codemap, формат `file:line`.
 5. **Неполное знание не прячется** — `status: draft` + «Открытые вопросы».
-6. **Изменения — через `mspx-propose` → `mspx-sync`, не правкой артефактов напрямую** (первичная генерация слоёв — `mspx-derive`/`mspx-recover`, генерируемая карта кода обновляется при сверке фактической реализации в релизной ветке).
+6. **Изменения — через `mspx:propose` → `mspx:sync`, не правкой артефактов напрямую** (первичная генерация слоёв — `mspx:derive`/`mspx:recover`, генерируемая карта кода обновляется при сверке фактической реализации в релизной ветке).
 7. **Новый термин = запись в глоссарий.**
 8. **Single-source** — не повторяй одно в разных артефактах, ставь ссылку.
 
@@ -128,8 +130,8 @@ allowed-tools:
 - **`decision-node.md`** — узел-РЕШЕНИЕ: где есть реальная развилка, не исполняй, а дай дивергенцию вариантов → выбор → decision record (ADR). Парный к узлу-ИСПОЛНЕНИЮ.
 - **`element-workflow.md`** — узел-ИСПОЛНЕНИЕ: планировщик → исполнитель(и) → ПРИЁМЩИК (сводит редакции в одну, single-source, на месте).
 - **`enforcement.md`** — гейты как мандаты, не советы: hard-gate блокирует переход; основание для «Согласовано» даёт владелец по конкретной редакции. Жёсткость дозируется.
-- **`verification-axes.md`** — 5 осей вычитки (предмет mspx-review): статика (элемент/слой/межслой) · динамика (прогон содержания + прогон годности для следующего слоя) · негатив (состязательный прогон), включая OE hard gates.
-- **`context-isolation.md`** — изоляция контекста (режим `context=lean`): скилл = диспетчер по файлам (держит план + пути + сводки, не содержимое); тяжёлое чтение делегируется субагентам через файлы. Параметр `context=lean` у `mspx-derive`/`mspx-propose`/`mspx-review`/`mspx-recover`/`mspx-sync` (`mspx-gen`/`mspx-explore` — нет: атомарен / уже lean). Для моделей с ограниченным контекстом.
+- **`verification-axes.md`** — 5 осей вычитки (предмет mspx:review): статика (элемент/слой/межслой) · динамика (прогон содержания + прогон годности для следующего слоя) · негатив (состязательный прогон), включая OE hard gates.
+- **`context-isolation.md`** — изоляция контекста (режим `context=lean`): скилл = диспетчер по файлам (держит план + пути + сводки, не содержимое); тяжёлое чтение делегируется субагентам через файлы. Параметр `context=lean` у `mspx:derive`/`mspx:propose`/`mspx:review`/`mspx:recover`/`mspx:sync` (`mspx:gen`/`mspx:explore` — нет: атомарен / уже lean). Для моделей с ограниченным контекстом.
 
 - `generation-loop.md` описывает цикл генерации и контроля одного артефакта.
 - `guardrails.md` задаёт подключение и отбор внешних правил.

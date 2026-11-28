@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[3]
-SCRIPTS = ROOT / "mspx-import-from-openspec/scripts"
-FIXTURE = ROOT / "mspx-import-from-openspec/examples/code-factory"
+SCRIPTS = ROOT / "import-from-openspec/scripts"
+FIXTURE = ROOT / "import-from-openspec/examples/code-factory"
 sys.path.insert(0, str(SCRIPTS))
 import prepare_workspace as helper
 sys.path.remove(str(SCRIPTS))
@@ -34,7 +34,7 @@ class WorkspaceCase(unittest.TestCase):
         cls.addClassCleanup(template.cleanup)
         cls.template = Path(template.name) / "project"
         shutil.copytree(FIXTURE / "before", cls.template)
-        subprocess.run([sys.executable, str(ROOT / "mspx-init/scripts/init_project.py"),
+        subprocess.run([sys.executable, str(ROOT / "init/scripts/init_project.py"),
                         "--project", str(cls.template), "--adopt-schema"], check=True, capture_output=True)
 
         def git(*args):

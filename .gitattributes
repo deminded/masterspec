@@ -5,6 +5,6 @@
 *.yaml text eol=lf
 *.json text eol=lf
 # Import fixtures contain SHA256 snapshots; keep identical bytes on Windows/POSIX.
-skills/mspx-import-from-openspec/examples/code-factory/** text eol=lf
+skills/import-from-openspec/examples/code-factory/** text eol=lf
 # Preserve the upstream bytes checked against schemas/manifest.json SHA-256.
 skills/masterspec/scripts/schemas/** -text !eol

@@ -263,7 +263,7 @@ def publish(project, change, scripts, action, baseline, route):
 def exercise(installed, project, route, openspec):
     project.mkdir()
     scripts = installed / "skills/masterspec/scripts"
-    init = installed / "skills/mspx-init/scripts/init_project.py"
+    init = installed / "skills/init/scripts/init_project.py"
     for status in ("installed", "unchanged"):
         actual = json.loads(run(project, PY, init, "--project", project).stdout)
         expect(actual["status"] == status, str(actual))
@@ -345,7 +345,7 @@ def exercise(installed, project, route, openspec):
     expect(moved["base_commit"] == previous_sha and len(moved["archived"]) == 1, str(moved))
     archive = Path(moved["archived"][0])
     expect(not change.exists() and (archive / "certification-report.md").is_file(), "Archive incomplete")
-    archive_cmd = [PY, installed / "skills/mspx-archive/scripts/archive_change.py", "--project", project, name]
+    archive_cmd = [PY, installed / "skills/archive/scripts/archive_change.py", "--project", project, name]
     repeat = json.loads(run(project, *archive_cmd).stdout)
     expect(repeat["result"] == "already-archived" and Path(repeat["archive"]) == archive, str(repeat))
     commit(project, "Open successor and retain archived evidence")

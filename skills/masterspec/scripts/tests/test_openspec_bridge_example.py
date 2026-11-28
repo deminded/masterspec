@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
-EXAMPLE = ROOT / "mspx-import-from-openspec/examples/code-factory/replay.py"
+EXAMPLE = ROOT / "import-from-openspec/examples/code-factory/replay.py"
 SPEC = importlib.util.spec_from_file_location("openspec_example", EXAMPLE)
 example = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(example)

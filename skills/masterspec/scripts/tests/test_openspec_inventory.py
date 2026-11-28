@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[3] / "mspx-import-from-openspec/scripts/openspec_inventory.py"
+SCRIPT = Path(__file__).resolve().parents[3] / "import-from-openspec/scripts/openspec_inventory.py"
 SPEC = importlib.util.spec_from_file_location("openspec_inventory", SCRIPT)
 INVENTORY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(INVENTORY)

@@ -215,7 +215,7 @@ def context(root, name, meta):
 
 
 def archive_module():
-    path = BRANCH_DIR.parents[1] / "mspx-archive/scripts/archive_change.py"
+    path = BRANCH_DIR.parents[1] / "archive/scripts/archive_change.py"
     spec = spec_from_file_location("mspx_release_archiver", path)
     archiver = module_from_spec(spec)
     spec.loader.exec_module(archiver)

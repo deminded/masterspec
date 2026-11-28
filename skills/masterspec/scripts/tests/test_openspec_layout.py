@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-INIT = SCRIPTS.parents[1] / "mspx-init" / "scripts" / "init_project.py"
+INIT = SCRIPTS.parents[1] / "init" / "scripts" / "init_project.py"
 OPENSPEC = shutil.which("openspec")
 
 
@@ -233,7 +233,7 @@ class MergeWorkflowNoHardcodedRoots(unittest.TestCase):
     хардкодить masterspec/ — в openspec-режиме такой rollback молча не откатывает."""
 
     def test_executable_fences_use_resolved_roots(self):
-        ref = (Path(__file__).parents[1].parent / ".." / "mspx-sync" /
+        ref = (Path(__file__).parents[1].parent / ".." / "sync" /
                "references" / "merge-workflow.md").resolve().read_text(encoding="utf-8")
         bad = []
         fence_lang = None

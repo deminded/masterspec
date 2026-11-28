@@ -12,7 +12,7 @@ MasterSpec помогает команде ответить на два вопр
 
 Понадобятся корпоративный GigaCode CLI с менеджером расширений, Git, Bash (на Windows — Git Bash), Python 3.10+ с модулем `venv` и Node.js 20.19+. Ниже используется проверенная версия OpenSpec CLI 1.13.2. Совместимость с 2.x пока не подтверждена. [Установка GigaCode](https://gitverse.ru/docs/ai/ai-assistant-gigacode/getting-started-with-gigacode/quick-start/) · [OpenSpec 1.13.2](https://github.com/Fission-AI/OpenSpec/tree/v1.13.2).
 
-1. Возьмите исходники кандидата командой `git clone --branch feat/masterspec-v4 https://github.com/deminded/masterspec.git masterspec-extension` и перейдите в `masterspec-extension`. Также доступен [ZIP исходников этой ветки](https://github.com/deminded/masterspec/archive/refs/heads/feat/masterspec-v4.zip). Если у вас уже есть собранный `masterspec-4.0.0.zip`, распакуйте его в постоянный каталог. Корень расширения содержит `gigacode-extension.json`, `skills/` и `commands/`.
+1. Возьмите исходники кандидата командой `git clone --branch feat/masterspec-v4 https://github.com/deminded/masterspec.git masterspec-extension` и перейдите в `masterspec-extension`. Также доступен [ZIP исходников этой ветки](https://github.com/deminded/masterspec/archive/refs/heads/feat/masterspec-v4.zip). Если у вас уже есть собранный `mspx-4.0.0.zip`, распакуйте его в постоянный каталог. Корень расширения содержит `gigacode-extension.json`, `skills/` и `commands/`.
 2. Создайте виртуальное окружение для проверок. Выполняйте команды из корня расширения. На Linux и macOS:
 
    ```sh
@@ -36,7 +36,7 @@ MasterSpec помогает команде ответить на два вопр
    gigacode --version
    ```
 
-4. Перейдите в Git-проект со спецификацией и запустите `gigacode`. В сессии GigaCode установите расширение, указав полный путь к каталогу из шага 1. Затем подключите проект.
+4. Перейдите в Git-проект со спецификацией и запустите `gigacode`. Если вы испытывали предыдущую сборку v4, откройте `/extensions manage` и удалите из GigaCode прежнее расширение `masterspec`, чтобы у команд был один обработчик. Установите новую сборку по полному пути из шага 1, проверьте в менеджере расширений, что активно `mspx`, и подключите проект.
 
    ```text
    /extensions install /полный/путь/к/расширению
@@ -44,11 +44,13 @@ MasterSpec помогает команде ответить на два вопр
    /mspx-init
    ```
 
-5. В терминале из корня проекта выполните `openspec schema validate masterspec-v4`. Успешная проверка завершится с кодом 0. В GigaCode вызовите `/mspx-status`. В новом проекте ожидается сообщение об отсутствии активных пакетов. Пробный пакет создавать не требуется.
+5. В терминале из корня проекта выполните `openspec schema validate masterspec-v4`. Успешная проверка завершится с кодом 0. Для проверки в чате GigaCode вызовите `/mspx-status`, а через сервис — скилл `mspx:status` в том же проекте. В новом проекте оба вызова должны сообщить об отсутствии активных пакетов.
 
 Init устанавливает ресурсы в `openspec/schemas/masterspec-v4/`. При конфликте с настройками проекта он показывает различия. Пакеты без явно указанной схемы перечисляются до смены схемы по умолчанию. Порядок перехода описан в [изменениях версии](CHANGELOG.md). Перед первым feature-PR добавьте правила Git для рабочих каталогов и блокировок из [плейбука](PLAYBOOK.md).
 
 ## Выбор команды
+
+В чате вычитка вызывается командой `/mspx-review`. Сервис GigaCode вызывает тот же скилл по имени `mspx:review`. Так же команда `/mspx-impl-plan` вызывает скилл `mspx:impl-plan`.
 
 | Задача | Команды |
 |---|---|
@@ -72,8 +74,8 @@ Init устанавливает ресурсы в `openspec/schemas/masterspec-v
 ```sh
 python -m pip install pytest
 python tools/build_extension.py
-python -m pytest -q skills/masterspec/scripts/tests
-python tools/smoke_release.py dist/masterspec-4.0.0.zip
+python -m pytest -q skills/masterspec/scripts/tests tools/tests
+python tools/smoke_release.py dist/mspx-4.0.0.zip
 ```
 
-Собранный файл — `dist/masterspec-4.0.0.zip`. Для интеграционных тестов `openspec` должен быть в PATH. На Windows поставьте каталог `Git/bin` перед `Windows/System32` в PATH текущего терминала для проверок с Git Bash.
+Собранный файл — `dist/mspx-4.0.0.zip`. Для интеграционных тестов `openspec` должен быть в PATH. На Windows поставьте каталог `Git/bin` перед `Windows/System32` в PATH текущего терминала для проверок с Git Bash.

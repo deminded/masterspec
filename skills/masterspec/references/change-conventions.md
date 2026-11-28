@@ -1,6 +1,6 @@
 # Соглашения про changes/
 
-Как организована директория изменений фабрики. Документ читают workflow-скиллы `mspx-propose` (создаёт change, шаг 3), `mspx-impl-plan`, `mspx-apply`, `mspx-sync`, `mspx-archive`.
+Как организована директория изменений фабрики. Документ читают workflow-скиллы `mspx:propose` (создаёт change, шаг 3), `mspx:impl-plan`, `mspx:apply`, `mspx:sync`, `mspx:archive`.
 
 ---
 
@@ -40,10 +40,10 @@ openspec/
 
 Шапка со статусом + 8 секций. Шаблон — `../templates/tpl-change.md`. Формат детально — `change-format.md` (рядом).
 
-Новые change от `mspx-propose` содержат `> **Область**: spec-only`: изменения только `01/02`,
+Новые change от `mspx:propose` содержат `> **Область**: spec-only`: изменения только `01/02`,
 словаря и относящихся к ним решений `04`. Нижние зависимости отмечаются в route-run как
 `deferred-to-implementation`, без изменений codemap и предложений по коду.
-Маркер проверяют `check-change-scope.py` и семантическая вычитка `mspx-review layer=change`.
+Маркер проверяют `check-change-scope.py` и семантическая вычитка `mspx:review layer=change`.
 Маркер обязателен и для маршрута implementation. Проект и план реализации находятся вне дельты change.md.
 
 Секции:
@@ -60,19 +60,19 @@ openspec/
 
 Появляется, когда change добавляет новые артефакты целиком (новый `fn-`, `cmp-`, `scn-`, `adr-` и т. д.). Имя файла = slug артефакта. YAML-фронтматтер обязателен. Статус по типу (`meta_model.md §6.1.2`): артефакты слоёв — `status: draft`; `adr-` — `proposed`; `dr-` — `accepted`. Шаблон — соответствующий `../templates/tpl-*.md` по `type:`.
 
-При `mspx-sync` файл копируется в целевую директорию фабрики по таблице из `references/artifact-routing.md`.
+При `mspx:sync` файл копируется в целевую директорию фабрики по таблице из `references/artifact-routing.md`.
 
 ### 2.3. `.research/<role>.yaml` — опционально
 
-Результаты работы `mspx-explore` (structured research кодовой базы). Используются
-`mspx-impl-plan` / `mspx-apply` для точной привязки изменений к коду. `mspx-propose` не создаёт и не читает
+Результаты работы `mspx:explore` (structured research кодовой базы). Используются
+`mspx:impl-plan` / `mspx:apply` для точной привязки изменений к коду. `mspx:propose` не создаёт и не читает
 `.research/code/`. Локальные материалы лежат в `.research/<source>/`, где source — `code` или `docs`.
 Свидетельства для аудита сохраняй в отчётах пакета. Архивная квитанция проверяет эти отчёты. Каталог
 `.research/` и сводка `.research-notes.md` остаются в рабочей копии.
 
 ### 2.4. План фичи
 
-После согласования `mspx-impl-plan` готовит `tasks.md` для каждого маршрута. Для spec-only укажи изменяемые нормы и их проверяемые постусловия. Для implementation дополнительно подготовь `design.md` с привязкой к точкам реализации и затем опиши задачи по коду. Пакет готов к PR при `next=feature-pr`. `mspx-propose` работает с нормативной дельтой и сохраняет границы чтения и записи.
+После согласования `mspx:impl-plan` готовит `tasks.md` для каждого маршрута. Для spec-only укажи изменяемые нормы и их проверяемые постусловия. Для implementation дополнительно подготовь `design.md` с привязкой к точкам реализации и затем опиши задачи по коду. Пакет готов к PR при `next=feature-pr`. `mspx:propose` работает с нормативной дельтой и сохраняет границы чтения и записи.
 
 ---
 
@@ -92,7 +92,7 @@ openspec/
 
 ## 4. Гибридный формат change (diff vs new/)
 
-Выбор делается при создании change (`mspx-propose`, шаг 3). Правила — в `change-format.md` (рядом). Сводка:
+Выбор делается при создании change (`mspx:propose`, шаг 3). Правила — в `change-format.md` (рядом). Сводка:
 
 | Тип правки | Формат |
 |---|---|
@@ -100,7 +100,7 @@ openspec/
 | Правка раздела `## ...` целиком | diff-блок `replace-section` |
 | Новый `cap-*` внутри существующего `cmp-` | diff-блок `add-subsection` |
 | Новый артефакт целиком (новый `fn-`, `cmp-`, `scn-`, `alg-`, `adr-`, `dr-`, ...) | файл в `new/<slug>.md` |
-| Удаление артефакта целиком | только §2.3 и §6 change.md, файл не трогаем до mspx-sync |
+| Удаление артефакта целиком | только §2.3 и §6 change.md, файл не трогаем до mspx:sync |
 
 ---
 
@@ -110,7 +110,7 @@ openspec/
 
 ## 6. Откат
 
-Единая процедура — `../../mspx-sync/references/merge-workflow.md §1.2`:
+Единая процедура — `../../sync/references/merge-workflow.md §1.2`:
 существовавшие цели восстанавливаются из baseline-коммита; созданные транзакцией
 файлы удаляются по её точному манифесту после проверки хешей и границ.
 Один `git checkout/restore` не удаляет ADDED untracked-файлы и не является полным откатом.

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 
-SCRIPTS = Path(__file__).resolve().parents[3] / "mspx-import-from-openspec/scripts"
+SCRIPTS = Path(__file__).resolve().parents[3] / "import-from-openspec/scripts"
 sys.path.insert(0, str(SCRIPTS))
 import check_import as gate
 

@@ -13,7 +13,7 @@ fixture_spec = importlib.util.spec_from_file_location("archive_workflow_fixture"
 fixtures = importlib.util.module_from_spec(fixture_spec)
 fixture_spec.loader.exec_module(fixtures)
 
-SCRIPT = Path(__file__).resolve().parents[3] / "mspx-archive/scripts/archive_change.py"
+SCRIPT = Path(__file__).resolve().parents[3] / "archive/scripts/archive_change.py"
 archiver = fixtures.module("archive_change_v4", SCRIPT)
 
 

@@ -23,7 +23,7 @@
 
 Выбор ДОПУСТИМЫХ нотаций под конкретный проект (guardrails: что разрешено/предпочтительно в данной
 фабрике) — задача **Фазы 5**. Инфраструктура guardrails в 3.0 уже заведена (паттерн
-`patterns/guardrails.md`, параметр `guardrails=` в `derive`/`gen`/`mspx-propose`/`mspx-review`), но per-project
+`patterns/guardrails.md`, параметр `guardrails=` в `derive`/`gen`/`mspx:propose`/`mspx:review`), но per-project
 рестрикция набора нотаций через неё — ещё не обкатана (ROADMAP). До неё `gen` выбирает нотацию по
 таблице «тип поведения → нотация» ниже.
 
@@ -92,7 +92,7 @@ Membership `notation` (по этому реестру), парность и па
   синхронные/асинхронные вызовы. При выносе в сайдкар: `sequence`-формат
   (`<slug>.sequence.mmd`/`.puml`), см. `patterns/sidecar-formats.md`.
 - **Verify:** структурная валидность сайдкара — непустой, без markdown-огородок ``` (полного парсера
-  Mermaid/PlantUML в детекторе нет, `mspx-gen` §структурная валидность); секция «Участники» с
+  Mermaid/PlantUML в детекторе нет, `mspx:gen` §структурная валидность); секция «Участники» с
   маппингом на `cmp/cap` — **O2** (см. семантический инвариант выше).
 
 ### `workflow` — Mermaid flowchart

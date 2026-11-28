@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 import zipfile
@@ -14,7 +15,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ("gigacode-extension.json", "GIGACODE.md", "README.md", "PLAYBOOK.md", "CHANGELOG.md", "masterspec.png")
-INTERNAL_SKILLS = {"masterspec", "mspx-gen"}
+INTERNAL_SKILLS = {"masterspec", "gen"}
 IGNORED_DIRECTORIES = {".git", "__pycache__", ".pytest_cache", ".venv"}
 VERBATIM = "skills/masterspec/scripts/schemas/"
 
@@ -31,20 +32,30 @@ def metadata(path):
 
 def inventory(root):
     manifest = json.loads((root / "gigacode-extension.json").read_text(encoding="utf-8"))
+    namespace = manifest["name"]
+    if namespace != "mspx":
+        raise ValueError(f"Expected extension namespace mspx, got {namespace!r}")
     if (manifest["skills"], manifest["commands"], manifest["contextFileName"]) != ("skills", "commands", "GIGACODE.md"):
         raise ValueError("Manifest must reference the installed skills, commands and context")
     commands = {p.stem: p for p in (root / "commands").glob("*.md")}
     skills = {p.name for p in (root / "skills").iterdir() if p.is_dir()}
-    if not INTERNAL_SKILLS.issubset(skills) or set(commands) != skills - INTERNAL_SKILLS:
-        raise ValueError(f"Unexpected command/skill difference: {set(commands) ^ (skills - INTERNAL_SKILLS)}")
+    if missing := INTERNAL_SKILLS - skills:
+        raise ValueError(f"Missing internal skills: {sorted(missing)}")
+    expected_commands = {f"{namespace}-{name}" for name in skills - INTERNAL_SKILLS}
+    if set(commands) != expected_commands:
+        raise ValueError(f"Unexpected command/skill difference: {sorted(set(commands) ^ expected_commands)}")
     for name in sorted(skills):
+        if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", name) or name.startswith(namespace + "-"):
+            raise ValueError(f"Expected an unprefixed local skill name, got {name!r}")
         fields, _ = metadata(root / "skills" / name / "SKILL.md")
         if fields.get("name") != name:
             raise ValueError(f"Skill name differs from its directory: {name}")
-        if name in commands:
-            _, body = metadata(commands[name])
-            if not name.startswith("mspx-") or f"`{name}`" not in body:
-                raise ValueError(f"Command must delegate to its matching skill: {name}")
+        if name not in INTERNAL_SKILLS:
+            command = f"{namespace}-{name}"
+            _, body = metadata(commands[command])
+            targets = set(re.findall(r"`([a-z][a-z0-9-]*:[a-z][a-z0-9-]*)`", body))
+            if targets != {f"{namespace}:{name}"}:
+                raise ValueError(f"Command /{command} must delegate to {namespace}:{name}")
 
     paths = [root / name for name in DOCS]
     for folder in ("skills", "commands"):
