@@ -161,7 +161,9 @@ def make_corpus(project, route):
     root = project / "openspec/specs"
     write(root / "00-masterspec-index.md", f"# Billing\n\n[fn-credits]({FN})\n")
     write(root / PASSPORT, "---\ntype: automated-system\nslug: as-billing\n---\n# Billing\n")
-    write(root / FN, "---\ntype: function\nslug: fn-credits\ncriticality: low\n---\n"
+    write(root / FN, "---\ntype: function\nslug: fn-credits\n"
+          f"provenance:\n- docs:openspec/specs/{PASSPORT}#billing\n"
+          "- docs:openspec/specs/00-masterspec-index.md#billing\ncriticality: low\n---\n"
           "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
           f"\n## Acceptance\n{OLD}\n")
     if route == "implementation":

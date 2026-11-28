@@ -184,6 +184,80 @@ class WorkflowTest(unittest.TestCase):
         self.write(self.change / "certification-report.md", f"EVIDENCE: Recorded checks\ncertification: {label}\n")
         return self.cli("record", "certify", "--verdict", "partial" if partial else "pass")
 
+    def test_sync_checks_canonical_index_on_mixed_additions_and_removal(self):
+        fn = "01-requirements/02-functions/fn-new.md"
+        decision = "01-requirements/02-functions/dr-local.md"
+        api = "02-specifications/04-apis/external/api-news.md"
+        sidecar = "02-specifications/04-apis/external/api-news.openapi.yaml"
+        glossary = "00-glossary.md"
+        index = "00-masterspec-index.md"
+        artifacts = [
+            ("fn", fn, "---\ntype: function\nslug: fn-new\n---\n# New function\n"),
+            ("dr", decision, "---\ntype: decision-record\nslug: dr-local\nabout: fn-new\n---\n# Decision\n"),
+            ("api", api, "---\ntype: api\nslug: api-news\nscope: external\n"
+                         "sidecar: api-news.openapi.yaml\nsidecar_format: openapi-3.1\n---\n# News\n"),
+            ("glossary", glossary, "# Glossary\n"),
+        ]
+        self.cli("new")
+        self.write(self.change / "proposal.md", "Publish the reviewed contract.\n")
+        lines = ["# Change: send", "> **Статус**: Черновик", "> **Область**: spec-only",
+                 "## 2. Затронутые артефакты", "### 2.1. MODIFIED", "Нет изменений.",
+                 "### 2.2. ADDED", "| # | Тип | Slug | Путь | Описание |", "|---|---|---|---|---|"]
+        for number, (kind, name, content) in enumerate(artifacts, 1):
+            path = Path(name)
+            lines.append(f"| {number} | {kind} | {path.stem} | {name} | Added |")
+            self.write(self.change / "new" / path.name, content)
+        self.write(self.change / "new" / Path(sidecar).name, "openapi: 3.1.0\n")
+        lines.extend(["### 2.3. REMOVED", "| # | Тип | Slug | Путь | Описание |",
+                      "|---|---|---|---|---|", f"| 1 | fn | fn-send | {TARGET} | Removed |",
+                      "## 4. MODIFIED", "Нет изменений.", "## 5. ADDED"])
+        lines.extend(f"- `new/{p.name}` — new" for p in (self.change / "new").iterdir())
+        self.write(self.change / "change.md", "\n".join(lines) + "\n")
+        self.planned()
+        self.integrate()
+        self.cli("gate", "sync")
+
+        paths = [name for _, name, _ in artifacts] + [sidecar, TARGET, index]
+        old = {name: flow.file_hash(self.specs / name) if (self.specs / name).exists() else None
+               for name in paths}
+        for _, name, content in artifacts:
+            self.write(self.specs / name, content)
+        (self.specs / TARGET).unlink()
+        self.write(self.change / "apply-report.md", "Applied\ncertification: pending\n")
+        fn_row = f" - `{fn}` # New function"
+        api_row = f" + `{api}` # News (+yaml)"
+        doc = (f"## 1. Паспорт\n - `{decision}` # manual note\n## 2. Общие артефакты\n - `{glossary}`\n"
+               f"## 3. Требования\n### 3.2. Функции\n{fn_row}\n"
+               f"## 4. Спецификации\n### 4.5. Внешние API\n{api_row}\n"
+               f"## 5. Кодовая база\n### 5.2. Component maps\n - `{decision}` # Preserved\n"
+               f"## 7. Белые пятна\n### 3.2. Предложение\n - `{TARGET}` # Historical reference\n")
+
+        def record(contents, *, ok=False):
+            self.write(self.specs / index, contents)
+            targets = []
+            for name in paths:
+                path = self.specs / name
+                if path.is_file() or old[name] is not None:
+                    targets.append({"path": name, "before_sha256": old[name],
+                                    "after_sha256": flow.file_hash(path) if path.is_file() else None})
+            self.write(self.change / "apply-transaction.json",
+                       json.dumps({"baseline_sha": self.baseline, "targets": targets}))
+            return self.cli("record", "sync", ok=ok)
+
+        self.assertIn("Missing published sidecar", record(doc)["error"])
+        self.write(self.specs / sidecar, "openapi: 3.1.0\n")
+        for wrong, culprit in [
+                (doc.replace(fn_row, f"See `{fn}`").replace(api_row, api_row + " mentions `" + fn + "`"), fn),
+                (doc.replace(fn_row, fn_row + f"\n - `{decision}`"), decision),
+                (doc.replace(api_row, api_row + f"\n + `{sidecar}`"), sidecar),
+                (doc.replace(api_row, f" ? `{api}`"), api),
+                (doc.replace("### 4.5.", "### 4.4."), api),
+                (doc.replace(f" - `{glossary}`\n", ""), glossary),
+                (doc.replace(fn_row, fn_row + f"\n - `{TARGET}`"), TARGET)]:
+            with self.subTest(culprit=culprit):
+                self.assertIn(culprit, record(wrong)["error"])
+        self.assertEqual(record(doc, ok=True)["next"], "commit-sync")
+
     def test_full_release_and_partial_recertification(self):
         self.staged()
         self.assertEqual(self.cli("status")["status"], "Черновик")

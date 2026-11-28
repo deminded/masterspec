@@ -353,13 +353,15 @@ Tool: Write
 
 ### 8.6. Очистка
 
-После создания финального артефакта (`<service>.md` или `change.md` готов и прошёл ревью) каталог `.research/` и `.research-notes.md` можно удалить. Они не коммитятся — добавить в `.gitignore`:
+После создания и вычитки финального артефакта перенеси нужные свидетельства в его отчёт. Каталог `.research/` и сводка `.research-notes.md` служат для локального возобновления работы. Их можно удалить, когда работа завершена. Для активного и архивированного пакета добавь в проектный `.gitignore` следующие правила.
 
 ```
-openspec/specs/.research/
-openspec/specs/.research-notes.md
-openspec/changes/*/.research/
-openspec/changes/*/.research-notes.md
+/openspec/specs/.research/
+/openspec/specs/.research-notes.md
+/openspec/changes/*/.research/
+/openspec/changes/*/.research-notes.md
+/openspec/changes/archive/*/.research/
+/openspec/changes/archive/*/.research-notes.md
 ```
 
 Если `.gitignore` отсутствует — создать или предупредить пользователя, что эти пути не должны попасть в коммит.

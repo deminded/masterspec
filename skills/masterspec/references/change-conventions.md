@@ -66,8 +66,9 @@ openspec/
 
 Результаты работы `mspx-explore` (structured research кодовой базы). Используются
 `mspx-impl-plan` / `mspx-apply` для точной привязки изменений к коду. `mspx-propose` не создаёт и не читает
-`.research/code/`. После `mspx-sync` и `mspx-archive` директория сохраняется внутри
-архива для аудита. Реальное расположение research: `.research/<source>/`, где source — `code` или `docs`.
+`.research/code/`. Локальные материалы лежат в `.research/<source>/`, где source — `code` или `docs`.
+Свидетельства для аудита сохраняй в отчётах пакета. Архивная квитанция проверяет эти отчёты. Каталог
+`.research/` и сводка `.research-notes.md` остаются в рабочей копии.
 
 ### 2.4. План фичи
 

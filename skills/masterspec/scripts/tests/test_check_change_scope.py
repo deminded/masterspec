@@ -348,6 +348,58 @@ class ScopeTests(unittest.TestCase):
             self.document(added=[("api", "api-send", API)])
             self.assert_blocked()
 
+    def test_cli_accepts_provenance_lists_before_a_declared_machine_pair(self):
+        machine = "api-send.openapi.yaml"
+        self.write(f"changes/send/new/{machine}", "openapi: 3.1.0\n")
+        sources = [
+            "provenance: [docs:guide#send, code:src/send.py:12]\n",
+            "provenance:\n  - docs:guide#send\n  - code:src/send.py:12\n",
+            "provenance: # sources\n- docs:guide#send\n# implementation\n- 'code:src/send.py:12'\n",
+        ]
+        for provenance in sources:
+            with self.subTest(provenance=provenance):
+                self.artifact("changes/send/new/api-send.md", "api", "api-send",
+                              provenance + f"sidecar: {machine}\nsidecar_format: openapi-3.1\n")
+                self.document(added=[("api", "api-send", API)])
+                result = subprocess.run([sys.executable, str(SCRIPT), str(self.change), "--factory", str(self.factory)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("PASS:", result.stdout)
+
+    def test_provenance_list_ends_at_next_key_and_preserves_scope_checks(self):
+        self.document(modified=[("api", "api-send", API)])
+        for extra, error in [
+            ("slug: api-send\n", "duplicate slug"),
+            ("type: function\n", "duplicate type"),
+            ("provenance: []\n", "duplicate provenance"),
+            ("sidecar: *outside\n", "sidecar must be a plain or simply quoted scalar"),
+            ("<<: *outside\n", "unsupported frontmatter key"),
+            ("'sidecar': ../outside.yaml\n", "unsupported frontmatter key"),
+            ("sidecar_format: openapi-3.1\nsidecar: ../outside.yaml\n", "non-canonical path"),
+            ("block: ../outside\n", "non-canonical path"),
+            ("owner: team\n- stray item\n", "unsupported frontmatter key"),
+        ]:
+            with self.subTest(extra=extra):
+                self.artifact(API, "api", "api-send", "provenance:\n- docs:guide#send\n" + extra)
+                with self.assertRaisesRegex(ValueError, error):
+                    CHECKER.check(self.change)
+
+    def test_path_and_artifact_type_diagnostics(self):
+        for path, error in [
+            (FN + "/", "empty (trailing separator)"),
+            (FN.replace("02-functions/", "02-functions//"), "empty (repeated separator)"),
+            ("01-requirements/../fn-send.md", "segment 2 is '..'"),
+        ]:
+            with self.subTest(path=path):
+                self.document(modified=[("function", "fn-send", path)])
+                with self.assertRaises(ValueError) as caught:
+                    CHECKER.check(self.change)
+                self.assertIn(path, str(caught.exception))
+                self.assertIn(error, str(caught.exception))
+        self.document(modified=[("system-passport", "fn-send", FN)])
+        with self.assertRaisesRegex(ValueError, r"system-passport.*artifact-routing\.md"):
+            CHECKER.check(self.change)
+
     def test_metadata_routing_cannot_escape_clean_declaration(self):
         self.artifact("changes/send/new/fn-send.md", sidecar="block: ../../src\n")
         self.document(added=[("function", "fn-send", FN)])

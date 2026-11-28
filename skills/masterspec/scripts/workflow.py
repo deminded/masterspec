@@ -89,6 +89,35 @@ def file_hash(path):
     return digest(plain(path).read_bytes())
 
 
+def index_sections():
+    """Read the type/section assignments from the same registry used for reindex."""
+    canonical = (SCRIPTS.parent / "references/index-canonical.md").read_text(encoding="utf-8")
+    sections = {("glossary", None): "2"}
+    for number, types in re.findall(r"^\| ([34]\.\d+|6) \| [^|]+ \| ([^|]+) \|$", canonical, re.M):
+        api_scope = re.search(r"`scope: (internal|external)`", types)
+        for kind in re.findall(r"`([a-z][a-z0-9-]*)`", types):
+            sections[(kind, api_scope[1] if api_scope else None)] = number
+    ensure(("function", None) in sections, "Cannot read artifact sections from index-canonical.md")
+    return sections
+
+
+def index_rows(document):
+    """Only generated artifact rows count. Passport, gaps and prose can mention any path."""
+    rows = {}
+    chapter = section = None
+    for line in scope.markdown_lines(document):
+        if re.match(r"^#{1,2}\s", line):
+            header = re.match(r"^##\s+([2346])\.(?:\s|$)", line)
+            chapter = section = header[1] if header else None
+        elif chapter and re.match(r"^###\s", line):
+            header = re.match(rf"^###\s+({chapter}\.\d+)\.(?:\s|$)", line)
+            section = header[1] if header else chapter
+        row = re.fullmatch(r"\s*([+?-])\s+`([^`]+)`(?:\s+#.*)?\s*", line)
+        if section and row:
+            rows.setdefault(row[2], []).append((section, row[1]))
+    return rows
+
+
 def optional(path):
     plain(path)
     return path.read_bytes() if path.exists() else b""
@@ -463,6 +492,39 @@ class Workflow:
                 pending = json.loads(journal.read_text(encoding="utf-8")).get("sync_ticket")
                 ensure(not pending, f"Unfinished sync in {entry.name}; finish or recover it before syncing")
 
+    def check_index_delta(self, operations):
+        """Check post-sync membership of added/removed artifacts without rechecking the pre-sync scope."""
+        if all(operation == "modify" for operation in operations.values()):
+            return
+        rows = index_rows(optional(child(self.specs, "00-masterspec-index.md")).decode("utf-8-sig"))
+        sections = index_sections()
+        aliases, _ = scope.routing_types()
+        for name, operation in operations.items():
+            if operation == "modify":
+                continue
+            if operation == "remove":
+                ensure(name not in rows, f"Removed artifact still has an index row: {name}")
+                continue
+            expected = sections[("glossary", None)]
+            if name != "00-glossary.md":
+                path = Path(name)
+                staged = scope.frontmatter(child(self.change, "new", path.name))
+                published = scope.frontmatter(child(self.specs, *path.parts))
+                ensure(staged == published, f"Published scope metadata differs from approved addition: {name}")
+                kind = aliases[staged["type"]]
+                if kind == "decision-record":
+                    ensure(name not in rows, f"Local decision must not have a standalone index row: {name}")
+                    continue
+                expected = sections.get((kind, staged.get("scope") if kind == "api" else None))
+                machine = scope.sidecar(staged, path.stem)
+                if machine:
+                    target = path.with_name(machine).as_posix()
+                    ensure(target in self.master_files, f"Missing published sidecar: {target}")
+                    ensure(target not in rows, f"Sidecar must be indexed through its Markdown companion: {target}")
+            if expected is not None:
+                ensure(rows.get(name) in ([(expected, "+")], [(expected, "-")]),
+                       f"Expected one published row in index section {expected}: {name}")
+
     def receipt(self, ticket):
         """Bind the completed journal to its original inputs and the published target bytes."""
         journal = json.loads(optional(child(self.change, "apply-transaction.json")) or b"null")
@@ -507,6 +569,7 @@ class Workflow:
                    if ticket["files"].get(name) != self.master_files.get(name)}
         changed.update(dirty_specs(self.root) - set(ticket["dirty"]))
         ensure(changed <= before.keys(), f"Unjournaled factory edits: {sorted(changed - before.keys())}")
+        self.check_index_delta(operations)
         cert = re.findall(r"(?im)^certification:[ \t]*(\S+)[ \t]*\r?$",
                           optional(child(self.change, REPORT["sync"])).decode("utf-8-sig"))
         ensure([v.lower() for v in cert] == ["pending"], "Expected certification: pending in apply-report.md")

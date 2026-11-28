@@ -2,13 +2,19 @@
 
 Установите расширение и подключите проект через `/mspx-init`. Если спецификация создаётся с нуля, начните с раздела «Создание модели» ниже. Примеры используют Git-репозиторий спецификации и два последовательных релиза, `r1` и `r2`. У кода могут быть свои репозитории и версии. [Установка](README.md#установка) · [Схема релизного цикла](masterspec.png).
 
-До первого feature-PR добавьте в проектный `.gitignore` рядом с `openspec/` правила для локальных рабочих копий и файлов блокировок. Если правила уже есть, используйте их. Проверяемые свидетельства перенесите из рабочих каталогов в отчёты пакета. `.openspec.yaml`, `.mspx-state.json`, `.mspx-release.json`, журналы, сертификаты и архивные квитанции должны попадать в Git.
+До первого feature-PR добавьте в проектный `.gitignore` рядом с `openspec/` правила для локальных рабочих копий и файлов блокировок. В существующем проекте дополните правила путями внутри архива до открытия следующего релиза. Проверяемые свидетельства перенесите из рабочих каталогов в отчёты пакета. `.openspec.yaml`, `.mspx-state.json`, `.mspx-release.json`, журналы, сертификаты и архивные квитанции должны попадать в Git.
 
 ```gitignore
 /.work/
 /openspec/specs/.work/
 /openspec/changes/*/.work/
 /openspec/changes/archive/*/.work/
+/openspec/specs/.research/
+/openspec/specs/.research-notes.md
+/openspec/changes/*/.research/
+/openspec/changes/*/.research-notes.md
+/openspec/changes/archive/*/.research/
+/openspec/changes/archive/*/.research-notes.md
 /openspec/changes/**/.mspx.lock
 /openspec/changes/.mspx-sync.lock
 ```

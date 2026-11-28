@@ -2,7 +2,9 @@
 
 from datetime import datetime, timezone
 import importlib.util
+import json
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -103,3 +105,39 @@ class ArchiveTests(unittest.TestCase):
         before = "\ufeff---\r\nstatus: Реализовано # final\r\n---\r\n> **Статус**: Реализовано\r\nUnrelated\r\n"
         expected = before.replace("Реализовано", "Архивировано")
         self.assertEqual(archiver.archived_content(before.encode()), expected.encode())
+
+    def test_research_scratch_is_optional_in_a_fresh_clone_of_successor(self):
+        c = self.case
+        playbook = (SCRIPT.parents[3] / "PLAYBOOK.md").read_text(encoding="utf-8")
+        ignore = playbook.split("```gitignore\n", 1)[1].split("```", 1)[0]
+        c.write(c.root / ".gitignore", ignore)
+        scratch = [".research/code/slice.yaml", ".research-notes.md"]
+        for path in scratch:
+            c.write(c.change / path, "Local research checkpoint")
+        self.publish()
+        archive = Path(self.start()["archived"][0])
+        receipt = json.loads((archive / archiver.RECEIPT).read_bytes())
+        for path in scratch:
+            self.assertNotIn(path, receipt["evidence"])
+            self.assertTrue((archive / path).is_file())
+            self.assertTrue(c.git("check-ignore", "--", (archive / path).relative_to(c.root).as_posix()))
+        c.commit("Archive certified evidence")
+
+        clone = c.root.parent / "clone"
+        subprocess.run(["git", "clone", "--quiet", "--no-local", "--branch", "release/two",
+                        str(c.root), str(clone)], check=True)
+        cloned_archive = clone / archive.relative_to(c.root)
+        for path in scratch:
+            self.assertFalse((cloned_archive / path).exists())
+        created = fixtures.flow.release.feature(clone, "next-item")
+        self.assertEqual(created["pr_base"], "release/two")
+
+        # A previous candidate recorded hashes of local files. Its persisted
+        # receipt must work on another machine while still detecting edits to evidence.
+        for path in scratch:
+            receipt["evidence"][path] = archiver.workflow.file_hash(archive / path)
+        (cloned_archive / archiver.RECEIPT).write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertEqual(archiver.read_receipt(cloned_archive, "send"), receipt)
+        c.write(cloned_archive / "certification-report.md", "corrupted certificate")
+        with self.assertRaisesRegex(ValueError, "Archive evidence changed"):
+            archiver.read_receipt(cloned_archive, "send")

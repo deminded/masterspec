@@ -20,6 +20,7 @@ CODE_TYPES = {"repo-map", "component-map", "cmap", "scenario-trace", "trace", "d
 SIDECAR_TYPES = {"api", "data-schema", "data", "scenario", "scn", "algorithm", "alg",
                  "component-diagram", "cd"}
 FIELDS = {"type", "slug", "sidecar", "sidecar_format", "block", "scope"}
+ROUTING_REGISTRY = Path(__file__).resolve().parents[1] / "references" / "artifact-routing.md"
 
 
 def require(condition: bool, message: str) -> None:
@@ -41,12 +42,17 @@ def relative_path(value: str) -> PurePosixPath:
     windows = PureWindowsPath(value)
     require(not windows.drive and not windows.root, f"absolute/drive path: {value}")
     parts = value.replace("\\", "/").split("/")
-    for part in parts:
-        require(part not in {"", ".", ".."}, f"non-canonical path: {value}")
-        require(not any(ord(c) < 32 or c in '<>:"|?*' for c in part), f"unsafe path: {value}")
-        require(part == part.rstrip(" ."), f"Windows path alias: {value}")
+    for index, part in enumerate(parts, start=1):
+        if part in {"", ".", ".."}:
+            reason = repr(part)
+            if not part:
+                reason = "empty (trailing separator)" if index == len(parts) else "empty (repeated separator)"
+            raise ValueError(f"non-canonical path: {value!r}, segment {index} is {reason}; "
+                             "use a relative path with one name per segment")
+        require(not any(ord(c) < 32 or c in '<>:"|?*' for c in part), f"unsafe path: {value!r}, segment {part!r}")
+        require(part == part.rstrip(" ."), f"Windows path alias: {value!r}, segment {part!r}")
         require(not re.fullmatch(r"(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?", part),
-                f"Windows reserved path: {value}")
+                f"Windows reserved path: {value!r}, segment {part!r}")
     return PurePosixPath(*parts)
 
 
@@ -129,7 +135,8 @@ def declarations(lines: list[str], number: str) -> list[tuple[str, str, PurePosi
         kind, slug = literal(cells[1]), literal(cells[2])
         require(re.fullmatch(r"[a-z][a-z0-9-]*", kind) is not None and
                 (number == "2.3" or kind not in CODE_TYPES),
-                f"section {number}: invalid/spec-external type {kind!r}")
+                f"section {number}: invalid/spec-external type {kind!r}; "
+                f"choose a specification type from {ROUTING_REGISTRY}")
         require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) is not None,
                 f"section {number}: invalid slug {slug!r}")
         rows.append((kind, slug, target_path(cells[3])))
@@ -166,15 +173,24 @@ def frontmatter(path: Path, *, optional: bool = False) -> dict[str, str] | None:
     require(bool(lines) and lines[0] == "---", f"{path}: missing frontmatter")
     require("---" in lines[1:], f"{path}: unterminated frontmatter")
     result = {}
+    seen_keys = set()
+    in_provenance_list = False
     for line in lines[1:lines[1:].index("---") + 1]:
         if not line.strip() or line.lstrip().startswith("#") or line[0].isspace():
+            continue
+        # YAML permits a block sequence immediately below its key without indentation.
+        # Source entries do not participate in scope or sidecar routing.
+        if in_provenance_list and re.match(r"^-(?:[ \t]|$)", line):
             continue
         match = re.fullmatch(r"([a-z][a-z0-9_-]*):(?:\s+(.*))?", line)
         require(match is not None, f"{path}: unsupported frontmatter key declaration: {line!r}")
         key, value = match[1], (match[2] or "").strip()
+        in_provenance_list = key == "provenance" and (not value or value.startswith("#"))
+        if key in FIELDS or key == "provenance":
+            require(key not in seen_keys, f"{path}: duplicate {key}")
+            seen_keys.add(key)
         if key not in FIELDS:
             continue
-        require(key not in result, f"{path}: duplicate {key}")
         scalar = re.fullmatch(r'''(?:"([^"\\]*)"|'([^']*)'|([^\s'"\[\]{}&*!|>#]+))(?:\s+#.*)?''', value)
         require(scalar is not None, f"{path}: {key} must be a plain or simply quoted scalar")
         result[key] = next(item for item in scalar.groups() if item is not None)
@@ -196,10 +212,9 @@ def sidecar(metadata: dict[str, str], slug: str, *, removing: bool = False) -> s
 
 def routing_types() -> tuple[dict[str, str], dict[str, list[str]]]:
     """Use the existing routing registry rather than a second artifact-type list."""
-    registry = Path(__file__).resolve().parents[1] / "references" / "artifact-routing.md"
     aliases = {}
     routes: dict[str, list[str]] = {}
-    for line in registry.read_text(encoding="utf-8-sig").splitlines():
+    for line in ROUTING_REGISTRY.read_text(encoding="utf-8-sig").splitlines():
         cells = line.strip().strip("|").split("|")
         if not line.startswith("|") or len(cells) != 4:
             continue
@@ -265,7 +280,8 @@ def check(change_dir: Path, factory: Path | None = None) -> None:
     for operation, rows in groups.items():
         for kind, slug, path in rows:
             require(operation == "REMOVED" or kind in aliases,
-                    f"unknown or non-specification artifact type: {kind}")
+                    f"unknown or non-specification artifact type: {kind}; "
+                    f"choose a specification type from {ROUTING_REGISTRY}")
             if operation == "REMOVED":
                 source = bounded_file(factory, path, target=True)
                 require(source.is_file(), f"missing REMOVED artifact: {source}")

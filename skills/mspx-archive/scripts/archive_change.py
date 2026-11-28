@@ -17,6 +17,7 @@ import workflow
 
 RECEIPT = ".mspx-archive.json"
 ARCHIVED = "Архивировано"
+LOCAL_RESEARCH = {".research", ".research-notes.md"}
 
 
 def archived_content(content: bytes) -> bytes:
@@ -35,7 +36,8 @@ def archived_content(content: bytes) -> bytes:
 def evidence(directory: Path) -> dict:
     records = {}
     for item in directory.iterdir():
-        if item.name in {"change.md", RECEIPT, ".mspx.lock", ".work"} or item.name.startswith(".mspx-archive-"):
+        if (item.name in LOCAL_RESEARCH or item.name in {"change.md", RECEIPT, ".mspx.lock", ".work"}
+                or item.name.startswith(".mspx-archive-")):
             continue
         for path in workflow.files(item):
             records[path.relative_to(directory).as_posix()] = workflow.file_hash(path)
@@ -56,7 +58,11 @@ def read_receipt(directory: Path, name: str) -> dict:
     workflow.ensure(isinstance(receipt, dict) and receipt.get("name") == name and
                     isinstance(receipt.get("archive"), str) and re.fullmatch(pattern, receipt["archive"]),
                     "Archive receipt name mismatch")
-    workflow.ensure(receipt.get("evidence") == evidence(directory), "Archive evidence changed")
+    recorded = receipt.get("evidence")
+    workflow.ensure(isinstance(recorded, dict), "Archive evidence changed")
+    # Earlier v4 receipts also hashed the package's local research workspace.
+    recorded = {path: sha for path, sha in recorded.items() if path.partition("/")[0] not in LOCAL_RESEARCH}
+    workflow.ensure(recorded == evidence(directory), "Archive evidence changed")
     return receipt
 
 
