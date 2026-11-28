@@ -321,6 +321,14 @@ path/to/file.kt:method()        # метод/функция
   ADR — обосновывает развилки в любом слое
 ```
 
+### Пример трассировки доставки уведомления
+
+![Метамодель 3.0. Трасса кода ссылается на сценарий отправки уведомления, а сценарий — на требование к доставке. В трассе указаны метод отправки и тест.](examples/metamodel-trace.png)
+
+Чтобы пройти **от требования к коду**, начните с `fn-send-notification/OE-DELIVERY`. Требование различает приём сообщения и конечную доставку. По входящим ссылкам найдите сценарий. Он показывает, как конечный статус от канала попадает в историю заказчика. Затем найдите трассу, которая ссылается на этот сценарий. В примере она указывает точку реализации `src/channel.py:send` и тест `tests/test_delivery.py`.
+
+В обратную сторону достаточно читать ссылки в самих артефактах. Трасса ссылается на сценарий и отдельно привязывает метод и тест к грани `OE-DELIVERY`. [Требование](examples/operational-envelope-factory/01-requirements/02-functions/fn-send-notification.md) · [Сценарий](examples/operational-envelope-factory/02-specifications/02-scenarios/scn-send-notification.md) · [Трасса кода](examples/operational-envelope-factory/03-codemap/02-scenario-traces/trace-send-notification.md).
+
 ---
 
 ## 6. Онтология артефактов
