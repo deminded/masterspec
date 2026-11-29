@@ -286,7 +286,9 @@ class Workflow:
 
     def new(self, route, code_roots=None):
         branch = release.context(self.root, self.name, {})
-        ensure(branch["role"] == "feature", "Create the feature branch with /mspx-new before opening a package")
+        ensure(branch["role"] == "feature",
+               f"Switch to the feature branch for {self.name}, or create it from its release branch with "
+               f"/mspx-release feature {self.name}. Then retry /mspx-new {self.name} with the original arguments")
         roots = self.normalize_roots(code_roots or [repo_root(self.root)])
         config = child(self.root, "openspec", "config.yaml")
         if not config.exists():

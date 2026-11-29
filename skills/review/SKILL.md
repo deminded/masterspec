@@ -54,8 +54,9 @@ jsonschema и его зависимости. Отсутствующая зави
 установки и ненулевой exit code; это сбой окружения, а не F2 каждого сайдкара.
 
 1. preset=core (дефолт) — дешёвое ядро на каждом элементе: структполнота (+ раскладка: `python "<kernel>/scripts/check-layout.py" "<factory-root>" --check --scope spec-only` — каждый артефакт ↔ канонический подкаталог по `type:` из `artifact-routing.md`; вал в корень слоя = блокер структуры) → обязательный OE set-diff
-   (`python "<kernel>/scripts/check-operational-envelope.py" "<factory-root>" --layer req|spec`;
-   путь резолвить относительно соседнего kernel-скилла; если Python недоступен — ручная сверка по
+   (для требований — `python "<kernel>/scripts/check-operational-envelope.py" "<factory-root>" --layer req`,
+   для спецификаций подставь `spec` вместо `req`. Путь к скрипту определи относительно соседнего kernel-скилла.
+   Если Python недоступен, выполни ручную сверку по
    `../masterspec/references/operational-envelope.md`) →
    глоссарий → матрица состояний → трасса
    событие→данные → оракул GWT с репрезентативностью. Для req сверить 8×external-I/O fn плюс
@@ -83,8 +84,14 @@ jsonschema и его зависимости. Отсутствующая зави
    Пути выдаются в JSON. Для native import используй проекцию из `prepare_workspace.py project`,
    которая дополнительно сверяет исходный пакет и его снимки. Повторяй проекцию после правки входов.
    При ошибке адресации/совпадения ДО укажи файл, операцию и причину в находке; такой пакет требует доработки.
-   На **обеих** копиях запусти `check-layout.py <копия> --check --scope spec-only` и
-   `check-operational-envelope.py <копия> --layer req`, затем `--layer spec`.
+   Для каждого из путей `baseline` и `after` подставь его значение вместо `<копия>` и выполни три команды.
+
+   ```bash
+   python "<kernel>/scripts/check-layout.py" "<копия>" --check --scope spec-only
+   python "<kernel>/scripts/check-operational-envelope.py" "<копия>" --layer req
+   python "<kernel>/scripts/check-operational-envelope.py" "<копия>" --layer spec
+   ```
+
    Запиши exit code и строку OE metrics (или причину её отсутствия) с метками baseline/req,
    baseline/spec, after/req, after/spec. Индекс в after остаётся копией исходного до реального sync.
 

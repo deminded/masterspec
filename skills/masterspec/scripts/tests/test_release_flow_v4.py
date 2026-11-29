@@ -139,5 +139,63 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertFalse(release.changes(self.root))
 
 
+class BaselineCorrectionTests(unittest.TestCase):
+    def setUp(self):
+        c = self.case = fixtures.WorkflowTest()
+        self.addCleanup(c.doCleanups)
+        c.fixture(open_release=False)
+        self.dependency = c.specs / "01-requirements/02-functions/fn-ack.md"
+        first_source = "- docs:openspec/specs/01-requirements/01-system/as-demo.md#system\n"
+        second_source = f"- docs:openspec/specs/{fixtures.TARGET}#send\n"
+        self.corrected = ("---\ntype: function\nslug: fn-ack\nprovenance:\n"
+                          + first_source + second_source + "---\n# Acknowledge\n")
+        c.write(self.dependency, self.corrected.replace(second_source, "provenance:\n" + second_source))
+        self.original_base = c.commit("Import existing specification with duplicate provenance")
+        preflight = fixtures.flow.compatibility.preflight(fixtures.flow, c.root)
+        issue, = preflight["issues"]
+        self.assertEqual(issue["path"], self.dependency.relative_to(c.specs).as_posix())
+        self.assertIn("duplicate provenance", " ".join(issue["reasons"]))
+        self.assertEqual(issue["review_impact"]["as_dependency"], "blocker")
+
+    def open_dependent_change(self):
+        c = self.case
+        start = release.start(c.root, "one")
+        c.commit("Open first release")
+        release.feature(c.root, "send")
+        c.staged()
+        with (c.change / "change.md").open("a", encoding="utf-8") as change:
+            change.write("\n## 7. Влияние\nDelivery depends on -> fn-ack.\n")
+        return start["base_commit"]
+
+    def test_source_repair_before_start_allows_review_plan_and_sync(self):
+        c = self.case
+        c.write(self.dependency, self.corrected)
+        repaired_base = c.commit("Keep both source references under one provenance key")
+        self.assertEqual(fixtures.flow.compatibility.preflight(fixtures.flow, c.root)["issues"], [])
+        self.assertEqual(self.open_dependent_change(), repaired_base)
+        c.planned()
+        c.integrate()
+        c.publish()
+        self.assertEqual(c.cli("status")["next"], "verify")
+        self.assertEqual(self.dependency.read_text(encoding="utf-8"), self.corrected)
+
+    def test_repair_in_feature_unblocks_review_but_repeated_start_preserves_baseline(self):
+        c = self.case
+        self.assertEqual(self.open_dependent_change(), self.original_base)
+        self.assertEqual(c.cli("status")["next"], "resolve-inputs")
+        self.assertIn("duplicate provenance", c.cli("begin", "review", ok=False)["error"])
+        c.write(self.dependency, self.corrected)
+        c.commit("Repair baseline declaration in feature branch")
+        c.planned()
+        c.commit("Feature ready for PR")
+        c.git("switch", "release/one")
+        c.git("merge", "--no-ff", "feature/one/send", "-m", "Integrate reviewed feature")
+        with self.assertRaisesRegex(ValueError, "release baseline"):
+            release.plan_release(c.root, ["send"], [], [])
+        self.assertEqual(release.start(c.root, "one")["base_commit"], self.original_base)
+        with self.assertRaisesRegex(ValueError, "release baseline"):
+            release.plan_release(c.root, ["send"], [], [])
+
+
 if __name__ == "__main__":
     unittest.main()

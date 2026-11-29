@@ -69,6 +69,27 @@ class CompatibilityTest(unittest.TestCase):
         self.assertEqual(start["base_commit"], sha)
         self.assertEqual(self.git("diff", "--name-only", sha, "--", "openspec/specs"), "")
 
+    def test_preflight_distinguishes_broken_dependencies_from_shared_sidecar_warnings(self):
+        owners = [self.legacy(name, "shared.json")[0] for name in ("data-a", "data-b")]
+        broken = self.folder / "data-request.md"
+        broken.write_text("---\ntype: data-schema\nprovenance:\n- source-a\n"
+                          "provenance:\n- source-b\n---\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "existing factory with mixed compatibility findings")
+
+        pre = release(self.root, "preflight")
+        self.assertFalse(pre["compatible"])
+        self.assertIn("Before the first /mspx-release start", pre["guidance"])
+        issues = {item["path"]: item for item in pre["issues"]}
+        issue = issues[broken.relative_to(self.specs).as_posix()]
+        self.assertIn("duplicate provenance", " ".join(issue["reasons"]))
+        self.assertEqual(issue["review_impact"], {"as_target": "blocker", "as_dependency": "blocker"})
+        for owner in owners:
+            issue = issues[owner.relative_to(self.specs).as_posix()]
+            self.assertIn("shared sidecar", " ".join(issue["reasons"]))
+            self.assertEqual(issue["review_impact"], {"as_target": "blocker", "as_dependency": "warning"})
+        self.assertEqual(release(self.root, "start", "r1")["compatibility"], pre)
+
     def test_migration_preserves_bom_newlines_body_and_machine_validates_fingerprint(self):
         p, blob = self.legacy("data-probe")
         doc = p.relative_to(self.specs).as_posix()

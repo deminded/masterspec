@@ -37,7 +37,7 @@ class WorkflowTest(unittest.TestCase):
     def setUp(self):
         self.fixture()
 
-    def fixture(self, nested=False):
+    def fixture(self, nested=False, *, open_release=True):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         repository = Path(temp.name) / "project"
@@ -57,6 +57,8 @@ class WorkflowTest(unittest.TestCase):
         self.git("config", "user.email", "test@example.invalid")
         self.git("config", "core.autocrlf", "false")
         self.commit("baseline")
+        if not open_release:
+            return
         flow.release.start(self.root, "one")
         self.commit("release")
         flow.release.feature(self.root, "send")
@@ -444,6 +446,15 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.cli("status")["next"], "inspect-sync")
         self.write(target, stamped.replace("# Delivery system", "# Different meaning"))
         self.assertEqual(self.cli("status")["next"], "inspect-sync")
+
+    def test_new_on_release_branch_points_to_feature_command(self):
+        self.git("switch", "release/one")
+        name = "send-update"
+        error = self.cli("new", name=name, ok=False)["error"]
+        self.assertRegex(error, rf"/mspx-release feature {name}.*?/mspx-new {name}")
+        self.assertFalse((self.changes / name).exists())
+        flow.release.feature(self.root, name)
+        self.assertEqual(self.cli("new", name=name)["next"], "proposal")
 
     def test_repeated_new_conflicts_and_legacy(self):
         self.cli("new")

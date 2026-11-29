@@ -101,9 +101,24 @@ def preflight(work, root):
     docs = [path.relative_to(specs).as_posix()
             for layer in sorted(work.scope.LAYERS)
             for path in work.files(work.child(specs, layer)) if path.suffix == ".md"]
-    _, issues, _ = inventory(work, specs, docs)
-    return {"checked": len(docs), "compatible": not issues,
-            "issues": [{"path": name, "reasons": issues[name]} for name in sorted(issues)]}
+    _, issues, unreadable = inventory(work, specs, docs)
+    report = {
+        "checked": len(docs),
+        "compatible": not issues,
+        "issues": [
+            {"path": name, "reasons": issues[name],
+             "review_impact": {"as_target": "blocker",
+                               "as_dependency": "blocker" if name in unreadable else "warning"}}
+            for name in sorted(issues)
+        ],
+    }
+    if issues:
+        report["guidance"] = (
+            "Before the first /mspx-release start, fix and commit review blockers for the planned "
+            "targets and their dependencies on the source branch. Warnings on dependencies alone "
+            "can be deferred. Repeating start keeps the recorded baseline."
+        )
+    return report
 
 
 def migrate_sidecar(work, root, name, approval=None):
