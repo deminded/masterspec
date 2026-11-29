@@ -2,6 +2,8 @@
 type: verify-report
 factory: <factory-slug>
 scope: <req | spec | change>
+# Для scope=change раскомментируй поле и подставь report_inputs.review из begin перед этой вычиткой.
+# checked_input: "<64-значный отпечаток>"
 preset: <core | full>
 last_verified: YYYY-MM-DD
 verified_revision: <git-sha | N/A — вне git>

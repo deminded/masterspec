@@ -57,6 +57,33 @@ class ReleaseFlowTests(unittest.TestCase):
         self.case.commit("Initialize release/two")
         self.assertEqual(release.feature(self.root, "new-work")["pr_base"], "release/two")
 
+    def test_published_plan_validates_sync_evidence_without_scanning_code(self):
+        c = self.case
+        c.staged()
+        c.planned()
+        c.integrate()
+        c.publish()
+        registry = c.root / release.REGISTRY
+        original = registry.read_bytes()
+        with patch.object(release.kernel().Workflow, "code_fingerprint",
+                          side_effect=AssertionError("planning tried to scan implementation code")):
+            plan = release.plan_release(c.root, ["send"], [], [])
+            self.assertEqual(plan, {"branch": "release/one", **json.loads(original)["plan"]})
+            self.assertEqual(registry.read_bytes(), original)
+
+            target = c.specs / fixtures.TARGET
+            published = target.read_bytes()
+            c.write(target, "A change made outside the sync transaction")
+            c.commit("Change a published target")
+            with self.assertRaisesRegex(ValueError, "differs from the release receipts"):
+                release.plan_release(c.root, ["send"], [], [])
+            target.write_bytes(published)
+            c.write(c.change / "apply-report.md", "A replacement sync report")
+            c.commit("Restore target and replace the recorded report")
+            with self.assertRaisesRegex(ValueError, "sync evidence changed"):
+                release.plan_release(c.root, ["send"], [], [])
+            self.assertEqual(registry.read_bytes(), original)
+
     def test_conflicting_feature_prs_need_order_and_resolution(self):
         c = self.case
         original_cli = c.cli

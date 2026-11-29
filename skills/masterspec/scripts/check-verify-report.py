@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -133,7 +134,8 @@ def validate(
     remains an explicit age-reference override. ``now`` is an aware instant used
     only to reject timestamps in the future, never to age a saved report.
     """
-    text = path.read_text(encoding="utf-8")
+    document = path.read_bytes()
+    text = document.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     fm = frontmatter(text)
     data = metrics(text)
     errors: list[str] = []
@@ -261,13 +263,15 @@ def validate(
     if fm.get("scope") == "change" or require_findings:
         issues, blockers = change_findings(text, data, require_findings)
         errors.extend(issues)
-    return {**fm, **data, "finding_blockers": blockers}, errors
+    return {**fm, **data, "finding_blockers": blockers,
+            "report_sha256": hashlib.sha256(document).hexdigest()}, errors
 
 
 def run(path: Path, require_findings: bool = False, json_output: bool = False) -> int:
     data, errors = validate(path, require_findings=require_findings)
     if json_output:
-        print(json.dumps({"blockers": data["finding_blockers"], "errors": errors}, ensure_ascii=False))
+        print(json.dumps({"blockers": data["finding_blockers"], "errors": errors,
+                          "report_sha256": data["report_sha256"]}, ensure_ascii=False))
         return 1 if errors else 0
     print(
         "VERIFY-REPORT metrics: "

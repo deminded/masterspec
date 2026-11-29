@@ -68,12 +68,13 @@ def run(project, *args, expected=0):
     return result
 
 
-def review_report(start, end, baseline):
+def review_report(start, end, baseline, checked_input):
     day = end.date().isoformat()
     return f"""---
 type: verify-report
 factory: billing
 scope: change
+checked_input: "{checked_input}"
 preset: core
 last_verified: {day}
 verified_revision: {baseline}
@@ -208,12 +209,13 @@ def implementation(project, change, action):
             action("gate", "apply")
             replace(project / "credits.py", "return value", "return max(0, value)")
         action("gate", "verify")
-        action("begin", "verify")
+        checked_input = action("begin", "verify")["report_inputs"]["verify"]
         result = run(project, PY, "-B", "-m", "unittest", "-v", "test_credits", expected=rc)
         output = result.stdout + result.stderr
         expect("test_ac01" in output and ("AssertionError" if rc else "OK") in output,
                f"Unexpected unittest output: {output}")
-        write(report, f"# AC-01 implementation check\nVERDICT: {verdict.upper()}\n\n"
+        write(report, f'---\nchecked_input: "{checked_input}"\n---\n'
+              f"# AC-01 implementation check\nVERDICT: {verdict.upper()}\n\n"
               f"EVIDENCE: test_ac01 checked negative, zero and positive inputs; observed exit {rc}.\n"
               f"Command: python -B -m unittest -v test_credits (project root), exit {rc}\n"
               f"```text\n{output}\n```\n")
@@ -306,7 +308,7 @@ def exercise(installed, project, route, openspec):
     write(change / "change.md", change_doc(name))
     action("status", next_step="review")
     action("gate", "sync", blocked=True)
-    action("begin", "review")
+    checked_input = action("begin", "review")["report_inputs"]["review"]
     started = now()
     run(project, PY, scripts / "check-change-scope.py", change, "--factory", project / "openspec/specs")
     preview = json.loads(run(project, PY, scripts / "change_projection.py", change).stdout)
@@ -314,7 +316,7 @@ def exercise(installed, project, route, openspec):
     expect(OLD in (Path(preview["baseline"]) / FN).read_text(encoding="utf-8")
            and NEW in (Path(preview["after"]) / FN).read_text(encoding="utf-8"),
            "Review copies must show the original and the proposed acceptance criterion")
-    write(change / "verify-report.md", review_report(started, now(), baseline))
+    write(change / "verify-report.md", review_report(started, now(), baseline, checked_input))
     action("record", "review", "--verdict", "pass", next_step="approval")
     action("gate", "sync", blocked=True)
     action("record", "approve", "--basis", BASIS, next_step="tasks" if route == "spec-only" else "design")
@@ -341,8 +343,9 @@ def exercise(installed, project, route, openspec):
         commit(project, "Implement AC-01 and commit its passing acceptance evidence")
     else:
         action("gate", "apply", blocked=True)
-        action("begin", "verify")
+        checked_input = action("begin", "verify")["report_inputs"]["verify"]
         write(change / "implementation-verification.md",
+              f'---\nchecked_input: "{checked_input}"\n---\n'
               "VERDICT: N/A\nEVIDENCE: Tracked tree contains only the OpenSpec model.\n")
         action("record", "verify", "--verdict", "na", next_step="certify")
     action("gate", "certify")

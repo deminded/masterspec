@@ -116,12 +116,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.cli("status")["next"], "review")
 
     def write_review(self, ready="yes"):
+        checked_input = self.cli("status")["report_inputs"]["review"]
         table = ("## Находки изменения\n"
                  "| Элемент и находка | Происхождение | Серьёзность | До | После / основание |\n"
                  "|---|---|---|---|---|\n")
         if ready == "no":
             table += "| fn-send, incomplete AC | introduced | blocker | AC observable | New outcome has no oracle |\n"
-        self.write(self.change / "verify-report.md", telemetry.report().replace("scope: spec", "scope: change")
+        report = telemetry.report().replace("scope: spec", f'scope: change\nchecked_input: "{checked_input}"')
+        self.write(self.change / "verify-report.md", report
                    + f"\n- cascade_ready: {ready}\n- by_severity: blocker={int(ready == 'no')}; major=0; minor=0\n"
                    + table)
 
@@ -180,10 +182,14 @@ class WorkflowTest(unittest.TestCase):
         shutil.rmtree(self.specs / ".work")
         self.commit("publish change")
 
+    def write_verification(self, checked_input, verdict, evidence):
+        self.write(self.change / "implementation-verification.md",
+                   f'---\nchecked_input: "{checked_input}"\n---\nEVIDENCE: {evidence}\nVERDICT: {verdict}\n')
+
     def verified(self, verdict="na"):
-        self.cli("begin", "verify")
+        checked_input = self.cli("begin", "verify")["report_inputs"]["verify"]
         word = {"na": "N/A", "pass": "PASS", "fail": "FAIL"}[verdict]
-        self.write(self.change / "implementation-verification.md", f"EVIDENCE: Documented observation\nVERDICT: {word}\n")
+        self.write_verification(checked_input, word, "Documented observation")
         return self.cli("record", "verify", "--verdict", verdict)
 
     def certified(self, partial=False):
@@ -322,10 +328,10 @@ class WorkflowTest(unittest.TestCase):
         self.cli("gate", "apply")
         self.cli("begin", "verify", ok=False)
         self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery\n")
-        self.cli("begin", "verify")
-        self.write(self.change / "implementation-verification.md", "EVIDENCE: no\nVERDICT: N/A")
+        checked_input = self.cli("begin", "verify")["report_inputs"]["verify"]
+        self.write_verification(checked_input, "N/A", "no")
         self.assertIn("reconciliation applies", self.cli("record", "verify", "--verdict", "na", ok=False)["error"])
-        self.write(self.change / "implementation-verification.md", "EVIDENCE: Tested\nVERDICT: PASS")
+        self.write_verification(checked_input, "PASS", "Tested")
         self.write(repo / "result.log", "untracked output")
         self.assertIn("untracked-files", self.cli("record", "verify", ok=False)["error"])
         (repo / "result.log").unlink()
@@ -364,8 +370,8 @@ class WorkflowTest(unittest.TestCase):
         self.integrate()
         self.publish()
         self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery\n")
-        self.cli("begin", "verify")
-        self.write(self.change / "implementation-verification.md", "EVIDENCE: observed\nVERDICT: PASS")
+        checked_input = self.cli("begin", "verify")["report_inputs"]["verify"]
+        self.write_verification(checked_input, "PASS", "observed")
         self.write(self.changes / ".scratch.txt", "unrelated planning data")
         self.assertEqual(self.cli("record", "verify")["next"], "certify")
         (self.changes / ".scratch.txt").unlink()

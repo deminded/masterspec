@@ -350,25 +350,31 @@ def plan_release(root, order, dependencies, resolutions):
     require_tracked(root, REGISTRY)
     check_rollover(root, data)
     applied = []
+    last_published = None
     targets = defaultdict(list)
     previous = data.get("plan") or {}
     for name in order:
         flow = work.Workflow(root, name)
-        status = flow.status()
-        require(status["next"] != "resolve-inputs", "Resolve incompatible inputs: " + "; ".join(status.get("blockers", [])))
+        flow.load()
+        flow.inputs(strict=False)
+        require(not flow.dependency_blockers, "Resolve incompatible inputs: " + "; ".join(flow.dependency_blockers))
         require("sync_ticket" not in flow.state, f"Finish or recover the open transaction in {name}")
         if "sync" in flow.state:
-            applied.append(name)
             selected = previous.get("targets", {}).get(name)
             require(selected is not None, f"Missing prior plan for published {name}")
+            receipt = flow.state["sync"]
+            require(isinstance(receipt, dict) and flow.sync_intact(), f"Published package or sync evidence changed: {name}")
+            require(flow.committed_receipt(name, receipt), f"Commit the sync receipt for {name}")
+            applied.append(name)
+            last_published = flow
         else:
-            checks = status["checks"]
+            checks = flow.checks()
             require(checks["approval"] == "pass" and checks["tasks"] == "pass" and
-                    (status["route"] != "implementation" or checks["design"] == "pass"),
+                    (flow.route != "implementation" or checks["design"] == "pass"),
                     f"Complete proposal, review, approval and planning for {name} before integrating it")
             folder = f"openspec/changes/{name}/"
             documents = [".openspec.yaml", ".mspx-state.json", "change.md", "proposal.md", "verify-report.md", "tasks.md"]
-            if status["route"] == "implementation":
+            if flow.route == "implementation":
                 documents.append("design.md")
             require_tracked(root, *(folder + doc for doc in documents),
                             *(p.relative_to(root).as_posix() for p in work.files(work.child(flow.change, "new"))))
@@ -377,7 +383,11 @@ def plan_release(root, order, dependencies, resolutions):
             targets[path].append(name)
     require(order[:len(applied)] == applied == previous.get("order", [])[:len(applied)],
             "Published packages must remain at the beginning in their original order")
-    if not applied:
+    if last_published:
+        # Reconcile the entire receipt chain, including overlaps, without a live code checkout.
+        _, _, issue = last_published.release_progress()
+        require(not issue, issue)
+    else:
         require(baseline_intact(root, data),
                 "Feature PRs must preserve openspec/specs until sync; restore the release baseline")
     inputs = signatures(root, items)

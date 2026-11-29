@@ -58,6 +58,27 @@ def key(*parts):
     return digest(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode())
 
 
+def bound_report_body(document, event, expected):
+    """Read the report's own revision from its leading YAML header."""
+    text = document.decode("utf-8-sig")
+    header = re.match(r"\A---\r?\n(.*?)^---(?:\r?\n|\Z)", text, re.S | re.M)
+    metadata = yaml.compose(header[1], Loader=yaml.SafeLoader) if header else None
+    filename = REPORT[event]
+    ensure(isinstance(metadata, yaml.MappingNode),
+           f"{filename} needs YAML frontmatter with checked_input from begin {event}")
+    required = {"checked_input": expected}
+    if event == "review":
+        required["scope"] = "change"
+    for field, value in required.items():
+        matches = [(k, v) for k, v in metadata.value if k.value == field]
+        ensure(len(matches) == 1, f"{filename} requires exactly one top-level {field}")
+        name, node = matches[0]
+        ensure(isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:str"
+               and node.start_mark.index > name.end_mark.index and node.value == value,
+               f"{filename}: expected {field}: {value} for this {event}; rerun the checks on these inputs")
+    return text[header.end():]
+
+
 def plain(path):
     """Reject redirected inputs, including directory junctions on Windows."""
     try:
@@ -193,8 +214,9 @@ def repo_root(path):
 
 
 def git_root(root):
+    ensure(root.is_dir(), f"Selected code root is missing; restore or initialize its Git checkout: {root}")
     ensure(repo_root(root) == root,
-           f"Implementation verification requires a Git working tree root: {root}")
+           f"Selected code root must be a Git working tree root; restore or initialize its checkout: {root}")
 
 
 def dirty_specs(root):
@@ -236,21 +258,80 @@ def code_pathspec(root, project):
 
 
 def code_files(root, project):
+    """Map each code path to its gitlink commit or None for an ordinary file."""
     git_root(root)
-    paths = git_output(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-                       "--", *code_pathspec(root, project)).split(b"\0")
-    return sorted(set(os.fsdecode(name) for name in paths if name))
-
-
-def code_revision(root, project, selected):
-    result = []
-    for raw in code_files(root, project):
-        item = child(root, *Path(os.fsdecode(raw)).parts)
-        if item.is_dir():
-            ensure(item in selected, f"Include nested Git working tree with --code-root: {item}")
-            result.append((os.fsdecode(raw), "separate working tree"))
+    listing = git_output(root, "ls-files", "-z", "-t", "--stage", "--others", "--exclude-standard",
+                         "--", *code_pathspec(root, project))
+    entries = {}
+    for record in listing.split(b"\0")[:-1]:
+        if record.startswith(b"? "):
+            entries[os.fsdecode(record[2:])] = None
             continue
-        result.append((os.fsdecode(raw), file_hash(item) if item.is_file() else None))
+        header, raw = record.split(b"\t", 1)
+        _, mode, oid, stage = header.split()
+        name = os.fsdecode(raw)
+        if mode == b"160000":
+            ensure(stage == b"0", f"Resolve the conflicted submodule entry before verification: {name}")
+            entries[name] = oid.decode("ascii")
+        else:
+            entries[name] = None
+    return entries
+
+
+def indexed_gitlink(parent, name):
+    listing = git_output(parent, "--literal-pathspecs", "ls-files", "-z", "--stage", "--", name)
+    for record in listing.split(b"\0")[:-1]:
+        header, raw = record.split(b"\t", 1)
+        mode, oid, stage = header.split()
+        if mode == b"160000" and os.fsdecode(raw) == name:
+            ensure(stage == b"0", f"Resolve the conflicted submodule entry before verification: {name}")
+            return oid.decode("ascii")
+    return None
+
+
+def enclosing_gitlink(root, project):
+    # The Git root containing the factory records the workflow's own commits.
+    # Its code fingerprint deliberately excludes those history-only changes.
+    if project.is_relative_to(root):
+        return None
+    raw = git_output(root, "rev-parse", "--show-superproject-working-tree").rstrip(b"\r\n")
+    if not raw:
+        return None
+    parent = Path(os.fsdecode(raw)).resolve()
+    name = root.relative_to(parent).as_posix()
+    return parent, name, indexed_gitlink(parent, name)
+
+
+def code_revision(root, project, selected, *, historical=False):
+    result = []
+    materialized = set()
+    for name, oid in sorted(code_files(root, project).items()):
+        item = child(root, *Path(name).parts)
+        if oid is not None:
+            if not historical and item not in selected and item.exists():
+                ensure(item.is_dir(), f"Expected a Git checkout or empty directory for submodule: {item}")
+                if any(item.iterdir()):
+                    # Git status can ignore arbitrary files below an uninitialized gitlink.
+                    ensure((item / ".git").exists(), f"Nonempty submodule path has no Git checkout: {item}")
+                    git_root(item)
+                    materialized.add(name)
+            result.append((name, "gitlink", oid))
+        elif item.is_dir():
+            ensure(item in selected, f"Include nested Git working tree with --code-root: {item}")
+            result.append((name, "separate working tree"))
+        else:
+            result.append((name, file_hash(item) if item.is_file() else None))
+    if materialized:
+        # Check all populated unselected checkouts in one call, overriding local ignore settings.
+        changed = git_output(root, "diff-files", "-z", "--name-only", "--ignore-submodules=none",
+                             "--", *code_pathspec(root, project))
+        drift = materialized.intersection(os.fsdecode(raw) for raw in changed.split(b"\0")[:-1])
+        ensure(not drift, f"Submodule checkout differs from its pin in {root}: {', '.join(sorted(drift))}; "
+               "restore the pinned checkout or select its working tree with --code-root during preparation")
+    link = enclosing_gitlink(root, project)
+    if link:
+        head = git_output(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+        return key(result, "gitlink", link[2], head)
     return key(result)
 
 
@@ -275,7 +356,7 @@ class Workflow:
     def normalize_roots(self, values):
         roots = set()
         for value in values:
-            path = (self.root / value).resolve(strict=True)
+            path = (self.root / value).resolve()
             git_root(path)
             try:
                 portable = os.path.relpath(path, self.root)
@@ -636,7 +717,7 @@ class Workflow:
 
     def code_fingerprint(self):
         if self.code is None:
-            selected = {p: (self.root / p).resolve(strict=True) for p in self.code_roots}
+            selected = {p: (self.root / p).resolve() for p in self.code_roots}
             self.revisions = {name: code_revision(path, self.root, selected.values()) for name, path in selected.items()}
             self.code = key(sorted(self.revisions.items()))
         return self.code
@@ -647,10 +728,20 @@ class Workflow:
         for name in self.code_roots:
             root = (self.root / name).resolve(strict=True)
             dirty = git_output(root, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
-                               "--", *code_pathspec(root, self.root))
+                               "--ignore-submodules=none", "--", *code_pathspec(root, self.root))
             ensure(not dirty, f"Commit the verified source and tests in {root} before full certification")
             head = git_output(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
-            commits.append({"root": name, "commit": head, "content_sha256": self.revisions[name]})
+            row = {"root": name, "commit": head, "content_sha256": self.revisions[name]}
+            link = enclosing_gitlink(root, self.root)
+            if link:
+                parent, path, pin = link
+                staged = git_output(parent, "--literal-pathspecs", "diff", "--cached", "--name-only",
+                                    "--ignore-submodules=none", "HEAD", "--", path)
+                ensure(head == pin and not staged,
+                       f"Commit the verified submodule pin for {path} in {parent} before full certification")
+                if parent == repo_root(self.root):
+                    row["project_gitlink"] = path
+            commits.append(row)
         return commits
 
     def sync_subject(self):
@@ -734,9 +825,9 @@ class Workflow:
         selected = [(self.root / r).resolve() for r in self.code_roots]
         if selected != [source]:
             return False
-        return all(Path(name).suffix.lower() in {".md", ".rst", ".txt"}
-                   or Path(name).name.lower() in {".gitignore", ".gitattributes", "license"}
-                   for name in code_files(source, self.root))
+        return all(oid is None and (Path(name).suffix.lower() in {".md", ".rst", ".txt"}
+                                    or Path(name).name.lower() in {".gitignore", ".gitattributes", "license"})
+                   for name, oid in code_files(source, self.root).items())
 
     def ready_for_rollover(self):
         """Validate the preserved release against its recorded external code commits."""
@@ -757,7 +848,17 @@ class Workflow:
                 return False
             if not re.fullmatch(r"[0-9a-f]{64}", row["content_sha256"]):
                 return False
-            revisions[name] = (code_revision(local, self.root, selected.values())
+            if "project_gitlink" in row:
+                pin_path = row["project_gitlink"]
+                if (not selected[name].is_relative_to(local) or
+                        selected[name].relative_to(local).as_posix() != pin_path or
+                        indexed_gitlink(local, pin_path) != row["commit"]):
+                    return False
+            elif selected[name] != local and selected[name].is_relative_to(local):
+                # A pre-gitlink certificate did not bind this child to the owning release's pin.
+                if indexed_gitlink(local, selected[name].relative_to(local).as_posix()):
+                    return False
+            revisions[name] = (code_revision(local, self.root, selected.values(), historical=True)
                                if selected[name] == local else row["content_sha256"])
         self.code = key(sorted(revisions.items()))
         return self.snapshot()["next"] == "release-complete"
@@ -875,6 +976,8 @@ class Workflow:
                     blockers=self.dependency_blockers or blockers,
                     warnings=self.dependency_warnings,
                     review={"last_completed": last_review, "attempt": attempt},
+                    report_inputs={event: self.state[event + "_ticket"] for event in ("review", "verify")
+                                   if event + "_ticket" in self.state},
                     release=self.branch["owner"], branch=self.branch.get("branch"),
                     branch_role=role, reason=reason, approval_basis=(
                         self.state.get("approve", {}).get("basis") if checks["approval"] == "pass" else None),
@@ -988,39 +1091,27 @@ class Workflow:
             expected = self.review_input if event == "review" else self.verify_input()
             ensure(self.state.get(ticket) == expected, "Inputs changed or begin missing; inspect git status --porcelain "
                    "--untracked-files=all and direct generated test output outside code roots before retrying")
+            ensure(event != "review" or self.state.get("review_format") == 2,
+                   "Reopen the legacy review with begin review and check the current inputs")
             report = child(self.change, REPORT[event])
             document = optional(report)
-            body = document.decode("utf-8-sig")
-            ensure(body.strip() and (verdict in ("pass", "fail") or event == "verify" and verdict == "na"), "Invalid report verdict")
+            ensure(document.strip() and (verdict in ("pass", "fail") or event == "verify" and verdict == "na"), "Invalid report verdict")
+            body = bound_report_body(document, event, expected)
+            report_hash = digest(document)
             if event == "review":
                 ready = re.findall(r"(?im)^\s*[-*]?\s*cascade_ready:[ \t]*([^\r\n]+)", body)
                 required = "yes" if verdict == "pass" else "no"
                 ensure([v.strip().lower() for v in ready] == [required], f"Expected a single cascade_ready: {required}")
-                frontmatter = body.split("---", 2)
-                fields = yaml.safe_load(frontmatter[1]) if len(frontmatter) == 3 else None
-                ensure(isinstance(fields, dict) and not frontmatter[0].strip() and fields.get("scope") == "change",
-                       "Review must cover this change")
                 audit = json.loads(self.validate("check-verify-report.py", [report, "--require-findings", "--json"]))
+                ensure(audit["report_sha256"] == report_hash, "Review report changed during validation; retry")
                 blockers = audit["blockers"]
                 if verdict == "pass":
                     ensure(not blockers, "Review reports active blockers")
                     self.validate("check-change-scope.py", [self.change, "--factory", self.specs])
                 ensure(self.lifecycle in ("Черновик", "Заблокировано", "На согласовании", "Согласовано", "В реализации"),
                        "Invalid pre-sync change status")
-                # A ticket opened by the previous v4 candidate still uses the original fingerprint.
-                self.use_review_format()
-                expected = self.review_input
                 if verdict == "fail" and not blockers:
                     blockers = [" ".join(basis.split()) or "См. verify-report.md (cascade_ready: no)"]
-                report_hash = digest(document)
-                ensure(self.report_hash("review") == report_hash, "Review report changed during validation; retry")
-                self.set_lifecycle("На согласовании" if verdict == "pass" else "Заблокировано", blockers=blockers)
-                self.state.pop("approve", None)
-                if "review" in self.state:
-                    self.state.setdefault("review_history", []).append(self.state["review"])
-                self.stamp("review", key(expected, report_hash), verdict,
-                           report_sha256=report_hash, blockers=blockers,
-                           started_at=self.state.pop("review_started_at", None))
             else:
                 self.require("verify", s)
                 lines = re.findall(r"(?im)^VERDICT:[ \t]*(PASS|FAIL|N/A)[ \t]*\r?$", body)
@@ -1029,8 +1120,21 @@ class Workflow:
                 ensure(verdict == "fail" or re.search(r"(?im)^EVIDENCE:[ \t]*\S", body),
                        "PASS or N/A requires a recorded EVIDENCE line")
                 ensure(verdict != "na" or self.may_skip_code(), "Code reconciliation applies; provide checked evidence")
+            self.inputs()
+            current = self.review_input if event == "review" else self.verify_input()
+            ensure(current == expected, f"Inputs changed during {event}; begin again and repeat the checks")
+            ensure(self.report_hash(event) == report_hash, f"{REPORT[event]} changed during validation; retry")
+            if event == "review":
+                self.set_lifecycle("На согласовании" if verdict == "pass" else "Заблокировано", blockers=blockers)
+                self.state.pop("approve", None)
+                if "review" in self.state:
+                    self.state.setdefault("review_history", []).append(self.state["review"])
+                self.stamp(event, key(expected, report_hash), verdict, checked_input=expected,
+                           report_sha256=report_hash, blockers=blockers,
+                           started_at=self.state.pop("review_started_at", None))
+            else:
                 self.state.pop("certify", None)
-                self.stamp(event, key(expected, self.report_hash(event)), verdict)
+                self.stamp(event, key(expected, report_hash), verdict, checked_input=expected, report_sha256=report_hash)
             del self.state[ticket]
         elif event == "approve":
             ensure(s["checks"]["review"] == "pass" and basis.strip(), "Fresh review and human consent basis required")
