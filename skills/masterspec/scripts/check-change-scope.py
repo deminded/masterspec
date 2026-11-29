@@ -106,7 +106,8 @@ def section(lines: list[str], number: str, level: int) -> list[str]:
     return lines[start:end]
 
 
-def declarations(lines: list[str], number: str) -> list[tuple[str, str, PurePosixPath]]:
+def declarations(lines: list[str], number: str,
+                 errors: list[str] | None = None) -> list[tuple[str, str, PurePosixPath]]:
     rows = []
     header_seen = separator_seen = False
     for line in section(section(lines, "2", 2), number, 3):
@@ -131,15 +132,20 @@ def declarations(lines: list[str], number: str) -> list[tuple[str, str, PurePosi
             continue
         if not any(cells):  # Empty row supplied by tpl-change.md.
             continue
-        require(all(cells[:4]), f"section {number}: incomplete declaration")
-        kind, slug = literal(cells[1]), literal(cells[2])
-        require(re.fullmatch(r"[a-z][a-z0-9-]*", kind) is not None and
-                (number == "2.3" or kind not in CODE_TYPES),
-                f"section {number}: invalid/spec-external type {kind!r}; "
-                f"choose a specification type from {ROUTING_REGISTRY}")
-        require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) is not None,
-                f"section {number}: invalid slug {slug!r}")
-        rows.append((kind, slug, target_path(cells[3])))
+        try:
+            require(all(cells[:4]), f"section {number}: incomplete declaration")
+            kind, slug = literal(cells[1]), literal(cells[2])
+            require(re.fullmatch(r"[a-z][a-z0-9-]*", kind) is not None and
+                    (number == "2.3" or kind not in CODE_TYPES),
+                    f"section {number}: invalid/spec-external type {kind!r}; "
+                    f"choose a specification type from {ROUTING_REGISTRY}")
+            require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) is not None,
+                    f"section {number}: invalid slug {slug!r}")
+            rows.append((kind, slug, target_path(cells[3])))
+        except ValueError as exc:
+            if errors is None:
+                raise
+            errors.append(f"section {number}, row {cells[0]}: {exc}")
     require(not header_seen or separator_seen, f"section {number}: unfinished table")
     return rows
 
@@ -189,15 +195,23 @@ def frontmatter(path: Path, *, optional: bool = False) -> dict[str, str] | None:
         if key in FIELDS or key == "provenance":
             require(key not in seen_keys, f"{path}: duplicate {key}")
             seen_keys.add(key)
+        if key == "schema" and (not value or value.startswith("{")):
+            require(key not in result, f"{path}: duplicate schema")
+            result[key] = value
+            continue
         if key not in FIELDS:
             continue
         scalar = re.fullmatch(r'''(?:"([^"\\]*)"|'([^']*)'|([^\s'"\[\]{}&*!|>#]+))(?:\s+#.*)?''', value)
         require(scalar is not None, f"{path}: {key} must be a plain or simply quoted scalar")
         result[key] = next(item for item in scalar.groups() if item is not None)
+    if result.get("type") not in {"api", "data", "data-schema"}:
+        result.pop("schema", None)
     return result
 
 
 def sidecar(metadata: dict[str, str], slug: str, *, removing: bool = False) -> str | None:
+    require("schema" not in metadata,
+            f"{slug}: legacy schema declaration; run /mspx-release preflight and preview migrate-sidecar")
     if "sidecar" not in metadata:
         require(removing or "sidecar_format" not in metadata, f"{slug}: sidecar_format without sidecar")
         return None
@@ -227,30 +241,7 @@ def routing_types() -> tuple[dict[str, str], dict[str, list[str]]]:
     return aliases, routes
 
 
-def check(change_dir: Path, factory: Path | None = None) -> None:
-    change_dir = change_dir.resolve()
-    if factory is None:
-        openspec = change_dir.parent.parent
-        require(change_dir.parent.name == "changes" and openspec.name == "openspec",
-                "expected openspec/changes/<name>; pass --factory for a staging directory")
-        factory = openspec / "specs"
-        require(factory.is_dir(), "missing openspec/specs directory")
-    factory = factory.resolve()
-    change_file = bounded_file(change_dir, PurePosixPath("change.md"))
-    lines = markdown_lines(change_file.read_text(encoding="utf-8-sig"))
-    scope = [line for line in lines if re.match(r"^>\s*\*\*Область\*\*:", line)]
-    require(len(scope) == 1 and re.fullmatch(r">\s*\*\*Область\*\*:\s*spec-only\s*", scope[0]) is not None,
-            "expected one '> **Область**: spec-only' marker; general changes use their own workflow")
-    groups = {name: declarations(lines, number) for name, number in
-              (("MODIFIED", "2.1"), ("ADDED", "2.2"), ("REMOVED", "2.3"))}
-    aliases, routes = routing_types()
-    targets = [path for rows in groups.values() for _, _, path in rows]
-    require(bool(targets), "no declared changes")
-    require(len({path.as_posix().casefold() for path in targets}) == len(targets),
-            "duplicate/conflicting target declarations")
-    for path in targets:
-        bounded_file(factory, path, target=True)
-
+def modified_targets(lines: list[str]) -> set[PurePosixPath]:
     diff_targets = []
     block_files = None
     for line in section(lines, "4", 2):
@@ -265,8 +256,42 @@ def check(change_dir: Path, factory: Path | None = None) -> None:
             diff_targets.append(target_path(normalized.split(":", 1)[1]))
     require(block_files is None or block_files == 1,
             "every section 4 diff block must declare one Файл target")
-    modified_md = {path for _, _, path in groups["MODIFIED"] if path.suffix == ".md"}
-    require(set(diff_targets) == modified_md, "section 4 targets must match MODIFIED Markdown declarations")
+    return set(diff_targets)
+
+
+def check(change_dir: Path, factory: Path | None = None) -> None:
+    change_dir = change_dir.resolve()
+    if factory is None:
+        openspec = change_dir.parent.parent
+        require(change_dir.parent.name == "changes" and openspec.name == "openspec",
+                "expected openspec/changes/<name>; pass --factory for a staging directory")
+        factory = openspec / "specs"
+        require(factory.is_dir(), "missing openspec/specs directory")
+    factory = factory.resolve()
+    change_file = bounded_file(change_dir, PurePosixPath("change.md"))
+    lines = markdown_lines(change_file.read_text(encoding="utf-8-sig"))
+    scope = [line for line in lines if re.match(r"^>\s*\*\*Область\*\*:", line)]
+    require(len(scope) == 1 and re.fullmatch(r">\s*\*\*Область\*\*:\s*spec-only\s*", scope[0]) is not None,
+            "expected one '> **Область**: spec-only' marker; general changes use their own workflow")
+    errors = []
+    groups = {}
+    for name, number in (("MODIFIED", "2.1"), ("ADDED", "2.2"), ("REMOVED", "2.3")):
+        try:
+            groups[name] = declarations(lines, number, errors)
+        except ValueError as exc:
+            errors.append(str(exc))
+    aliases, routes = routing_types()
+    targets = [path for rows in groups.values() for _, _, path in rows]
+    if not errors and not targets:
+        errors.append("no declared changes")
+    if len({path.as_posix().casefold() for path in targets}) != len(targets):
+        errors.append("duplicate/conflicting target declarations")
+    try:
+        diffs = modified_targets(lines)
+        if not errors and diffs != {path for _, _, path in groups["MODIFIED"] if path.suffix == ".md"}:
+            errors.append("section 4 targets must match MODIFIED Markdown declarations")
+    except ValueError as exc:
+        errors.append(str(exc))
 
     expected_new: set[str] = set()
     new_dir = bounded_file(change_dir, PurePosixPath("new"))
@@ -277,79 +302,88 @@ def check(change_dir: Path, factory: Path | None = None) -> None:
         expected_new.add(name)
         return bounded_file(new_dir, PurePosixPath(name))
 
+    def check_row(operation: str, kind: str, slug: str, path: PurePosixPath) -> None:
+        target = bounded_file(factory, path, target=True)
+        require(operation == "REMOVED" or kind in aliases,
+                f"unknown or non-specification artifact type: {kind}; "
+                f"choose a specification type from {ROUTING_REGISTRY}")
+        if operation == "REMOVED":
+            source = target
+            require(source.is_file(), f"missing REMOVED artifact: {source}")
+            if path.suffix == ".md" or kind not in aliases:
+                metadata = frontmatter(source, optional=True)
+                if metadata is not None:
+                    require(metadata.get("slug") == slug,
+                            f"{source}: companion slug does not match spec-only declaration")
+                    if kind in aliases:
+                        require(aliases.get(metadata.get("type")) == aliases[kind],
+                                f"{source}: companion type does not match spec-only declaration")
+                    machine = sidecar(metadata, slug, removing=True)
+                    if machine:
+                        require(path.suffix == ".md",
+                                f"{source}: sidecar pair removal is supported only for .md companions")
+                        bounded_file(factory, target_path(str(path.parent / machine)), target=True)
+                return
+            # A registered machine sidecar still has to match its companion.
+        if operation == "ADDED":
+            require(not target.exists(), f"ADDED target already exists: {path}")
+        if path.suffix == ".md":
+            require(path.name == slug + ".md" or path.as_posix() == "00-glossary.md",
+                    f"filename must match slug: {path}")
+            source = reserve_new(path.name) if operation == "ADDED" else target
+            require(source.is_file(), f"missing {operation} artifact: {source}")
+            if path.as_posix() == "00-glossary.md":
+                require(kind == "glossary", "00-glossary.md requires glossary type")
+                return  # Singleton glossary has no mandatory frontmatter.
+            metadata = frontmatter(source)
+            require(metadata.get("slug") == slug and
+                    aliases.get(metadata.get("type")) == aliases[kind],
+                    f"{source}: companion slug/type does not match spec-only declaration")
+            if "block" in metadata:
+                require(len(relative_path(metadata["block"]).parts) == 1,
+                        f"{source}: block must be a local directory name")
+            if metadata.get("type") == "api":
+                require(metadata.get("scope") in {"internal", "external"},
+                        f"{source}: API scope must be internal or external")
+            if operation == "ADDED" and aliases[kind] != "decision-record":
+                # apply-change routes new artifacts by metadata. The declared
+                # path must equal that destination, including scope/block.
+                expected = []
+                for route in routes[kind]:
+                    if aliases[kind] == "api" and not route.endswith(metadata["scope"] + "/"):
+                        continue
+                    block = metadata.get("block", "")
+                    route = route.replace("[<block>/]", block + "/" if block else "")
+                    destination = route if route.endswith(".md") else route + path.name
+                    expected.append(target_path(destination))
+                require(path in expected, f"{source}: declared target does not match metadata routing")
+            machine = sidecar(metadata, slug)
+            if machine:
+                machine_target = bounded_file(factory, target_path(str(path.parent / machine)), target=True)
+                if operation == "ADDED":
+                    require(not machine_target.exists(), f"ADDED sidecar already exists: {machine_target}")
+                    reserve_new(machine)
+        else:
+            require(operation != "ADDED", "ADDED machine sidecar must be declared by its Markdown companion")
+            companion = bounded_file(factory, path.parent / (slug + ".md"), target=True)
+            metadata = frontmatter(companion)
+            require(metadata.get("slug") == slug and
+                    aliases.get(metadata.get("type")) == aliases[kind] and
+                    sidecar(metadata, slug, removing=operation == "REMOVED") == path.name,
+                    f"{path}: target is not the companion's declared sidecar")
+            require(target.is_file(), f"missing existing sidecar: {path}")
+            if operation == "MODIFIED":
+                reserve_new(path.name)
+
     for operation, rows in groups.items():
         for kind, slug, path in rows:
-            require(operation == "REMOVED" or kind in aliases,
-                    f"unknown or non-specification artifact type: {kind}; "
-                    f"choose a specification type from {ROUTING_REGISTRY}")
-            if operation == "REMOVED":
-                source = bounded_file(factory, path, target=True)
-                require(source.is_file(), f"missing REMOVED artifact: {source}")
-                if path.suffix == ".md" or kind not in aliases:
-                    metadata = frontmatter(source, optional=True)
-                    if metadata is not None:
-                        require(metadata.get("slug") == slug,
-                                f"{source}: companion slug does not match spec-only declaration")
-                        if kind in aliases:
-                            require(aliases.get(metadata.get("type")) == aliases[kind],
-                                    f"{source}: companion type does not match spec-only declaration")
-                        machine = sidecar(metadata, slug, removing=True)
-                        if machine:
-                            require(path.suffix == ".md",
-                                    f"{source}: sidecar pair removal is supported only for .md companions")
-                            bounded_file(factory, target_path(str(path.parent / machine)), target=True)
-                    continue
-                # A registered machine sidecar still has to match its companion.
-            if operation == "ADDED":
-                require(not bounded_file(factory, path, target=True).exists(),
-                        f"ADDED target already exists: {path}")
-            if path.suffix == ".md":
-                require(path.name == slug + ".md" or path.as_posix() == "00-glossary.md",
-                        f"filename must match slug: {path}")
-                source = reserve_new(path.name) if operation == "ADDED" else bounded_file(factory, path, target=True)
-                require(source.is_file(), f"missing {operation} artifact: {source}")
-                if path.as_posix() == "00-glossary.md":
-                    require(kind == "glossary", "00-glossary.md requires glossary type")
-                    continue  # Singleton glossary has no mandatory frontmatter.
-                metadata = frontmatter(source)
-                require(metadata.get("slug") == slug and
-                        aliases.get(metadata.get("type")) == aliases[kind],
-                        f"{source}: companion slug/type does not match spec-only declaration")
-                if "block" in metadata:
-                    require(len(relative_path(metadata["block"]).parts) == 1,
-                            f"{source}: block must be a local directory name")
-                if metadata.get("type") == "api":
-                    require(metadata.get("scope") in {"internal", "external"},
-                            f"{source}: API scope must be internal or external")
-                if operation == "ADDED" and aliases[kind] != "decision-record":
-                    # apply-change routes new artifacts by metadata. The declared
-                    # path must equal that destination, including scope/block.
-                    expected = []
-                    for route in routes[kind]:
-                        if aliases[kind] == "api" and not route.endswith(metadata["scope"] + "/"):
-                            continue
-                        block = metadata.get("block", "")
-                        route = route.replace("[<block>/]", block + "/" if block else "")
-                        destination = route if route.endswith(".md") else route + path.name
-                        expected.append(target_path(destination))
-                    require(path in expected, f"{source}: declared target does not match metadata routing")
-                machine = sidecar(metadata, slug)
-                if machine:
-                    machine_target = bounded_file(factory, target_path(str(path.parent / machine)), target=True)
-                    if operation == "ADDED":
-                        require(not machine_target.exists(), f"ADDED sidecar already exists: {machine_target}")
-                        reserve_new(machine)
-            else:
-                require(operation != "ADDED", "ADDED machine sidecar must be declared by its Markdown companion")
-                companion = bounded_file(factory, path.parent / (slug + ".md"), target=True)
-                metadata = frontmatter(companion)
-                require(metadata.get("slug") == slug and
-                        aliases.get(metadata.get("type")) == aliases[kind] and
-                        sidecar(metadata, slug, removing=operation == "REMOVED") == path.name,
-                        f"{path}: target is not the companion's declared sidecar")
-                require(bounded_file(factory, path, target=True).is_file(), f"missing existing sidecar: {path}")
-                if operation == "MODIFIED":
-                    reserve_new(path.name)
+            try:
+                check_row(operation, kind, slug, path)
+            except (ValueError, OSError) as exc:
+                errors.append(f"{path}: {exc}")
+    if errors:
+        # Rows that fail early may not have provided a complete new/ inventory.
+        raise ValueError("\nBLOCKER: ".join(errors))
 
     listed_new: set[str] = set()
     for line in section(lines, "5", 2):

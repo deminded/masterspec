@@ -851,6 +851,15 @@ SIDECAR_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
 
 def semantic_minimum(sidecar: Path, doc: object, fmt: str) -> list[str]:
     """Validate API contracts against official schemas; check other format markers."""
+    if fmt in ("", "yaml", "yml", "json"):
+        # The carrier alone does not identify the API schema. A conventional filename
+        # also identifies a contract whose required version field has been dropped.
+        filename_family = Path(sidecar.stem).suffix.lower().lstrip(".")
+        families = ("openapi", "asyncapi")
+        if filename_family in families:
+            fmt = filename_family
+        elif isinstance(doc, dict):
+            fmt = next((family for family in families if family in doc), fmt)
     if fmt.startswith(("openapi", "asyncapi")):
         return _CONTRACT_VALIDATION.validate_contract(sidecar, doc, fmt)
     for prefix, keys in SIDECAR_REQUIRED_KEYS.items():

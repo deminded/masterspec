@@ -231,6 +231,7 @@ def start(root, release, source=None):
     require(current, "Switch to the source branch before starting a release")
     dest = "release/" + release
     data = registry(root)
+    compatibility = work.compatibility.preflight(work, root)
     git_dir = Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir").stdout).strip())
     intent = work.child(git_dir, "mspx-start-pending.json")
     if intent.exists():
@@ -303,7 +304,8 @@ def start(root, release, source=None):
                 continue
             archived.append(archiver.archive_change(root, name)["archive"])
         check_rollover(root, data)
-    return dict(release=release, branch=dest, base_commit=data["base_commit"], archived=archived)
+    return dict(release=release, branch=dest, base_commit=data["base_commit"], archived=archived,
+                compatibility=compatibility)
 
 
 def feature(root, name):
@@ -353,6 +355,7 @@ def plan_release(root, order, dependencies, resolutions):
     for name in order:
         flow = work.Workflow(root, name)
         status = flow.status()
+        require(status["next"] != "resolve-inputs", "Resolve incompatible inputs: " + "; ".join(status.get("blockers", [])))
         require("sync_ticket" not in flow.state, f"Finish or recover the open transaction in {name}")
         if "sync" in flow.state:
             applied.append(name)
@@ -418,16 +421,26 @@ def main(argv=None):
     p.add_argument("--depends", action="append", default=[])
     p.add_argument("--resolve", action="append", default=[])
     commands.add_parser("status")
+    commands.add_parser("preflight")
+    migrate_cmd = commands.add_parser("migrate-sidecar")
+    migrate_cmd.add_argument("companion", help="path relative to openspec/specs")
+    migrate_cmd.add_argument("--apply", metavar="FINGERPRINT", help="apply the exact inspected preview")
     args = parser.parse_args(argv)
     try:
         root = args.root.resolve(strict=True)
-        if args.command == "status":
+        if args.command == "preflight":
+            result = kernel().compatibility.preflight(kernel(), root)
+        elif args.command == "migrate-sidecar" and args.apply is None:
+            result = kernel().compatibility.migrate_sidecar(kernel(), root, args.companion)
+        elif args.command == "status":
             data = registry(root)
             result = dict(branch=branch_name(root), registry=data, active=changes(root))
         else:
             git_dir = Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir").stdout).strip())
             with kernel().exclusive(git_dir, "mspx-release.lock"):
-                if args.command == "start":
+                if args.command == "migrate-sidecar":
+                    result = kernel().compatibility.migrate_sidecar(kernel(), root, args.companion, args.apply)
+                elif args.command == "start":
                     result = start(root, args.release, args.source)
                 elif args.command == "feature":
                     result = feature(root, args.name)

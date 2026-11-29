@@ -168,7 +168,27 @@ def locate_factory_root(root_arg: Path) -> Path:
 
 
 
-def iter_artifact_files(factory_root: Path):
+def iter_artifact_files(factory_root: Path, scope: str = "all"):
+    if scope == "spec-only":
+        # Choose the roots before discovery. Filtering the results of a full walk
+        # would still enter codemap and unrelated service directories.
+        def walk(folder: Path):
+            if folder.resolve() != folder.absolute() or folder.is_symlink():
+                raise ValueError(f"redirected specification directory: {folder}")
+            for entry in sorted(folder.iterdir()):
+                if entry.name.casefold() in EXCLUDED_DIR_NAMES or entry.name.casefold() in {"03-codemap", ".git"}:
+                    continue
+                if entry.resolve() != entry.absolute() or entry.is_symlink():
+                    raise ValueError(f"redirected specification entry: {entry}")
+                if entry.is_dir():
+                    yield from walk(entry)
+                elif entry.suffix == ".md":
+                    yield entry
+        for layer in ("01-requirements", "02-specifications", "04-decisions"):
+            folder = factory_root / layer
+            if folder.exists():
+                yield from walk(folder)
+        return
     for path in sorted(factory_root.rglob("*.md")):
         rel_parts = path.relative_to(factory_root).parts
         if any(part in EXCLUDED_DIR_NAMES for part in rel_parts[:-1]):
@@ -259,14 +279,14 @@ class Assessment:
 
 
 def assess_factory(
-    factory_root: Path, aliases: dict[str, RouteRule]
+    factory_root: Path, aliases: dict[str, RouteRule], scope: str = "all"
 ) -> tuple[list[Assessment], int]:
     """Возвращает (misplaced, checked) — checked считает только реально проверенные артефакты
     (тип известен реестру и статически проверяем; фронтматтер/type отсутствуют или тип не в
     реестре -> артефакт молча пропускается и не входит ни в checked, ни в misplaced)."""
     misplaced: list[Assessment] = []
     checked = 0
-    for path in iter_artifact_files(factory_root):
+    for path in iter_artifact_files(factory_root, scope):
         text = path.read_text(encoding="utf-8")
         fm_data = frontmatter_of(text)
         if fm_data is None:
@@ -291,8 +311,8 @@ def assess_factory(
 # ---------------------------------------------------------------------------
 
 
-def run_check(factory_root: Path, aliases: dict[str, RouteRule]) -> int:
-    misplaced, checked = assess_factory(factory_root, aliases)
+def run_check(factory_root: Path, aliases: dict[str, RouteRule], scope: str = "all") -> int:
+    misplaced, checked = assess_factory(factory_root, aliases, scope)
     violations = []
     for item in misplaced:
         entry = {
@@ -398,13 +418,13 @@ def run_resolve(search_root: Path) -> int:
     return 0
 
 
-def run(root: Path, fix: bool, apply: bool, routing_path: Path | None = None) -> int:
+def run(root: Path, fix: bool, apply: bool, routing_path: Path | None = None, scope: str = "all") -> int:
     routing_text = (routing_path or default_routing_path()).read_text(encoding="utf-8")
     aliases = load_routing_map(routing_text)
     factory_root = locate_factory_root(root)
     if fix:
         return run_fix(factory_root, aliases, apply=apply)
-    return run_check(factory_root, aliases)
+    return run_check(factory_root, aliases, scope)
 
 
 def main() -> int:
@@ -417,10 +437,18 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true", help="with --fix, actually move files (default: dry-run)")
     parser.add_argument("--resolve-roots", action="store_true",
                         help="resolve specs-root/changes-root/layout from the project root")
+    parser.add_argument("--scope", choices=("all", "spec-only"), default="all",
+                        help="limit layout checks to requirements, specifications and decisions")
     args = parser.parse_args()
+    if args.fix and args.scope != "all":
+        parser.error("--scope spec-only is a read-only check")
     if args.resolve_roots:
         return run_resolve(args.root)
-    return run(args.root, fix=args.fix, apply=args.apply)
+    try:
+        return run(args.root, fix=args.fix, apply=args.apply, scope=args.scope)
+    except (OSError, ValueError) as exc:
+        print(f"BLOCKER: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

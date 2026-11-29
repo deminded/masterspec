@@ -3,7 +3,7 @@
 ## До change: отдели исходное состояние от дельты
 
 Подготовь одинаковые срезы baseline/after через [workspace.md](workspace.md).
-На обоих запусти `check-layout.py --check` и `check-operational-envelope.py`
+На обоих запусти `check-layout.py --check --scope spec-only` и `check-operational-envelope.py`
 с `--layer req`, затем `--layer spec`; дополнительные детекторы — по затронутым типам.
 Не сравнивай полную фабрику со срезом без codemap. Нормализуй только префиксы корней
 в локаторах; не удаляй ошибки по их количеству. Индекс проекции пока копия baseline:

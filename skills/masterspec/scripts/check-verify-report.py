@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from datetime import date, datetime, timezone
@@ -76,9 +77,56 @@ def number(value: str) -> float | None:
         return None
 
 
+FINDINGS_HEADING = "## Находки изменения"
+FINDINGS_COLUMNS = ["Элемент и находка", "Происхождение", "Серьёзность", "До", "После / основание"]
+
+
+def change_findings(text: str, data: dict[str, str], required: bool) -> tuple[list[str], list[str]]:
+    # Earlier published reports predate the per-finding table. Only new change
+    # attestations require it; explicitly supplied tables are always checked.
+    lines = text.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.strip() == FINDINGS_HEADING]
+    if not starts and not required:
+        return [], []
+    if len(starts) != 1:
+        return ["change review needs exactly one findings section: " + FINDINGS_HEADING], []
+    section = []
+    for line in lines[starts[0] + 1:]:
+        if re.match(r"^#{1,2}\s", line):
+            break
+        if line.strip().startswith("|"):
+            section.append([c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))])
+    if len(section) < 2 or section[0] != FINDINGS_COLUMNS or len(section[1]) != len(FINDINGS_COLUMNS) or not all(
+        re.fullmatch(r":?-+:?", c) for c in section[1]
+    ):
+        return ["invalid change findings table; expected " + " | ".join(FINDINGS_COLUMNS)], []
+    counts = {"blocker": 0, "major": 0, "minor": 0}
+    errors = []
+    blockers = []
+    for i, row in enumerate(section[2:], start=1):
+        if len(row) != len(FINDINGS_COLUMNS) or any(not cell or PLACEHOLDER.search(cell) for cell in row):
+            errors.append(f"finding {i} needs an element, origin, severity and before/after evidence")
+            continue
+        finding, origin, severity, _, after = row
+        if origin not in {"introduced", "worsened", "baseline-debt", "unverified"} or severity not in counts:
+            errors.append(f"invalid origin/severity for finding {i}: {finding}")
+        elif origin != "baseline-debt":
+            counts[severity] += 1
+            if severity == "blocker":
+                blockers.append(f"{finding} — {after}")
+    expected = "; ".join(f"{key}={value}" for key, value in counts.items())
+    if data.get("by_severity") != expected:
+        errors.append("by_severity must count change findings excluding baseline-debt: " + expected)
+    if data.get("cascade_ready") == "yes" and counts["blocker"]:
+        errors.append("cascade_ready yes conflicts with an active change blocker")
+    if data.get("cascade_ready") == "no" and not sum(counts.values()):
+        errors.append("cascade_ready no requires a finding attributable to the change or an unverified obligation")
+    return errors, blockers
+
+
 def validate(
-    path: Path, today: date | None = None, *, now: datetime | None = None
-) -> tuple[dict[str, str], list[str]]:
+    path: Path, today: date | None = None, *, now: datetime | None = None, require_findings: bool = False
+) -> tuple[dict, list[str]]:
     """Check ages at report completion, using the explicit finished_at timezone.
 
     Date-only fields share that calendar; they are not UTC instants. ``today``
@@ -209,11 +257,18 @@ def validate(
         if data.get("oldest_element_last_verified"):
             errors.append("oldest_element_last_verified must be YYYY-MM-DD")
 
-    return {**fm, **data}, errors
+    blockers = []
+    if fm.get("scope") == "change" or require_findings:
+        issues, blockers = change_findings(text, data, require_findings)
+        errors.extend(issues)
+    return {**fm, **data, "finding_blockers": blockers}, errors
 
 
-def run(path: Path) -> int:
-    data, errors = validate(path)
+def run(path: Path, require_findings: bool = False, json_output: bool = False) -> int:
+    data, errors = validate(path, require_findings=require_findings)
+    if json_output:
+        print(json.dumps({"blockers": data["finding_blockers"], "errors": errors}, ensure_ascii=False))
+        return 1 if errors else 0
     print(
         "VERIFY-REPORT metrics: "
         f"last_verified={data.get('last_verified', '?')} "
@@ -231,8 +286,10 @@ def run(path: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("report", type=Path)
+    parser.add_argument("--require-findings", action="store_true", help="validate a new change review")
+    parser.add_argument("--json", action="store_true", help="print diagnostics and current change blockers as JSON")
     args = parser.parse_args()
-    return run(args.report)
+    return run(args.report, args.require_findings, args.json)
 
 
 if __name__ == "__main__":

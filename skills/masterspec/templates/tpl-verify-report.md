@@ -19,8 +19,25 @@ finished_at: YYYY-MM-DDThh:mm:ssZ
 - spec_ready: <yes | no | N/A — не этот scope>
 - codegen_ready: <yes | no | N/A — не этот scope>
 - cascade_ready: <yes | no для scope=change, иначе N/A — не этот scope>
-- OE: <дословная строка `OE metrics:` валидатора | N/A — метрики не выданы, см. exit code и диагностику>
+- OE: <для req/spec — строка OE metrics; для change — результаты по копиям ниже>
 - top_holes: <ось; элемент; дефект; severity>
+
+## Находки изменения
+
+<!-- Для scope=change. Включи все открытые находки. При отсутствии находок оставь только
+     заголовки таблицы. В by_severity учитывай introduced, worsened и unverified.
+     Для прежнего долга ставь baseline-debt и укажи обе локализации; решение о его устранении
+     фиксируй отдельно. Для непроверенного исхода укажи, какое свидетельство ещё требуется. -->
+| Элемент и находка | Происхождение | Серьёзность | До | После / основание |
+|---|---|---|---|---|
+| <slug, AC и дефект> | <introduced / worsened / baseline-debt / unverified> | <blocker / major / minor> | <факт исходной редакции> | <факт редакции после и ссылка на проверку> |
+
+<!-- Для scope=change запиши по одному результату на копию и слой.
+     При блокировке до построения проекции укажи причину у соответствующего прогона. -->
+- baseline/req: <exit code, OE metrics>
+- baseline/spec: <exit code, OE metrics>
+- after/req: <exit code, OE metrics>
+- after/spec: <exit code, OE metrics>
 
 ## Возраст сверки
 - last_verified: YYYY-MM-DD

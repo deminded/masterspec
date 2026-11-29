@@ -145,6 +145,28 @@ class PrepareWorkspaceTests(WorkspaceCase):
         self.write(map_path, json.dumps(mapping, ensure_ascii=False))
         return machine
 
+    def test_import_in_checkout_nested_under_external_work_folder(self):
+        checkout = Path(self.temp.name) / ".work" / "trial" / "checkout"
+        shutil.copytree(self.root, checkout)
+        run = helper.init_workspace(checkout / self.change.relative_to(self.root),
+                                    checkout / self.factory.relative_to(self.root),
+                                    checkout / self.source.relative_to(self.root),
+                                    checkout / self.specs.relative_to(self.root), "external-work")
+        report = helper.project_workspace(Path(run["workspace"]))
+        self.assertEqual(report["result"], "draft-projection")
+        self.assertTrue(Path(report["after"]).is_relative_to(checkout))
+
+    def test_canonical_looking_destination_inside_protected_subtree_is_rejected(self):
+        for folder in (".work", "03-codemap"):
+            with self.subTest(folder=folder):
+                nested = self.root / folder / "copy" / "openspec"
+                factory = nested / "specs"
+                self.write(factory / "00-masterspec-index.md", "# Nested\n")
+                destination = nested / "changes" / "nested-draft"
+                with self.assertRaisesRegex(ValueError, "protected code/service storage"):
+                    helper.init_workspace(destination, factory, self.source, self.specs)
+                self.assertFalse(destination.exists())
+
     def test_public_fixture_projects_without_touching_source_code_or_lifecycle(self):
         self.write(self.factory / "03-codemap/trace-private.md", "PROTECTED CODE\n")
         self.write(self.factory / "01-requirements/hidden.py", "DO NOT COPY CODE\n")

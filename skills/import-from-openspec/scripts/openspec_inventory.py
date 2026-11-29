@@ -14,8 +14,11 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import sys
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "masterspec/scripts"))
+from change_projection import safe_path, visible_lines
 
 
 OPERATIONS = {"ADDED", "MODIFIED", "REMOVED", "RENAMED"}
@@ -34,21 +37,6 @@ def canonical(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def safe_path(path: Path) -> Path:
-    """Reject links/junctions before resolving, including a linked root itself."""
-    path = path.absolute()
-    for part in (path, *path.parents):
-        require(not part.is_symlink() and not getattr(part, "is_junction", lambda: False)(),
-                f"symlink/junction input is unsupported: {part}")
-        if part.exists():
-            # Python < 3.12 has no Path.is_junction(). Windows reparse points
-            # must not become an unnoticed second way of crossing a root.
-            require(not (getattr(part.lstat(), "st_file_attributes", 0) &
-                         getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)),
-                    f"symlink/junction input is unsupported: {part}")
-    return path.resolve()
-
-
 def bounded(root: Path, relative: Path) -> Path:
     require(not relative.is_absolute() and ".." not in relative.parts,
             f"path escapes root: {relative}")
@@ -61,30 +49,6 @@ def read_file(path: Path) -> tuple[str, str]:
     require(path.is_file(), f"expected a regular file: {path}")
     data = path.read_bytes()
     return data.decode("utf-8-sig"), digest(data)
-
-
-def visible_lines(text: str) -> tuple[list[str], list[str]]:
-    """Keep line numbers/content while hiding headings inside examples/comments."""
-    original = text.splitlines()
-    cleaned = re.sub(r"<!--.*?-->", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
-    require("<!--" not in cleaned, "unterminated HTML comment")
-    visible = []
-    fence = None
-    for line in cleaned.splitlines():
-        marker = re.match(r"^\s{0,3}(`{3,}|~{3,})(.*)$", line)
-        if fence:
-            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
-                fence = None
-            visible.append("")
-        elif marker:
-            fence = marker[1]
-            visible.append("")
-        else:
-            visible.append(line)
-    require(fence is None, "unterminated code fence")
-    # A trailing all-comment line can disappear with splitlines().
-    visible.extend([""] * (len(original) - len(visible)))
-    return original, visible
 
 
 def heading(line: str) -> tuple[int, str] | None:

@@ -1,0 +1,158 @@
+"""Normal change review projects only the specification layers, without a native import."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+import change_projection as project
+sys.path.pop(0)
+EXAMPLE = SCRIPTS.parents[1] / "import-from-openspec/examples/code-factory"
+FN = "01-requirements/02-functions/fn-calculate-quote.md"
+
+
+class ReviewProjectionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.factory = root / "openspec/specs"
+        self.change = root / "openspec/changes/normal-change"
+        shutil.copytree(EXAMPLE / "before/openspec/specs", self.factory)
+        shutil.copytree(EXAMPLE / "prepared/from-openspec-quote-breakdown", self.change,
+                        ignore=shutil.ignore_patterns("import-*", "source-inventory.json"))
+        self.misplaced = self.factory / "03-codemap/trace-wrong.md"
+        self.misplaced.parent.mkdir(exist_ok=True)
+        self.misplaced.write_text("---\ntype: scenario-trace\n---\n# Wrong placement\n", encoding="utf-8")
+
+    def test_normal_cli_creates_evidence_without_import_or_writes_to_the_factory(self):
+        original = (self.factory / FN).read_bytes()
+        result = subprocess.run([sys.executable, str(SCRIPTS / "change_projection.py"), str(self.change),
+                                 "--run", "test-review"], check=True, capture_output=True, encoding="utf-8")
+        info = json.loads(result.stdout)
+        self.assertIn(FN, info["changed_files"])
+        self.assertEqual(original, (Path(info["baseline"]) / FN).read_bytes())
+        self.assertNotEqual(original, (Path(info["after"]) / FN).read_bytes())
+        self.assertEqual(original, (self.factory / FN).read_bytes())
+        for key in ("baseline", "after"):
+            self.assertFalse((Path(info[key]) / "03-codemap").exists())
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            project.review_projection(self.change, "test-review")
+
+    def test_conflicting_before_cannot_publish_partial_output(self):
+        path = self.factory / FN
+        path.write_text(path.read_text(encoding="utf-8").replace("целой единицы", "двух значащих цифр"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must match exactly once"):
+            project.review_projection(self.change, "broken")
+        self.assertFalse((self.change / ".work/broken").exists())
+
+    def test_check_layout_selects_layers_before_opening_files(self):
+        cmd = [sys.executable, str(SCRIPTS / "check-layout.py"), str(self.factory), "--check"]
+        full = subprocess.run(cmd, capture_output=True)
+        self.assertEqual(full.returncode, 1)
+        self.assertIn(b"trace-wrong.md", full.stdout)
+        self.misplaced.write_bytes(bytes([255]))  # A scoped check must not even decode this file.
+        checked = subprocess.run(cmd + ["--scope", "spec-only"], capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+
+    def test_noncanonical_legacy_dependency_survives_identically_in_both_copies(self):
+        api = self.factory / "02-specifications/04-apis/internal/api-unchanged.md"
+        api.parent.mkdir(parents=True, exist_ok=True)
+        api.write_text("---\ntype: api\nsidecar: legacy-shared.yml\nsidecar_format: yaml\n---\n", encoding="utf-8")
+        machine = api.with_name("legacy-shared.yml")
+        machine.write_bytes(b"legacy: unchanged\n")
+        malformed = api.with_name("api-incomplete.md")
+        malformed.write_bytes(b"---\ntype: api\n")
+        undecodable = api.with_name("api-unknown.md")
+        undecodable.write_bytes(b"# Old Unicode: \xff")
+        result = project.review_projection(self.change)
+        for tree in ("baseline", "after"):
+            for item in (machine, malformed, undecodable):
+                self.assertEqual((Path(result[tree]) / item.relative_to(self.factory)).read_bytes(), item.read_bytes())
+
+    def test_source_and_service_directories_are_outside_the_read_scope(self):
+        forbidden = []
+        for name in ("01-requirements/hidden.py", "02-specifications/04-apis/hidden.py",
+                     "01-requirements/.work/log.md", "03-codemap/trace-wrong.md"):
+            path = self.factory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"must never open")
+            forbidden.append(path)
+        reader = Path.open
+        def observe(path, *args, **kwargs):
+            if path in forbidden:
+                self.fail(f"read forbidden input: {path}")
+            return reader(path, *args, **kwargs)
+        with patch.object(Path, "open", observe):
+            result = project.review_projection(self.change)
+        for path in forbidden:
+            self.assertFalse((Path(result["after"]) / path.relative_to(self.factory)).exists())
+
+    def test_glossary_h1_is_addressable_for_its_table(self):
+        text = "# Глоссарий\n\n| Термин | Значение |\n|---|---|\n| A | One |\n".encode()
+        block = dict(path="00-glossary.md", section="# Глоссарий", operation="modify-bullet",
+                     before="| A | One |", after="| A | Two |")
+        self.assertIn(b"| A | Two |", project.apply_block(text, block))
+        with self.assertRaisesRegex(ValueError, "invalid heading route"):
+            project.apply_block(text, dict(block, path=FN))
+
+    def test_ownership_updates_are_local_and_require_declared_evidence(self):
+        text = b"---\r\ntype: api\r\ncontract_origin: imported  # policy\r\n---\r\n# API\r\n"
+        block = dict(field="contract_origin", before="imported", after="authored", basis="-> dr-adopt-api")
+        declared = [("decision-record", "dr-adopt-api", None)]
+        self.assertEqual(project.update_ownership(text, block, declared), text.replace(b"imported",b"authored"))
+        with self.assertRaisesRegex(ValueError, "requires imported"):
+            project.update_ownership(text, block, [])
+        with self.assertRaisesRegex(ValueError, "unsupported set-frontmatter"):
+            project.update_ownership(text, dict(block, field="sidecar"), declared)
+
+    def test_reimport_projects_the_pair_only_with_the_declared_digest(self):
+        from hashlib import sha256
+        import yaml
+
+        api = "02-specifications/04-apis/external/api-demo.md"
+        machine = "02-specifications/04-apis/external/api-demo.openapi.yaml"
+        owner = self.factory / api
+        owner.parent.mkdir(parents=True, exist_ok=True)
+        before = b"openapi: 3.0.1\n"
+        after = b"openapi: 3.0.2\n"
+        old = {"uri": "example:demo", "revision": "r1", "sha256": sha256(before).hexdigest()}
+        new = dict(old, revision="r2", sha256=sha256(after).hexdigest())
+        owner.write_text("---\ntype: api\nslug: api-demo\nscope: external\nsidecar: api-demo.openapi.yaml\n"
+                         "sidecar_format: openapi\ncontract_origin: imported\ncontract_source:\n"
+                         + "".join(f"  {key}: {value}\n" for key, value in old.items()) + "---\n# Demo\n", encoding="utf-8")
+        (self.factory / machine).write_bytes(before)
+        (self.change / "new/api-demo.openapi.yaml").write_bytes(after)
+        draft = self.change / "change.md"
+        text = draft.read_text(encoding="utf-8").replace(
+            "\n### 2.2.", f"\n| 4 | api | api-demo | {api} | source |\n| 5 | api | api-demo | {machine} | schema |\n\n### 2.2."
+        ).replace("## 5. Файлы", "#### 4.9. api-demo — source\n**Файл**: " + api +
+                  "\n- **Тип:** set-frontmatter\n- **Поле:** contract_source\n- **Было:** " + json.dumps(old) +
+                  "\n- **Стало:** " + json.dumps(new) + "\n- **Основание:** новая ревизия источника\n\n## 5. Файлы")
+        text = text.replace("## 6. REMOVED", "- `new/api-demo.openapi.yaml` — schema\n\n## 6. REMOVED")
+        draft.write_text(text, encoding="utf-8")
+        result = project.review_projection(self.change)
+        root = Path(result["after"])
+        self.assertEqual((root / machine).read_bytes(), after)
+        metadata = yaml.safe_load(project.header_text((root / api).read_text(encoding="utf-8")))
+        self.assertEqual(metadata["contract_source"], new)
+        draft.write_text(text.replace(new["sha256"], "f" * 64), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            project.review_projection(self.change)
+
+    def test_changed_input_during_projection_is_rejected_before_publication(self):
+        orig = project.project_plan
+
+        def race(*args, **kwargs):
+            result = orig(*args, **kwargs)
+            with (self.change / "change.md").open("a", encoding="utf-8") as stream:
+                stream.write("\nnew revision\n")
+            return result
+        with patch.object(project, "project_plan", side_effect=race), self.assertRaisesRegex(ValueError, "inputs changed"):
+            project.review_projection(self.change, "race")
+        self.assertFalse((self.change / ".work/race").exists())

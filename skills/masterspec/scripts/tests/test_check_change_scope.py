@@ -400,6 +400,17 @@ class ScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"system-passport.*artifact-routing\.md"):
             CHECKER.check(self.change)
 
+    def test_cli_reports_independent_bad_path_type_and_sidecar_together(self):
+        self.artifact(API, "api", "api-send", "sidecar_format: openapi\nsidecar: shared.yaml\n")
+        self.document(modified=[("api", "api-send", API), ("data-model", "fn-send", FN)],
+                      added=[("function", "fn-other", "01-requirements/../fn-other.md")])
+        result = subprocess.run([sys.executable, str(SCRIPT), str(self.change)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.count("BLOCKER:"), 3, result.stderr)
+        for reason in ("non-canonical path", "sidecar must be a local basename", "data-model"):
+            self.assertIn(reason, result.stderr)
+
     def test_metadata_routing_cannot_escape_clean_declaration(self):
         self.artifact("changes/send/new/fn-send.md", sidecar="block: ../../src\n")
         self.document(added=[("function", "fn-send", FN)])

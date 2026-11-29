@@ -83,6 +83,7 @@ finished_at: {utc(end)}
 # Smoke semantic review fixture
 
 - cascade_ready: yes
+- by_severity: blocker=0; major=0; minor=0
 - last_verified: {day}
 - verification_age_days: 0
 - oldest_element_last_verified: {day}
@@ -102,6 +103,10 @@ finished_at: {utc(end)}
 
 The packaged change scope checker verified the declared target. The semantic
 review verdict is supplied by the scenario for testing the workflow.
+
+## Находки изменения
+| Элемент и находка | Происхождение | Серьёзность | До | После / основание |
+|---|---|---|---|---|
 """
 
 
@@ -159,6 +164,7 @@ Display balance for negative credit inputs.
 
 def make_corpus(project, route):
     root = project / "openspec/specs"
+    write(project / ".gitignore", "/openspec/changes/**/.work/\n")
     write(root / "00-masterspec-index.md", f"# Billing\n\n[fn-credits]({FN})\n")
     write(root / PASSPORT, "---\ntype: automated-system\nslug: as-billing\n---\n# Billing\n")
     write(root / FN, "---\ntype: function\nslug: fn-credits\n"
@@ -285,7 +291,9 @@ def exercise(installed, project, route, openspec):
     def release(*args):
         return json.loads(run(project, PY, scripts / "release_flow.py", "--root", project, *args).stdout)
 
-    release("start", "one")
+    preflight = release("preflight")
+    expect(preflight["compatible"] and not preflight["issues"], str(preflight))
+    expect(release("start", "one")["compatibility"] == preflight, "Start must report its preflight")
     commit(project, "Open release one")
     expect(release("feature", name)["pr_base"] == "release/one", "Incorrect feature PR base")
     action("new", "--route", route, next_step="proposal")
@@ -301,6 +309,11 @@ def exercise(installed, project, route, openspec):
     action("begin", "review")
     started = now()
     run(project, PY, scripts / "check-change-scope.py", change, "--factory", project / "openspec/specs")
+    preview = json.loads(run(project, PY, scripts / "change_projection.py", change).stdout)
+    expect(preview["production_apply"] is False and FN in preview["changed_files"], str(preview))
+    expect(OLD in (Path(preview["baseline"]) / FN).read_text(encoding="utf-8")
+           and NEW in (Path(preview["after"]) / FN).read_text(encoding="utf-8"),
+           "Review copies must show the original and the proposed acceptance criterion")
     write(change / "verify-report.md", review_report(started, now(), baseline))
     action("record", "review", "--verdict", "pass", next_step="approval")
     action("gate", "sync", blocked=True)

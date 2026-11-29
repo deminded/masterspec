@@ -11,7 +11,7 @@ when_to_use: >
   перевести артефакт на schema-first форму, догенерировать машинный сайдкар к готовой спеке
   (api/data без sidecar), определить notation сценария или form алгоритма, переразложить legacy
   md-first артефакт (api-, data-, scn-, alg-) на текущую форму, migrate scn/alg
-argument-hint: "artifact=<путь к .md> | factory=<путь к папке фабрики> [dry-run]"
+argument-hint: "sidecar <путь-от-openspec/specs> [--apply <fingerprint>] | artifact=<путь к .md> | factory=<путь к папке фабрики> [dry-run]"
 allowed-tools:
   - Read
   - Write
@@ -20,6 +20,9 @@ allowed-tools:
 ---
 
 # mspx:migrate — переразложение формы артефакта
+
+При `sidecar <путь-от-openspec/specs>` вызови `python "<kernel>/scripts/release_flow.py" --root "<project>" migrate-sidecar "<путь>"`. Здесь `<kernel>` — каталог установленного скилла `mspx:masterspec`. Покажи владельца файла, `before`, `after` и SHA-256 машинного контракта. Для согласованного применения передай `--apply <fingerprint>` из просмотренного плана; затем проверь diff и зафиксируй подготовку исходной модели до создания релиза. Подробности в [правилах миграции](../masterspec/references/migration.md).
+
 
 Перевожу существующий артефакт на текущую schema-first / нотационную форму. Принципиальное отличие
 от `recover`: содержание артефакта уже **полно** — моя задача детерминированно переразложить его по

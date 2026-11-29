@@ -114,8 +114,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.cli("status")["next"], "review")
 
     def write_review(self, ready="yes"):
+        table = ("## Находки изменения\n"
+                 "| Элемент и находка | Происхождение | Серьёзность | До | После / основание |\n"
+                 "|---|---|---|---|---|\n")
+        if ready == "no":
+            table += "| fn-send, incomplete AC | introduced | blocker | AC observable | New outcome has no oracle |\n"
         self.write(self.change / "verify-report.md", telemetry.report().replace("scope: spec", "scope: change")
-                   + f"\n- cascade_ready: {ready}\n")
+                   + f"\n- cascade_ready: {ready}\n- by_severity: blocker={int(ready == 'no')}; major=0; minor=0\n"
+                   + table)
 
     def approved(self):
         self.cli("begin", "review")
@@ -480,6 +486,89 @@ class WorkflowTest(unittest.TestCase):
         self.cli("gate", "certify")
         self.write(self.change / "certification-report.md","certification: full\nEVIDENCE: assertion\n")
         self.assertIn("BLOCKER", self.cli("record","certify", ok=False)["error"])
+
+    def test_review_attempt_preserves_verdict_and_clears_only_header_blockers(self):
+        self.staged()
+        change = self.change / "change.md"
+        # Imported packages also carry status in YAML. Keep the bytes of the authored delta.
+        content = ("---\nstatus: Черновик\n---\n" + change.read_text(encoding="utf-8")
+                   + "\n## 8. Критерии\n> **Блокеры**: пример цитаты в теле\n")
+        change.write_bytes(b"\xef\xbb\xbf" + content.replace("\n", "\r\n").encode())
+        self.cli("begin", "review")
+        self.write(self.change / "verify-report.md", "unfinished")
+        self.cli("record", "review", "--verdict", "fail", ok=False)
+        self.write_review("yes")
+        self.cli("record", "review", "--verdict", "fail", ok=False)
+        self.write_review("no")
+        failed = self.cli("record", "review", "--verdict", "fail")
+        self.assertEqual(failed["checks"]["review"], "fail")
+        self.assertEqual(len(failed["blockers"]), 1)
+        self.assertIn("incomplete AC", failed["blockers"][0])
+        last = failed["review"]["last_completed"]
+        self.assertEqual(last["report_sha256"], flow.file_hash(self.change / "verify-report.md"))
+        self.assertIn(f"> **Блокеры**: {failed['blockers'][0]}\r\n".encode(), change.read_bytes())
+
+        started = self.cli("begin", "review")
+        self.assertEqual(started["status"], "Заблокировано")
+        self.assertEqual(started["review"]["last_completed"], last)
+        self.assertEqual(started["checks"]["review"], "in-progress")
+        self.assertEqual(started["review"]["attempt"], self.cli("begin", "review")["review"]["attempt"])
+        self.write(self.change / "verify-report.md", "---\nscope: [\n---\n- cascade_ready: no\n")
+        error = self.cli("record", "review", "--verdict", "fail", ok=False)
+        self.assertTrue(error["error"])
+        self.assertEqual(self.cli("status")["review"], started["review"])
+        self.cli("record", "approve", "--basis", "premature", ok=False)
+        self.write_review("yes")
+        passed = self.cli("record", "review")
+        self.assertEqual(passed["status"], "На согласовании")
+        self.assertEqual(passed["next"], "approval")
+        self.assertIsNone(passed["review"]["attempt"])
+        self.assertEqual(passed["review"]["last_completed"]["verdict"], "pass")
+        self.assertEqual(passed["blockers"], [])
+        journal = json.loads((self.change / ".mspx-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(journal["review_history"], [last])
+        self.assertEqual(change.read_bytes(), b"\xef\xbb\xbf" + content.replace(
+            "Черновик", "На согласовании").replace("\n", "\r\n").encode())
+        self.assertEqual(self.cli("status")["checks"]["review"], "pass")
+
+    def test_headline_and_previous_approval_do_not_authorize_open_review(self):
+        self.staged()
+        self.set_status("Согласовано")
+        state = self.cli("status")
+        self.assertEqual((state["status"], state["header_status"]), ("Черновик", "Согласовано"))
+        self.assertEqual(state["next"], "review")
+        self.cli("record", "approve", "--basis", "copied header", ok=False)
+        self.approved()
+        # Older v4 journals have a single review stamp and no attempt metadata.
+        state_file = self.change / ".mspx-state.json"
+        journal = json.loads(state_file.read_text(encoding="utf-8"))
+        del journal["review_format"]
+        journal["review"] = {key: journal["review"][key] for key in ("at", "inputs", "verdict")}
+        self.write(self.change / "verify-report.md", telemetry.report().replace("scope: spec", "scope: change")
+                   + "\n- cascade_ready: yes\n")
+        legacy = flow.Workflow(self.root, self.change.name)
+        legacy.load()
+        legacy.state = journal
+        legacy.inputs()
+        fingerprint = flow.key(legacy.review_input, legacy.report_hash("review"))
+        journal["review"]["inputs"] = journal["approve"]["inputs"] = fingerprint
+        flow.write_json(state_file, journal)
+        self.assertEqual(self.cli("status")["status"], "Согласовано")
+
+        started = self.cli("begin", "review")
+        self.assertEqual(started["status"], "Черновик")
+        self.assertEqual(started["review"]["last_completed"], journal["review"])
+        self.assertIsNone(started["approval_basis"])
+        self.assertEqual(started["checks"]["approval"], "stale")
+        self.cli("record", "approve", "--basis", "old approval", ok=False)
+        self.write(self.change / "proposal.md", "Changed input")
+        stale = self.cli("status")
+        self.assertEqual(stale["review"]["attempt"]["state"], "stale")
+        self.cli("record", "review", ok=False)
+        self.cli("begin", "review")
+        self.write_review()
+        self.assertEqual(self.cli("record", "review")["next"], "approval")
+        self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["review_history"], [journal["review"]])
 
     def test_redirected_change_is_rejected(self):
         target = self.root.parent / "other"

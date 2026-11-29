@@ -24,6 +24,10 @@ ROUTES = ("spec-only", "implementation")
 REPORT = {"review": "verify-report.md", "verify": "implementation-verification.md",
           "sync": "apply-report.md", "certify": "certification-report.md", "design": "design.md", "tasks": "tasks.md"}
 SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+import spec_compatibility as compatibility
+
 scope_module = spec_from_file_location("mspx_scope", SCRIPTS / "check-change-scope.py")
 scope = module_from_spec(scope_module)
 scope_module.loader.exec_module(scope)
@@ -32,6 +36,7 @@ release_spec = spec_from_file_location("mspx_release", SCRIPTS / "release_flow.p
 release = module_from_spec(release_spec)
 release_spec.loader.exec_module(release)
 CHANGE_STATUS = re.compile(r"(?m)^>[ \t]*\*\*Статус\*\*:[^\n]*$".encode())
+CHANGE_BLOCKERS = re.compile(r"(?m)^>[ \t]*\*\*Блокеры\*\*:[ \t]*([^\r\n]*)(?:\r?\n|$)".encode())
 NUMBERED = re.compile(r"^##\s+\d+\.\s")
 CHECKBOX = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+\S")
 
@@ -337,14 +342,20 @@ class Workflow:
         self.state["code_roots"] = self.code_roots
         self.code = None
 
-    def inputs(self):
+    def inputs(self, *, strict=True):
         change = child(self.change, "change.md")
         canonical = optional(change)
         self.has_change = bool(canonical.strip())
         self.change_text = canonical.decode("utf-8-sig")
-        header = re.split(r"(?m)^##\s", self.change_text, maxsplit=1)[0]
-        statuses = re.findall(r"(?m)^>[ \t]*\*\*Статус\*\*:[ \t]*([^\r\n]+)", header)
+        header = re.split(rb"(?m)^##\s", canonical, maxsplit=1)[0]
+        statuses = re.findall(r"(?m)^>[ \t]*\*\*Статус\*\*:[ \t]*([^\r\n]+)", header.decode("utf-8-sig"))
         self.lifecycle = statuses[0].strip() if len(statuses) == 1 else None
+        self.header_blockers = [value.decode().strip() for value in CHANGE_BLOCKERS.findall(header)]
+        # Existing tickets, approvals and published receipts retain their original fingerprints.
+        self.review_change_text = self.change_text
+        if self.state.get("review_format") == 2 and self.header_blockers:
+            canonical = CHANGE_BLOCKERS.sub(b"", header) + canonical[len(header):]
+            self.review_change_text = canonical.decode("utf-8-sig")
         # Lifecycle metadata changes while the approved requirement body stays the same.
         canonical = CHANGE_STATUS.sub(b"", canonical, count=1)
         canonical = re.sub(rb"\A((?:\xef\xbb\xbf)?---\r?\n)(.*?)(\r?\n---(?:\r?\n|$))",
@@ -361,7 +372,15 @@ class Workflow:
                              for name in ("00-masterspec-index.md", "00-glossary.md", "01-requirements",
                                           "02-specifications", "04-decisions")
                              for p in files(child(self.specs, name))}
+        self.dependency_warnings = []
+        self.dependency_blockers = []
         self.review_input = key(self.delta, self.review_dependencies())
+        # A reserved or published sync is checked against its transaction and receipts.
+        # Its base-relative additions/removals may already be partially materialized.
+        if self.state.get("sync_ticket") or self.state.get("sync"):
+            self.dependency_blockers = []
+        if strict and self.dependency_blockers:
+            raise Blocked("Resolve incompatible review inputs:\n" + "\n".join(self.dependency_blockers))
         self.design_hash = digest(optional(child(self.change, "design.md"))) if self.route == "implementation" else None
         self.tasks_hash, self.checkboxes = tasks_info(child(self.change, "tasks.md"))
         self.code = None
@@ -370,17 +389,27 @@ class Workflow:
     def review_dependencies(self):
         """Pin declared targets, companions, and normative documents linked to their scope."""
         try:
-            affected = set(self.operations())
+            targets = set(self.operations())
+            # An explicitly modified machine file belongs to its Markdown companion.
+            machine_owners = {Path(n).with_name(Path(n).name.split(".", 1)[0] + ".md").as_posix()
+                              for n in targets if not n.endswith(".md")}
+            # Earlier review tickets did not hash the owner of a machine-only delta.
+            affected = targets.copy()
+            if self.state.get("review_format") == 2:
+                affected.update(machine_owners)
+            targets.update(machine_owners)
         except ValueError:
             # Staged work may still be a draft; record review validates complete declarations.
             return self.master_files
         documents = {Path(name).stem: name for name in self.master_files if name.endswith(".md")}
         links = re.compile(r"(?:->|→)\s*\x60?([a-z][a-z0-9-]+)")
-        refs = {name: set(links.findall((self.specs / name).read_text(encoding="utf-8-sig")))
+        # Keep scanning for ASCII links in damaged Markdown. Its UTF-8 error is
+        # attached to that file by inventory(), then blocked if the change depends on it.
+        refs = {name: set(links.findall((self.specs / name).read_text(encoding="utf-8-sig", errors="replace")))
                 for name in documents.values() if name != "00-masterspec-index.md"}
         seeds = {Path(name).stem for name in affected}
         affected.update(name for name, dependencies in refs.items() if seeds & dependencies)
-        staged = self.change_text + "\n" + "\n".join(
+        staged = self.review_change_text + "\n" + "\n".join(
             p.read_text(encoding="utf-8-sig") for p in files(child(self.change, "new")) if p.suffix == ".md")
         affected.update(documents[slug] for slug in links.findall(staged) if slug in documents)
         pending = list(affected)
@@ -389,24 +418,36 @@ class Workflow:
                 if slug in documents and documents[slug] not in affected:
                     affected.add(documents[slug])
                     pending.append(documents[slug])
-        for name in list(affected):
-            if name.endswith(".md"):
-                path = child(self.specs, *Path(name).parts)
-                if path.is_file():
-                    fields = scope.frontmatter(path, optional=True) or {}
-                    companion = scope.sidecar(fields, path.stem, removing=True)
-                    if companion:
-                        affected.add(Path(name).with_name(companion).as_posix())
+        selected = {n for n in affected | targets if n.endswith(".md") and n in self.master_files}
+        folders = {Path(n).parent for n in selected}
+        local_docs = [n for n in self.master_files if n.endswith(".md") and Path(n).parent in folders]
+        machines, issues, unreadable = compatibility.inventory(release.kernel(), self.specs, local_docs)
+        for name in sorted(selected):
+            if name in machines:
+                affected.add(machines[name])
+            if name in issues:
+                messages = self.dependency_blockers if name in targets or name in unreadable else self.dependency_warnings
+                messages.extend(f"{name}: {reason}" for reason in issues[name])
         return {name: self.master_files.get(name) for name in affected}
 
-    def set_lifecycle(self, status):
+    def set_lifecycle(self, status, *, blockers=None):
         """Record authored lifecycle transitions without touching the reviewed body."""
         path = child(self.change, "change.md")
         content = path.read_bytes()
-        result, count = re.subn(rb"(?m)^(>[ \t]*\*\*"+ "Статус".encode()
+        header = re.split(rb"(?m)^##\s", content, maxsplit=1)[0]
+        current = header
+        label = status.encode()
+        if blockers is not None:
+            current = CHANGE_BLOCKERS.sub(b"", current)
+            if blockers:
+                newline = b"\r\n" if b"\r\n" in current else b"\n"
+                label += newline + ("> **Блокеры**: " + "; ".join(blockers)).encode()
+            self.header_blockers = blockers
+        changed, count = re.subn(rb"(?m)^(>[ \t]*\*\*"+ "Статус".encode()
                                 + rb"\*\*:[ \t]*)[^\r\n]*",
-                                lambda m: m[1] + status.encode(), content, count=1)
+                                lambda m: m[1] + label, current, count=1)
         ensure(count == 1 and self.lifecycle, "Expected a unique change status header")
+        result = changed + content[len(header):]
         # Native import also carries a YAML status.
         result = re.sub(rb"\A((?:\xef\xbb\xbf)?---\r?\n)(.*?)(\r?\n---(?:\r?\n|$))",
                         lambda m: m[1] + re.sub(rb"(?m)^(status:[ \t]*)[^\r\n]+",
@@ -579,6 +620,14 @@ class Workflow:
         rr = key(self.review_input, self.report_hash("review"))
         review = self.result("review", rr)
         approve = self.result("approve", rr)
+        ticket = self.state.get("review_ticket")
+        if ticket:
+            review = "in-progress" if ticket == self.review_input else "stale"
+        elif review == "pass" and (self.header_blockers or self.lifecycle not in
+                                   ("На согласовании", "Согласовано", "В реализации")):
+            review = "stale"
+        if approve == "pass" and (review != "pass" or self.lifecycle not in ("Согласовано", "В реализации")):
+            approve = "stale"
         design = self.result("design", key(rr, self.code_roots, self.design_hash))
         tasks = self.result("tasks", key(rr, self.code_roots, self.design_hash, self.tasks_hash))
         return dict(review=review, approval=approve, design=design, tasks=tasks)
@@ -727,6 +776,21 @@ class Workflow:
         return all(os.fsdecode(n) in {relative + "/.mspx.lock", relative + "/.mspx-archive.json"}
                    for n in extra if n)
 
+    def effective_status(self, checks):
+        if not self.has_change or not self.lifecycle:
+            return None
+        if "sync" in self.state:
+            if checks["certify"] == "pass" and self.lifecycle == "Реализовано":
+                return self.lifecycle
+            return "Применено, не сертифицировано"
+        if checks["review"] == "fail" or self.lifecycle == "Заблокировано":
+            return "Заблокировано"
+        if checks["review"] == "pass" and self.lifecycle in ("На согласовании", "Согласовано", "В реализации"):
+            if checks["approval"] == "pass":
+                return "В реализации" if self.lifecycle == "В реализации" else "Согласовано"
+            return "На согласовании"
+        return "Черновик"
+
     def snapshot(self):
         checks = self.checks()
         checks.update(sync="missing", verify="missing", certify="missing")
@@ -736,7 +800,11 @@ class Workflow:
         if prior:
             checks.update(prior.get("checks", {}))
             checks["sync"] = "pass" if self.sync_intact() else "stale"
-        if role not in ("feature", "release", "rollover"):
+        if self.dependency_blockers:
+            checks.update(review="blocked", approval="blocked")
+            step = "resolve-inputs"
+            reason = "Resolve incompatible review inputs"
+        elif role not in ("feature", "release", "rollover"):
             step = "use-original-version" if role == "unassigned" else "switch-branch"
         elif role == "rollover":
             step = "archive" if self.rollover_ready() else "inspect-sync"
@@ -787,11 +855,27 @@ class Workflow:
                     step = "release-complete"
                 else:
                     step = "certify"
+        ticket = self.state.get("review_ticket")
+        attempt = ({"state": "in-progress" if ticket == self.review_input else "stale",
+                    "started_at": self.state.get("review_started_at"), "inputs": ticket}
+                   if ticket else None)
+        current = "Заблокировано" if self.dependency_blockers else self.effective_status(checks)
+        last_review = self.state.get("review")
+        blockers = []
+        if current == "Заблокировано":
+            blockers = self.header_blockers
+            if last_review and last_review["verdict"] == "fail" and last_review.get("blockers"):
+                blockers = last_review["blockers"]
         return dict(change=self.name, schema=self.schema, route=self.route, next=step, checks=checks,
                     artifacts={"proposal": self.has_proposal, "change": self.has_change},
                     certified_revisions=self.state.get("certify", {}).get("code_revisions", []),
-                    status=self.lifecycle, release=self.branch["owner"], branch=self.branch.get("branch"),
-                    branch_role=role, reason=reason, approval_basis=self.state.get("approve", {}).get("basis"),
+                    status=current, header_status=self.lifecycle,
+                    blockers=self.dependency_blockers or blockers,
+                    warnings=self.dependency_warnings,
+                    review={"last_completed": last_review, "attempt": attempt},
+                    release=self.branch["owner"], branch=self.branch.get("branch"),
+                    branch_role=role, reason=reason, approval_basis=(
+                        self.state.get("approve", {}).get("basis") if checks["approval"] == "pass" else None),
                     code_roots=self.code_roots, tasks_complete=sum(self.checkboxes), tasks_total=len(self.checkboxes))
 
     def status(self):
@@ -799,22 +883,32 @@ class Workflow:
         if self.schema != SCHEMA:
             return dict(change=self.name, schema=self.schema, next="use-original-version",
                         message="No explicit v4 schema; use the original workflow of this package")
-        self.inputs()
+        self.inputs(strict=False)
         return self.snapshot()
+
+    def use_review_format(self):
+        if self.state.get("review_format") != 2:
+            self.state["review_format"] = 2
+            self.inputs()
 
     def begin(self, event):
         if event == "review":
             ensure(self.branch["role"] in ("feature", "release") and self.has_proposal and self.has_change and
                    "sync" not in self.state and "sync_ticket" not in self.state,
                    "Review requires a prepared package in its feature or owning release branch before sync")
+            self.use_review_format()
+            if self.state.get("review_ticket") != self.review_input or not self.state.get("review_started_at"):
+                self.state["review_started_at"] = datetime.now(timezone.utc).isoformat()
             self.state["review_ticket"] = self.review_input
+            if self.lifecycle in ("На согласовании", "Согласовано", "В реализации"):
+                self.set_lifecycle("Черновик", blockers=[])
         else:
             self.require("verify", self.snapshot())
             self.state["verify_ticket"] = self.verify_input()
             self.state.pop("certify", None)
             if self.lifecycle == "Реализовано":
                 self.set_lifecycle("Применено, не сертифицировано")
-        self.state.pop(event, None)
+            self.state.pop(event, None)
 
     def require(self, action, status):
         allowed = {"plan": ("design", "tasks", "feature-pr", "release-plan"),
@@ -878,6 +972,7 @@ class Workflow:
         result = subprocess.run([sys.executable, SCRIPTS / script, *args], capture_output=True,
                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         ensure(result.returncode == 0, (result.stdout + result.stderr).decode(errors="replace"))
+        return result.stdout.decode("utf-8")
 
     def record(self, event, verdict, basis):
         ensure(self.branch["role"] in ("feature", "release"), "Switch to the package's feature or owning release branch")
@@ -892,22 +987,38 @@ class Workflow:
             ensure(self.state.get(ticket) == expected, "Inputs changed or begin missing; inspect git status --porcelain "
                    "--untracked-files=all and direct generated test output outside code roots before retrying")
             report = child(self.change, REPORT[event])
-            body = optional(report).decode("utf-8-sig")
+            document = optional(report)
+            body = document.decode("utf-8-sig")
             ensure(body.strip() and (verdict in ("pass", "fail") or event == "verify" and verdict == "na"), "Invalid report verdict")
-            if event == "review" and verdict == "pass":
+            if event == "review":
                 ready = re.findall(r"(?im)^\s*[-*]?\s*cascade_ready:[ \t]*([^\r\n]+)", body)
-                ensure([v.strip().lower() for v in ready] == ["yes"], "Expected a single cascade_ready: yes")
+                required = "yes" if verdict == "pass" else "no"
+                ensure([v.strip().lower() for v in ready] == [required], f"Expected a single cascade_ready: {required}")
                 frontmatter = body.split("---", 2)
                 fields = yaml.safe_load(frontmatter[1]) if len(frontmatter) == 3 else None
                 ensure(isinstance(fields, dict) and not frontmatter[0].strip() and fields.get("scope") == "change",
                        "Review must cover this change")
-                self.validate("check-verify-report.py", [report])
-                self.validate("check-change-scope.py", [self.change, "--factory", self.specs])
-            if event == "review":
+                audit = json.loads(self.validate("check-verify-report.py", [report, "--require-findings", "--json"]))
+                blockers = audit["blockers"]
+                if verdict == "pass":
+                    ensure(not blockers, "Review reports active blockers")
+                    self.validate("check-change-scope.py", [self.change, "--factory", self.specs])
                 ensure(self.lifecycle in ("Черновик", "Заблокировано", "На согласовании", "Согласовано", "В реализации"),
                        "Invalid pre-sync change status")
-                self.set_lifecycle("На согласовании" if verdict == "pass" else "Заблокировано")
+                # A ticket opened by the previous v4 candidate still uses the original fingerprint.
+                self.use_review_format()
+                expected = self.review_input
+                if verdict == "fail" and not blockers:
+                    blockers = [" ".join(basis.split()) or "См. verify-report.md (cascade_ready: no)"]
+                report_hash = digest(document)
+                ensure(self.report_hash("review") == report_hash, "Review report changed during validation; retry")
+                self.set_lifecycle("На согласовании" if verdict == "pass" else "Заблокировано", blockers=blockers)
                 self.state.pop("approve", None)
+                if "review" in self.state:
+                    self.state.setdefault("review_history", []).append(self.state["review"])
+                self.stamp("review", key(expected, report_hash), verdict,
+                           report_sha256=report_hash, blockers=blockers,
+                           started_at=self.state.pop("review_started_at", None))
             else:
                 self.require("verify", s)
                 lines = re.findall(r"(?im)^VERDICT:[ \t]*(PASS|FAIL|N/A)[ \t]*\r?$", body)
@@ -917,7 +1028,7 @@ class Workflow:
                        "PASS or N/A requires a recorded EVIDENCE line")
                 ensure(verdict != "na" or self.may_skip_code(), "Code reconciliation applies; provide checked evidence")
                 self.state.pop("certify", None)
-            self.stamp(event, key(expected, self.report_hash(event)), verdict)
+                self.stamp(event, key(expected, self.report_hash(event)), verdict)
             del self.state[ticket]
         elif event == "approve":
             ensure(s["checks"]["review"] == "pass" and basis.strip(), "Fresh review and human consent basis required")

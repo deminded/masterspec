@@ -82,6 +82,36 @@ class VerifyReportCheckerTest(unittest.TestCase):
         _, errors = self.check(content)
         self.assertEqual(errors, [])
 
+    def test_change_findings_are_versioned_at_registration_and_compare_evidence(self):
+        body = report().replace("scope: spec", "scope: change") + "\n- cascade_ready: yes\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "verify-report.md"
+
+            def validate(s, strict=True):
+                path.write_text(s, encoding="utf-8")
+                return CHECKER.validate(path, require_findings=strict,
+                                        now=datetime(2026, 7, 14, tzinfo=timezone.utc))
+
+            self.assertFalse(validate(body, strict=False)[1])
+            self.assertTrue(validate(body)[1])
+            header = ("## Находки изменения\n| Элемент и находка | Происхождение | Серьёзность | До | После / основание |\n"
+                      "|---|---|---|---|---|\n")
+            stable = "| fn-old missing fixture | baseline-debt | blocker | Missing at AC-1 | Same at AC-1 |\n"
+            previous = "- by_severity: blocker=0; major=0; minor=0\n"
+            data, errors = validate(body + previous + header + stable)
+            self.assertFalse(errors)
+            self.assertEqual(data["finding_blockers"], [])
+            introduced = "| fn-new AC-2 | worsened | blocker | Delivered | Now silently dropped in scn-2 |\n"
+            updated = body + previous.replace("blocker=0", "blocker=1") + header + stable + introduced
+            self.assertTrue(any("cascade_ready yes" in x for x in validate(updated)[1]))
+            data, errors = validate(updated.replace("ready: yes", "ready: no"))
+            self.assertFalse(errors)
+            self.assertEqual(data["finding_blockers"], ["fn-new AC-2 — Now silently dropped in scn-2"])
+            for bad in (updated.replace("worsened", "maybe"), updated.replace("Now silently dropped in scn-2", ""),
+                        updated.replace("blocker=1", "blocker=0")):
+                with self.subTest(bad=bad):
+                    self.assertTrue(validate(bad.replace("ready: yes", "ready: no"))[1])
+
     def test_accepts_explicit_zero_staleness_threshold(self) -> None:
         content = report().replace("stale_after_days: 14", "stale_after_days: 0")
         content = content.replace("stale_elements: 0", "stale_elements: 1")

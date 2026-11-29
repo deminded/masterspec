@@ -112,6 +112,8 @@
 `check-operational-envelope.py --layer spec|code` проверяет эти сайдкары по официальной
 JSON Schema формата: OpenAPI 3.0/3.1/3.2, AsyncAPI 2.0–2.6 и 3.0. Версию берёт из
 `openapi`/`asyncapi` документа и сверяет с версией в `sidecar_format` (если она указана).
+С общей меткой `yaml`, `yml` или `json` валидатор распознаёт семейство по имени
+вида `<slug>.openapi.yaml` / `<slug>.asyncapi.json` или по ключу `openapi` / `asyncapi` в корне документа.
 Для OpenAPI 3.1+ используется `schema-base`, проверяющая также Schema Object.
 Зафиксированные схемы, источники, SHA-256 и лицензии — в `../../scripts/schemas/`;
 описание издателя: [OpenAPI](https://spec.openapis.org/oas/),

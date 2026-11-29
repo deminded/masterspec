@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import builtins
+import json
 import sys
 import tempfile
 import unittest
@@ -62,6 +63,32 @@ class ContractValidationTest(unittest.TestCase):
         doc = self.openapi()
         del doc["info"]
         self.assert_f2(self.check(doc))
+
+    def test_generic_api_sidecars_use_versioned_schema_from_root_or_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "02-specifications/04-apis/external"
+            folder.mkdir(parents=True)
+            companion = folder / "api-probe.md"
+            for family, valid, fmt, ext in (("openapi", self.openapi("3.0.3"), "yaml", "yaml"),
+                                            ("asyncapi", self.asyncapi(), "yml", "yml"),
+                                            ("openapi", self.openapi(), "json", "json")):
+                for marker in ("", family + "."):
+                    with self.subTest(family=family, format=fmt, marker=marker):
+                        path = folder / f"api-probe.{marker}{ext}"
+                        companion.write_text(
+                            f"---\ntype: api\nslug: api-probe\ncontract_origin: authored\n"
+                            f"sidecar_format: {fmt}\nsidecar: {path.name}\n---\n# Contract\n", encoding="utf-8")
+                        path.write_text(json.dumps(valid), encoding="utf-8")
+                        self.assertEqual(CHECKER.validate_forms(root), [])
+                        path.write_text(json.dumps({family: valid[family]}), encoding="utf-8")
+                        self.assertTrue(any("info" in item and "(F2)" in item
+                                            for item in CHECKER.validate_forms(root)))
+                        if marker:
+                            path.write_text("{}", encoding="utf-8")
+                            self.assertTrue(any(f"#/{family}" in item for item in CHECKER.validate_forms(root)))
+                        path.unlink()
+        self.assertEqual(self.check({"example": {"openapi": "a field in user data"}}, "yaml"), [])
 
     def test_yaml_non_string_mapping_key_is_diagnostic(self) -> None:
         doc = self.openapi()

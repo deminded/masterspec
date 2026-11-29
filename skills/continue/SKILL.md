@@ -10,6 +10,7 @@ argument-hint: "[<change>]"
 
 | next | Действие |
 |---|---|
+| resolve-inputs | Покажи пути и причины из `blockers`, а также связанные предупреждения из `warnings`. Уточни, какую редакцию или объявление контракта исправить. После исправления снова прочитай status. |
 | proposal, change | Вызови `/mspx-propose <change> step=proposal` или `step=change` согласно статусу. |
 | review | Вызови `/mspx-review <change> layer=change`. При успешной регистрации движок переводит черновик на согласование. При FAIL покажи блокеры. |
 | approval | Покажи редакцию и спроси решение владельца. Зафиксируй действующее явное разрешение через `python "<kernel>/scripts/workflow.py" --root "<project>" record <change> approve --basis "<решение и его источник>"`. |
