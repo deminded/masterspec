@@ -51,6 +51,23 @@ class ReviewProjectionTests(unittest.TestCase):
             project.review_projection(self.change, "broken")
         self.assertFalse((self.change / ".work/broken").exists())
 
+    def test_marked_up_heading_selector_edits_only_the_exact_section(self):
+        path = self.factory / FN
+        plain = "## Результат\nВнутренний потребитель получает итоговую сумму."
+        marked = plain.replace("Результат", "**Результат**")
+        original = path.read_text(encoding="utf-8")
+        self.assertIn(plain, original)
+        path.write_text(original.replace(plain, plain + "\n\n" + marked), encoding="utf-8")
+        draft = self.change / "change.md"
+        text = draft.read_text(encoding="utf-8")
+        for label in ("**Раздел**:", "- **Раздел:**", "Раздел:"):
+            with self.subTest(label=label):
+                draft.write_text(text.replace("**Раздел**: `## Результат`", label + " `## **Результат**`"),
+                                 encoding="utf-8")
+                projection = project.review_projection(self.change)
+                actual = (Path(projection["after"]) / FN).read_text(encoding="utf-8")
+                self.assertIn(plain + "\n\n## **Результат**\nВнутренний потребитель получает исходную", actual)
+
     def test_check_layout_selects_layers_before_opening_files(self):
         cmd = [sys.executable, str(SCRIPTS / "check-layout.py"), str(self.factory), "--check"]
         full = subprocess.run(cmd, capture_output=True)
@@ -135,15 +152,29 @@ class ReviewProjectionTests(unittest.TestCase):
                   "\n- **Тип:** set-frontmatter\n- **Поле:** contract_source\n- **Было:** " + json.dumps(old) +
                   "\n- **Стало:** " + json.dumps(new) + "\n- **Основание:** новая ревизия источника\n\n## 5. Файлы")
         text = text.replace("## 6. REMOVED", "- `new/api-demo.openapi.yaml` — schema\n\n## 6. REMOVED")
-        draft.write_text(text, encoding="utf-8")
-        result = project.review_projection(self.change)
-        root = Path(result["after"])
-        self.assertEqual((root / machine).read_bytes(), after)
-        metadata = yaml.safe_load(project.header_text((root / api).read_text(encoding="utf-8")))
-        self.assertEqual(metadata["contract_source"], new)
-        draft.write_text(text.replace(new["sha256"], "f" * 64), encoding="utf-8")
+        quoted = text.replace("**Поле:** contract_source", "**Поле:** `contract_source`")
+        for variant in (text, quoted):
+            with self.subTest(quoted=variant == quoted):
+                draft.write_text(variant, encoding="utf-8")
+                result = project.review_projection(self.change)
+                root = Path(result["after"])
+                self.assertEqual((root / machine).read_bytes(), after)
+                metadata = yaml.safe_load(project.header_text((root / api).read_text(encoding="utf-8")))
+                self.assertEqual(metadata["contract_source"], new)
+                draft.write_text(variant.replace(new["sha256"], "f" * 64), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "digest differs"):
+                    project.review_projection(self.change)
+        # Revisions may change while the machine file stays byte-for-byte identical.
+        metadata_only = quoted.replace(f"| 5 | api | api-demo | {machine} | schema |\n", "").replace(
+            "- `new/api-demo.openapi.yaml` — schema\n", "")
+        (self.change / "new/api-demo.openapi.yaml").unlink()
+        draft.write_text(metadata_only, encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "digest differs"):
             project.review_projection(self.change)
+        draft.write_text(metadata_only.replace(new["sha256"], old["sha256"]), encoding="utf-8")
+        result = project.review_projection(self.change)
+        self.assertEqual((Path(result["after"]) / machine).read_bytes(), before)
+        (self.change / "new/api-demo.openapi.yaml").write_bytes(after)
         draft.write_text(text, encoding="utf-8")
         shutil.copyfile(EXAMPLE / "prepared/from-openspec-quote-breakdown/import-map.json",
                         self.change / "import-map.json")

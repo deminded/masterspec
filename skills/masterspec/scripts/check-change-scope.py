@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Check the write scope of an evolve/spec-only change (standard library only).
+"""Check the write scope of an evolve/spec-only change.
 
 This is a structural gate, not a YAML validator or semantic layer review. It
 checks declared targets, diff targets and the new/ inventory. Code instructions
 hidden in otherwise allowed prose still require the review in layer-discipline.md.
 Legacy/general changes are outside this command's contract.
+Existing factory and staging directories need only the standard library. A
+Git-omitted factory also requires the installed project's YAML configuration.
 """
 
 from __future__ import annotations
 
 import argparse
 import re
+import stat
+import subprocess
 import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -21,11 +25,58 @@ SIDECAR_TYPES = {"api", "data-schema", "data", "scenario", "scn", "algorithm", "
                  "component-diagram", "cd"}
 FIELDS = {"type", "slug", "sidecar", "sidecar_format", "block", "scope"}
 ROUTING_REGISTRY = Path(__file__).resolve().parents[1] / "references" / "artifact-routing.md"
+PROJECT_SCHEMA = "masterspec-v4"
 
 
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def safe_path(path: Path) -> Path:
+    """Reject links/junctions before resolving, including a linked root itself."""
+    path = path.absolute()
+    for part in (path, *path.parents):
+        require(not part.is_symlink() and not getattr(part, "is_junction", lambda: False)(),
+                f"symlink/junction input is unsupported: {part}")
+        if part.exists():
+            require(not (getattr(part.lstat(), "st_file_attributes", 0) &
+                         getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)),
+                    f"symlink/junction input is unsupported: {part}")
+    return path.resolve()
+
+
+def require_project_schema(root: Path) -> None:
+    """Read the installed project's YAML only when its configuration is required."""
+    config = safe_path(root / "openspec/config.yaml")
+    if not config.exists():
+        config = safe_path(root / "openspec/config.yml")
+    require(config.is_file(), "Run /mspx-init first")
+    try:
+        import yaml
+    except ImportError as exc:
+        raise ValueError("Use the MasterSpec Python environment with PyYAML to check project configuration") from exc
+    try:
+        data = yaml.safe_load(config.read_bytes())
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid project configuration in {config}: {exc}") from exc
+    require(isinstance(data, dict) and data.get("schema") == PROJECT_SCHEMA, "Run /mspx-init first")
+    require(safe_path(root / "openspec/schemas" / PROJECT_SCHEMA / "schema.yaml").is_file(),
+            "Missing project schema; run /mspx-init")
+
+
+def project_directory(root: Path, name: str) -> Path:
+    """Git omits empty specs/changes directories in a fresh working tree."""
+    require(name in {"specs", "changes"}, f"Unknown OpenSpec directory: {name}")
+    path = safe_path(root / "openspec" / name)
+    if not path.is_dir():
+        require(not path.exists(), f"Expected a directory: {path}")
+        require_project_schema(root)
+        tracked = subprocess.run(["git", "-C", str(root), "ls-files", "--with-tree=HEAD", "--", f"openspec/{name}"],
+                                 capture_output=True)
+        require(tracked.returncode == 0, tracked.stderr.decode(errors="replace").strip() or "git failed")
+        require(not tracked.stdout, f"Restore missing tracked files under openspec/{name}")
+    return path
 
 
 def literal(value: str) -> str:
@@ -241,6 +292,19 @@ def routing_types() -> tuple[dict[str, str], dict[str, list[str]]]:
     return aliases, routes
 
 
+def diff_field(line: str) -> tuple[str, str]:
+    """Read a §4 field, allowing bold labels on either side of the colon."""
+    label, colon, value = line.strip().removeprefix("- ").partition(":")
+    if not colon:
+        return "", ""
+    if label.startswith("**"):
+        if label.endswith("**"):       # **Файл**: value
+            label = label[2:-2]
+        elif value.startswith("**"):   # **Файл:** value
+            label, value = label[2:], value[2:]
+    return label, value.strip()
+
+
 def modified_targets(lines: list[str]) -> set[PurePosixPath]:
     diff_targets = []
     block_files = None
@@ -249,11 +313,11 @@ def modified_targets(lines: list[str]) -> set[PurePosixPath]:
             require(block_files is None or block_files == 1,
                     "every section 4 diff block must declare one Файл target")
             block_files = 0
-        normalized = line.strip().removeprefix("- ").replace("**", "")
-        if normalized.startswith("Файл:"):
+        field, value = diff_field(line)
+        if field == "Файл":
             require(block_files is not None, "Файл target outside a section 4 diff block")
             block_files += 1
-            diff_targets.append(target_path(normalized.split(":", 1)[1]))
+            diff_targets.append(target_path(value))
     require(block_files is None or block_files == 1,
             "every section 4 diff block must declare one Файл target")
     return set(diff_targets)
@@ -261,12 +325,15 @@ def modified_targets(lines: list[str]) -> set[PurePosixPath]:
 
 def check(change_dir: Path, factory: Path | None = None) -> None:
     change_dir = change_dir.resolve()
+    openspec = change_dir.parent.parent
     if factory is None:
-        openspec = change_dir.parent.parent
         require(change_dir.parent.name == "changes" and openspec.name == "openspec",
                 "expected openspec/changes/<name>; pass --factory for a staging directory")
         factory = openspec / "specs"
-        require(factory.is_dir(), "missing openspec/specs directory")
+    if not factory.is_dir():
+        require(change_dir.parent.name == "changes" and openspec.name == "openspec" and
+                factory.absolute() == openspec / "specs", f"missing specification directory: {factory}")
+        factory = project_directory(openspec.parent, "specs")
     factory = factory.resolve()
     change_file = bounded_file(change_dir, PurePosixPath("change.md"))
     lines = markdown_lines(change_file.read_text(encoding="utf-8-sig"))

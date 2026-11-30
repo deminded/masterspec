@@ -7,7 +7,6 @@ from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
 import re
-import stat
 import sys
 from tempfile import TemporaryDirectory
 import uuid
@@ -17,21 +16,7 @@ _scope_spec = spec_from_file_location("masterspec_change_scope", Path(__file__).
 SCOPE = module_from_spec(_scope_spec)
 _scope_spec.loader.exec_module(SCOPE)
 require = SCOPE.require
-
-
-def safe_path(path: Path) -> Path:
-    """Reject links/junctions before resolving, including a linked root itself."""
-    path = path.absolute()
-    for part in (path, *path.parents):
-        require(not part.is_symlink() and not getattr(part, "is_junction", lambda: False)(),
-                f"symlink/junction input is unsupported: {part}")
-        if part.exists():
-            # Python < 3.12 has no Path.is_junction(). Windows reparse points
-            # must not become an unnoticed second way of crossing a root.
-            require(not (getattr(part.lstat(), "st_file_attributes", 0) &
-                         getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)),
-                    f"symlink/junction input is unsupported: {part}")
-    return path.resolve()
+safe_path = SCOPE.safe_path
 
 
 def visible_lines(text: str) -> tuple[list[str], list[str]]:
@@ -108,7 +93,7 @@ def declared_review_sidecar(content: bytes) -> str | None:
     return None
 
 
-def spec_slice(factory: Path, *, review: bool = False, targets: tuple = ()) -> dict[str, bytes]:
+def spec_slice(factory: Path, *, review: bool = False, targets: tuple = (), targets_only: bool = False) -> dict[str, bytes]:
     """Read Markdown and declared sidecars only; never recurse outside allowed layers."""
     result = {}
 
@@ -125,16 +110,24 @@ def spec_slice(factory: Path, *, review: bool = False, targets: tuple = ()) -> d
         elif path.suffix == ".md" or (review and relative.startswith("02-specifications/")
                                       and path.suffix.lower() in CONTRACT_EXTENSIONS):
             if relative != "00-masterspec-index.md":
-                SCOPE.target_path(relative)
+                try:
+                    SCOPE.target_path(relative)
+                except ValueError:
+                    if not review:
+                        raise
+                    # Auxiliary files (e.g. tasks.md) are outside the review trees.
+                    # Declared paths are checked separately, before discovery.
+                    return
             result[relative] = regular(path).read_bytes()
 
-    index = safe_path(factory / "00-masterspec-index.md")
-    if not review or index.exists():
-        visit(index)
-    for name in ["00-glossary.md", *sorted(SCOPE.LAYERS)]:
-        candidate = safe_path(factory / name)
-        if candidate.exists():
-            visit(candidate)
+    if not targets_only:
+        index = safe_path(factory / "00-masterspec-index.md")
+        if not review or index.exists():
+            visit(index)
+        for name in ["00-glossary.md", *sorted(SCOPE.LAYERS)]:
+            candidate = safe_path(factory / name)
+            if candidate.exists():
+                visit(candidate)
     if review:
         for relative in targets:
             name = relative.as_posix()
@@ -208,9 +201,9 @@ def diff_blocks(text: str, *, review: bool = False) -> list[dict[str, str]]:
     for left, right in zip(blocks, [*blocks[1:], end]):
         fields = {}
         for line in visible[left + 1:right]:
-            field, sep, value = line.strip().removeprefix("- ").replace("**", "").partition(":")
-            if sep:
-                fields.setdefault(field, []).append(value.strip())
+            field, value = SCOPE.diff_field(line)
+            if field:
+                fields.setdefault(field, []).append(value)
 
         def one(*names: str) -> str:
             values = [v for name in names for v in fields.get(name, [])]
@@ -220,7 +213,8 @@ def diff_blocks(text: str, *, review: bool = False) -> list[dict[str, str]]:
         record = {"path": SCOPE.target_path(one("Файл")).as_posix(),
                   "operation": SCOPE.literal(one("Тип правки", "Тип"))}
         if review and record["operation"] == "set-frontmatter":
-            record.update(field=one("Поле"), before=one("Было"), after=one("Стало"), basis=one("Основание"))
+            record.update(field=SCOPE.literal(one("Поле")), before=one("Было"), after=one("Стало"),
+                          basis=one("Основание"))
             result.append(record)
             continue
         require(record["operation"] in {"modify-bullet", "replace-section", "add-subsection"},
@@ -417,7 +411,8 @@ def change_inputs(change: Path) -> dict:
     return result
 
 
-def checked_review_plan(change: Path, factory: Path, *, expected_change: str | None = None) -> tuple:
+def checked_review_plan(change: Path, factory: Path, *, expected_change: str | None = None,
+                        full_snapshot: bool = False) -> tuple:
     """Validate the declarations and apply every operation to an in-memory baseline."""
     # Check names and redirections before opening any bytes in the staging directory.
     regular(change / "change.md")
@@ -431,13 +426,16 @@ def checked_review_plan(change: Path, factory: Path, *, expected_change: str | N
     text = draft["change.md"].decode("utf-8-sig")
     require(expected_change is None or text == expected_change, "Inputs changed during review; begin again")
     lines = SCOPE.markdown_lines(text)
-    targets = tuple(path for section in ("2.1", "2.2", "2.3")
-                    for _, _, path in SCOPE.declarations(lines, section))
+    modified = SCOPE.declarations(lines, "2.1")
+    targets = tuple(path for _, _, path in (*modified, *SCOPE.declarations(lines, "2.2"),
+                                            *SCOPE.declarations(lines, "2.3")))
     for path in targets:
         require(path.suffix.lower() not in SOURCE_EXTENSIONS and
                 not any(part.casefold() in {".git", ".work", ".research", "changes"} for part in path.parts),
                 f"source/service target outside review scope: {path}")
-    baseline = spec_slice(factory, review=True, targets=targets)
+    # A machine-only MODIFIED row also needs its owner's current contract declaration.
+    owners = tuple(path.with_name(slug + ".md") for _, slug, path in modified if path.suffix != ".md")
+    baseline = spec_slice(factory, review=True, targets=targets + owners, targets_only=not full_snapshot)
     SCOPE.check(change, factory)
     # Native import has a narrower operation set and separate source/snapshot checks.
     imported = (change / "import-map.json").is_file()
@@ -451,15 +449,14 @@ def review_projection(change: Path, run: str | None = None) -> dict:
             "expected the change directory directly under openspec/changes")
     require(re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", change.name) and change.name != "archive",
             "expected an active change")
-    factory = safe_path(change.parent.parent / "specs")
-    require(factory.is_dir(), "missing openspec/specs")
+    factory = SCOPE.project_directory(change.parent.parent.parent, "specs")
     run = run or "review-" + uuid.uuid4().hex[:12]
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", run), "run must be one safe directory name")
     SCOPE.relative_path(run)
     work = safe_path(change / ".work")
     output = safe_path(work / run)
     require(not output.exists(), f"review output already exists: {output}")
-    draft, targets, baseline, planned = checked_review_plan(change, factory)
+    draft, targets, baseline, planned = checked_review_plan(change, factory, full_snapshot=True)
     report = {"result": "review-projection", "production_apply": False, "scope": "spec-only",
               "baseline": str(output / "baseline"), "after": str(output / "after"),
               "changed_files": sorted(name for name in baseline.keys() | planned.keys()

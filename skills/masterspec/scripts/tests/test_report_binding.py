@@ -21,6 +21,26 @@ class ReportBindingTests(unittest.TestCase):
         self.addCleanup(self.case.doCleanups)
         self.case.setUp()
 
+    def test_review_excludes_auxiliary_markdown_but_rejects_it_as_a_target(self):
+        c = self.case
+        c.staged()
+        auxiliary = Path(fixtures.TARGET).with_name("tasks.md")
+        c.write(c.specs / auxiliary, "# Local planning notes\n")
+        projection = [sys.executable, fixtures.SCRIPT.with_name("change_projection.py"), c.change]
+        result = json.loads(subprocess.check_output(projection, encoding="utf-8"))
+        for tree in ("baseline", "after"):
+            self.assertFalse((Path(result[tree]) / auxiliary).exists())
+        c.cli("begin", "review")
+        c.write_review()
+        self.assertEqual(c.cli("record", "review")["next"], "approval")
+
+        draft = c.change / "change.md"
+        c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, auxiliary.as_posix()))
+        c.cli("begin", "review")
+        c.write_review()
+        self.assertIn("implementation target is forbidden", c.cli("record", "review", ok=False)["error"])
+        self.assertEqual(c.cli("status")["checks"]["review"], "in-progress")
+
     def test_review_pass_replays_current_delta_and_fail_can_report_a_broken_projection(self):
         c = self.case
         c.staged()

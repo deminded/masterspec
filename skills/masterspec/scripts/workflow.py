@@ -19,7 +19,6 @@ import tempfile
 import yaml
 
 
-SCHEMA = "masterspec-v4"
 ROUTES = ("spec-only", "implementation")
 REPORT = {"review": "verify-report.md", "verify": "implementation-verification.md",
           "sync": "apply-report.md", "certify": "certification-report.md", "design": "design.md", "tasks": "tasks.md"}
@@ -28,6 +27,9 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 from change_projection import SCOPE as scope, checked_review_plan
 import spec_compatibility as compatibility
+
+SCHEMA = scope.PROJECT_SCHEMA
+project_directory = scope.project_directory
 
 # Resolve the module from this installed extension even when invoked via importlib.
 release_spec = spec_from_file_location("mspx_release", SCRIPTS / "release_flow.py")
@@ -207,27 +209,6 @@ def git_output(root, *args):
     return proc.stdout
 
 
-def require_project_schema(root):
-    config = child(root, "openspec", "config.yaml")
-    if not config.exists():
-        config = child(root, "openspec", "config.yml")
-    data = yaml.safe_load(optional(config)) or {}
-    ensure(isinstance(data, dict) and data.get("schema") == SCHEMA, "Run /mspx-init first")
-    ensure(child(root, "openspec", "schemas", SCHEMA, "schema.yaml").is_file(),
-           "Missing project schema; run /mspx-init")
-
-
-def project_directory(root, name):
-    """Git omits empty specs/changes directories in a fresh working tree."""
-    path = child(root, "openspec", name)
-    if not path.is_dir():
-        ensure(not path.exists(), f"Expected a directory: {path}")
-        require_project_schema(root)
-        ensure(not git_output(root, "ls-files", "--with-tree=HEAD", "--", f"openspec/{name}"),
-               f"Restore missing tracked files under openspec/{name}")
-    return path
-
-
 def repo_root(path):
     return Path(os.fsdecode(git_output(path, "rev-parse", "--show-toplevel")).strip()).resolve()
 
@@ -390,7 +371,7 @@ class Workflow:
                f"Switch to the feature branch for {self.name}, or create it from its release branch with "
                f"/mspx-release feature {self.name}. Then retry /mspx-new {self.name} with the original arguments")
         roots = self.normalize_roots(code_roots or [repo_root(self.root)])
-        require_project_schema(self.root)
+        scope.require_project_schema(self.root)
         if self.change.exists():
             meta = self.read_meta()
             ensure(meta.get("schema") == SCHEMA and meta.get("mspx_route", "spec-only") == route,

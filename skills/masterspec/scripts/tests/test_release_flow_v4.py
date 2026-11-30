@@ -4,6 +4,8 @@ from functools import partial
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -68,6 +70,55 @@ class FreshCloneTests(unittest.TestCase):
         state = fixtures.flow.Workflow(feature, "send").new("spec-only")
         self.assertEqual(state["next"], "proposal")
         self.assertTrue((feature / "openspec/specs").is_dir())
+
+    def test_existing_add_only_change_can_be_reviewed_in_fresh_clone(self):
+        release.start(self.source, "one")
+        self.commit(self.source)
+        release.feature(self.source, "send")
+        fixtures.flow.Workflow(self.source, "send").new("spec-only")
+        package = self.source / "openspec/changes/send"
+        (package / "proposal.md").write_text("Introduce a glossary.", encoding="utf-8")
+        (package / "new").mkdir()
+        (package / "new/00-glossary.md").write_text("# Glossary\n", encoding="utf-8")
+        (package / "change.md").write_text("""# Change: send
+> **Статус**: Черновик
+> **Область**: spec-only
+## 2. Затронутые артефакты
+### 2.1. MODIFIED
+Нет изменений.
+### 2.2. ADDED
+| # | Тип | Slug | Путь | Описание |
+|---|---|---|---|---|
+| 1 | glossary | 00-glossary | 00-glossary.md | Add glossary |
+### 2.3. REMOVED
+Нет изменений.
+## 4. MODIFIED
+Нет изменений.
+## 5. ADDED
+- `new/00-glossary.md` — glossary
+""", encoding="utf-8")
+        self.commit(self.source)
+        c = fixtures.WorkflowTest()
+        c.root = self.clone(self.source, "continued")
+        c.change = c.root / "openspec/changes/send"
+        specs = c.root / "openspec/specs"
+        self.assertFalse(specs.exists())
+        c.cli("begin", "review")
+        scope = fixtures.SCRIPT.with_name("check-change-scope.py")
+        for args in ([], ["--factory", specs]):
+            subprocess.run([sys.executable, scope, c.change, *args], check=True, capture_output=True)
+        preview = subprocess.run([sys.executable, fixtures.SCRIPT.with_name("change_projection.py"), c.change],
+                                 check=True, capture_output=True)
+        info = json.loads(preview.stdout)
+        self.assertEqual(list(Path(info["baseline"]).iterdir()), [])
+        self.assertEqual(info["changed_files"], ["00-glossary.md"])
+        c.write_review()
+        self.assertEqual(c.cli("record", "review", "--verdict", "pass")["next"], "approval")
+        self.assertFalse(specs.exists())
+        typo = subprocess.run([sys.executable, scope, c.change, "--factory", specs.with_name("specc")],
+                              capture_output=True)
+        self.assertNotEqual(typo.returncode, 0)
+        self.assertIn(b"missing specification directory", typo.stderr)
 
     def test_missing_schema_is_not_an_initialized_clone(self):
         root = self.clone(self.source, "working")
