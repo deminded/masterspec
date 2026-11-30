@@ -1,0 +1,1223 @@
+"""Project-local state and revision gates for the MasterSpec 4 GigaCode skills."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
+import hashlib
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+import yaml
+
+
+ROUTES = ("spec-only", "implementation")
+REPORT = {"review": "verify-report.md", "verify": "implementation-verification.md",
+          "sync": "apply-report.md", "certify": "certification-report.md", "design": "design.md", "tasks": "tasks.md"}
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from change_projection import SCOPE as scope, checked_review_plan
+import spec_compatibility as compatibility
+
+SCHEMA = scope.PROJECT_SCHEMA
+project_directory = scope.project_directory
+
+# Resolve the module from this installed extension even when invoked via importlib.
+release_spec = spec_from_file_location("mspx_release", SCRIPTS / "release_flow.py")
+release = module_from_spec(release_spec)
+release_spec.loader.exec_module(release)
+CHANGE_STATUS = re.compile(r"(?m)^>[ \t]*\*\*Статус\*\*:[^\n]*$".encode())
+CHANGE_BLOCKERS = re.compile(r"(?m)^>[ \t]*\*\*Блокеры\*\*:[ \t]*([^\r\n]*)(?:\r?\n|$)".encode())
+NUMBERED = re.compile(r"^##\s+\d+\.\s")
+CHECKBOX = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+\S")
+
+
+class Blocked(ValueError):
+    pass
+
+
+def ensure(value, message):
+    if not value:
+        raise Blocked(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def key(*parts):
+    return digest(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode())
+
+
+def bound_report_body(document, event, expected):
+    """Read the report's own revision from its leading YAML header."""
+    text = document.decode("utf-8-sig")
+    header = re.match(r"\A---\r?\n(.*?)^---(?:\r?\n|\Z)", text, re.S | re.M)
+    metadata = yaml.compose(header[1], Loader=yaml.SafeLoader) if header else None
+    filename = REPORT[event]
+    ensure(isinstance(metadata, yaml.MappingNode),
+           f"{filename} needs YAML frontmatter with checked_input from begin {event}")
+    required = {"checked_input": expected}
+    if event == "review":
+        required["scope"] = "change"
+    for field, value in required.items():
+        matches = [(k, v) for k, v in metadata.value if k.value == field]
+        ensure(len(matches) == 1, f"{filename} requires exactly one top-level {field}")
+        name, node = matches[0]
+        ensure(isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:str"
+               and node.start_mark.index > name.end_mark.index and node.value == value,
+               f"{filename}: expected {field}: {value} for this {event}; rerun the checks on these inputs")
+    return text[header.end():]
+
+
+def plain(path):
+    """Reject redirected inputs, including directory junctions on Windows."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    ensure(not stat.S_ISLNK(info.st_mode) and
+           not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)),
+           f"Redirected path: {path}")
+    ensure(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode), f"Special file: {path}")
+    return path
+
+
+def child(base, *parts):
+    path = base
+    for part in parts:
+        ensure(part not in ("", ".", "..") and Path(part).name == part, f"Invalid path segment: {part}")
+        path = plain(path / part)
+    return path
+
+
+def files(path):
+    plain(path)
+    if not path.exists():
+        return
+    if path.is_dir():
+        for item in sorted(path.iterdir()):
+            yield from files(item)
+    else:
+        yield path
+
+
+def file_hash(path):
+    return digest(plain(path).read_bytes())
+
+
+def index_sections():
+    """Read the type/section assignments from the same registry used for reindex."""
+    canonical = (SCRIPTS.parent / "references/index-canonical.md").read_text(encoding="utf-8")
+    sections = {("glossary", None): "2"}
+    for number, types in re.findall(r"^\| ([34]\.\d+|6) \| [^|]+ \| ([^|]+) \|$", canonical, re.M):
+        api_scope = re.search(r"`scope: (internal|external)`", types)
+        for kind in re.findall(r"`([a-z][a-z0-9-]*)`", types):
+            sections[(kind, api_scope[1] if api_scope else None)] = number
+    ensure(("function", None) in sections, "Cannot read artifact sections from index-canonical.md")
+    return sections
+
+
+def index_rows(document):
+    """Only generated artifact rows count. Passport, gaps and prose can mention any path."""
+    rows = {}
+    chapter = section = None
+    for line in scope.markdown_lines(document):
+        if re.match(r"^#{1,2}\s", line):
+            header = re.match(r"^##\s+([2346])\.(?:\s|$)", line)
+            chapter = section = header[1] if header else None
+        elif chapter and re.match(r"^###\s", line):
+            header = re.match(rf"^###\s+({chapter}\.\d+)\.(?:\s|$)", line)
+            section = header[1] if header else chapter
+        row = re.fullmatch(r"\s*([+?-])\s+`([^`]+)`(?:\s+#.*)?\s*", line)
+        if section and row:
+            rows.setdefault(row[2], []).append((section, row[1]))
+    return rows
+
+
+def optional(path):
+    plain(path)
+    return path.read_bytes() if path.exists() else b""
+
+
+def write_json(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     delete=False, prefix=".mspx-write-") as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def exclusive(directory, name=".mspx.lock"):
+    # Lock the persistent lockfile's first byte. OS releases locks on process exit.
+    path = child(directory, name)
+    ensure(not path.exists() or path.stat().st_nlink == 1, "Refusing multiply linked lock file")
+    with path.open("a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+            if not path.stat().st_size:
+                f.write(b"0")
+                f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def tasks_info(path):
+    active, progress_only, checks, plan = False, False, [], []
+    for line in optional(path).decode("utf-8-sig").splitlines():
+        if line.startswith("## "):
+            active = bool(NUMBERED.match(line))
+            progress_only = line.strip() in ("## Статус выполнения", "## Лог изменений")
+        if progress_only or line.startswith("> **Статус**:"):
+            continue
+        if active:
+            match = CHECKBOX.match(line)
+            if match:
+                checks.append(match[1].lower() == "x")
+                line = line[:match.start(1)] + " " + line[match.end(1):]
+        plan.append(line)
+    return key(plan), checks
+
+
+def git_output(root, *args):
+    proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    ensure(proc.returncode == 0, proc.stderr.decode(errors="replace").strip() or "git failed")
+    return proc.stdout
+
+
+def repo_root(path):
+    return Path(os.fsdecode(git_output(path, "rev-parse", "--show-toplevel")).strip()).resolve()
+
+
+def git_root(root):
+    ensure(root.is_dir(), f"Selected code root is missing; restore or initialize its Git checkout: {root}")
+    ensure(repo_root(root) == root,
+           f"Selected code root must be a Git working tree root; restore or initialize its checkout: {root}")
+
+
+def dirty_specs(root):
+    prefix = os.fsdecode(git_output(root, "rev-parse", "--show-prefix")).rstrip("\r\n") + "openspec/specs/"
+    changed = git_output(root, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
+                         "--", "openspec/specs")
+    paths = {os.fsdecode(row[3:]).removeprefix(prefix) for row in changed.split(b"\0") if row}
+    return {name for name in paths if not name.startswith(".work/")}
+
+
+def passport_stamp(path):
+    """Separate the two certificate metadata fields from the reviewed passport content."""
+    content = optional(path)
+    header = re.match(rb"\A((?:\xef\xbb\xbf)?---\r?\n)(.*?)(^---(?:\r?\n|$))", content, re.M | re.S)
+    if not header:
+        return None, False
+    body = header[2]
+    fields = yaml.safe_load(body) or {}
+    if not isinstance(fields, dict):
+        return None, False
+    mask = rb"(?m)^(?:updated|meta_model_version):[^\r\n]*(?:\r?\n|$)"
+    semantic = digest(content[:header.start(2)] + re.sub(mask, b"", body) + content[header.end(2):])
+    valid = (str(fields.get("meta_model_version")) == "3.0" and
+             re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(fields.get("updated"))) is not None)
+    return semantic, valid
+
+
+def is_passport(name):
+    return bool(re.fullmatch(r"01-requirements/01-system/as-[^/]+\.md", name))
+
+
+def code_pathspec(root, project):
+    exclusions = []
+    if project.is_relative_to(root):
+        prefix = project.relative_to(root)
+        for folder in ("openspec", ".work"):
+            exclusions.append(":(top,exclude,literal)" + (prefix / folder).as_posix())
+    return [".", *exclusions]
+
+
+def code_files(root, project):
+    """Map each code path to its gitlink commit or None for an ordinary file."""
+    git_root(root)
+    listing = git_output(root, "ls-files", "-z", "-t", "--stage", "--others", "--exclude-standard",
+                         "--", *code_pathspec(root, project))
+    entries = {}
+    for record in listing.split(b"\0")[:-1]:
+        if record.startswith(b"? "):
+            entries[os.fsdecode(record[2:])] = None
+            continue
+        header, raw = record.split(b"\t", 1)
+        _, mode, oid, stage = header.split()
+        name = os.fsdecode(raw)
+        if mode == b"160000":
+            ensure(stage == b"0", f"Resolve the conflicted submodule entry before verification: {name}")
+            entries[name] = oid.decode("ascii")
+        else:
+            entries[name] = None
+    return entries
+
+
+def indexed_gitlink(parent, name):
+    listing = git_output(parent, "--literal-pathspecs", "ls-files", "-z", "--stage", "--", name)
+    for record in listing.split(b"\0")[:-1]:
+        header, raw = record.split(b"\t", 1)
+        mode, oid, stage = header.split()
+        if mode == b"160000" and os.fsdecode(raw) == name:
+            ensure(stage == b"0", f"Resolve the conflicted submodule entry before verification: {name}")
+            return oid.decode("ascii")
+    return None
+
+
+def enclosing_gitlink(root, project):
+    # The Git root containing the factory records the workflow's own commits.
+    # Its code fingerprint deliberately excludes those history-only changes.
+    if project.is_relative_to(root):
+        return None
+    raw = git_output(root, "rev-parse", "--show-superproject-working-tree").rstrip(b"\r\n")
+    if not raw:
+        return None
+    parent = Path(os.fsdecode(raw)).resolve()
+    name = root.relative_to(parent).as_posix()
+    return parent, name, indexed_gitlink(parent, name)
+
+
+def code_revision(root, project, selected, *, historical=False):
+    result = []
+    materialized = set()
+    for name, oid in sorted(code_files(root, project).items()):
+        item = child(root, *Path(name).parts)
+        if oid is not None:
+            if not historical and item not in selected and item.exists():
+                ensure(item.is_dir(), f"Expected a Git checkout or empty directory for submodule: {item}")
+                if any(item.iterdir()):
+                    # Git status can ignore arbitrary files below an uninitialized gitlink.
+                    ensure((item / ".git").exists(), f"Nonempty submodule path has no Git checkout: {item}")
+                    git_root(item)
+                    materialized.add(name)
+            result.append((name, "gitlink", oid))
+        elif item.is_dir():
+            ensure(item in selected, f"Include nested Git working tree with --code-root: {item}")
+            result.append((name, "separate working tree"))
+        else:
+            result.append((name, file_hash(item) if item.is_file() else None))
+    if materialized:
+        # Check all populated unselected checkouts in one call, overriding local ignore settings.
+        changed = git_output(root, "diff-files", "-z", "--name-only", "--ignore-submodules=none",
+                             "--", *code_pathspec(root, project))
+        drift = materialized.intersection(os.fsdecode(raw) for raw in changed.split(b"\0")[:-1])
+        ensure(not drift, f"Submodule checkout differs from its pin in {root}: {', '.join(sorted(drift))}; "
+               "restore the pinned checkout or select its working tree with --code-root during preparation")
+    link = enclosing_gitlink(root, project)
+    if link:
+        head = git_output(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+        return key(result, "gitlink", link[2], head)
+    return key(result)
+
+
+class Workflow:
+    def __init__(self, root, name):
+        self.root = root.resolve(strict=True)
+        ensure(re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", name)
+               and name not in {"archive", "con", "prn", "aux", "nul"}
+               and not re.fullmatch(r"(?:com|lpt)[1-9]", name), "Invalid change name")
+        self.name = name
+        self.change = child(self.root, "openspec", "changes", name)
+        self.specs = child(self.root, "openspec", "specs")
+        self.meta = child(self.change, ".openspec.yaml")
+        self.state_file = child(self.change, ".mspx-state.json")
+        self.state = {}
+
+    def read_meta(self):
+        data = yaml.safe_load(optional(self.meta).decode("utf-8-sig")) or {}
+        ensure(isinstance(data, dict), "Invalid change metadata")
+        return data
+
+    def normalize_roots(self, values):
+        roots = set()
+        for value in values:
+            path = (self.root / value).resolve()
+            git_root(path)
+            try:
+                portable = os.path.relpath(path, self.root)
+            except ValueError:  # Separate Windows drives.
+                portable = str(path)
+            roots.add(Path(portable).as_posix())
+        return sorted(roots)
+
+    def new(self, route, code_roots=None):
+        branch = release.context(self.root, self.name, {})
+        ensure(branch["role"] == "feature",
+               f"Switch to the feature branch for {self.name}, or create it from its release branch with "
+               f"/mspx-release feature {self.name}. Then retry /mspx-new {self.name} with the original arguments")
+        roots = self.normalize_roots(code_roots or [repo_root(self.root)])
+        scope.require_project_schema(self.root)
+        if self.change.exists():
+            meta = self.read_meta()
+            ensure(meta.get("schema") == SCHEMA and meta.get("mspx_route", "spec-only") == route,
+                   "Existing change has different schema or route")
+            result = self.status()
+            ensure(not code_roots or roots == result.get("code_roots"), "Different code roots; use code-roots")
+            return result
+        project_directory(self.root, "specs").mkdir(exist_ok=True)
+        project_directory(self.root, "changes").mkdir(exist_ok=True)
+        self.change.mkdir()
+        try:
+            metadata = {"schema": SCHEMA, "mspx_route": route, "mspx_release": branch["release"],
+                        "mspx_feature_branch": branch["feature_branch"]}
+            if roots:
+                metadata["mspx_code_roots"] = roots
+            self.meta.write_text(yaml.safe_dump(metadata, sort_keys=False), encoding="utf-8")
+        except BaseException:
+            if not self.meta.exists():
+                self.change.rmdir()
+            raise
+        return self.status()
+
+    def load(self):
+        ensure(self.change.is_dir(), f"Unknown change: {self.name}")
+        meta = self.read_meta()
+        self.schema = meta.get("schema")
+        self.route = meta.get("mspx_route", "spec-only")
+        if self.schema != SCHEMA:
+            return
+        ensure(self.route in ROUTES, "Unknown mspx_route in .openspec.yaml")
+        if self.state_file.exists():
+            self.state = json.loads(self.state_file.read_text(encoding="utf-8"))
+            ensure(isinstance(self.state, dict) and self.state.get("version") == 1, "Invalid workflow state")
+        else:
+            self.state = {"version": 1}
+        self.branch = release.context(self.root, self.name, meta) if meta.get("mspx_release") else {
+            "role": "unassigned", "release": None, "owner": None, "order": [], "plan_ready": False,
+            "reason": "Legacy package has no release owner; finish with its original workflow or prepare a new feature package"}
+        self.code_roots = self.state.get("code_roots", meta.get("mspx_code_roots", ["."]))
+        ensure(isinstance(self.code_roots, list) and self.code_roots and
+               all(isinstance(p, str) and p for p in self.code_roots), "Invalid code roots")
+
+    def configure_roots(self, values):
+        ensure(self.branch["role"] in ("feature", "release") and "sync_ticket" not in self.state and
+               "sync" not in self.state, "Configure code roots during preparation")
+        self.code_roots = self.normalize_roots(values)
+        self.state["code_roots"] = self.code_roots
+        self.code = None
+
+    def inputs(self, *, strict=True):
+        change = child(self.change, "change.md")
+        canonical = optional(change)
+        self.has_change = bool(canonical.strip())
+        self.change_text = canonical.decode("utf-8-sig")
+        header = re.split(rb"(?m)^##\s", canonical, maxsplit=1)[0]
+        statuses = re.findall(r"(?m)^>[ \t]*\*\*Статус\*\*:[ \t]*([^\r\n]+)", header.decode("utf-8-sig"))
+        self.lifecycle = statuses[0].strip() if len(statuses) == 1 else None
+        self.header_blockers = [value.decode().strip() for value in CHANGE_BLOCKERS.findall(header)]
+        # Existing tickets, approvals and published receipts retain their original fingerprints.
+        self.review_change_text = self.change_text
+        if self.state.get("review_format") == 2 and self.header_blockers:
+            canonical = CHANGE_BLOCKERS.sub(b"", header) + canonical[len(header):]
+            self.review_change_text = canonical.decode("utf-8-sig")
+        # Lifecycle metadata changes while the approved requirement body stays the same.
+        canonical = CHANGE_STATUS.sub(b"", canonical, count=1)
+        canonical = re.sub(rb"\A((?:\xef\xbb\xbf)?---\r?\n)(.*?)(\r?\n---(?:\r?\n|$))",
+                           lambda m: m[1] + re.sub(rb"(?m)^status:.*$", b"", m[2]) + m[3],
+                           canonical, count=1, flags=re.S)
+        proposal = optional(child(self.change, "proposal.md"))
+        self.has_proposal = bool(proposal.strip())
+        staged = [(p.relative_to(self.change).as_posix(), file_hash(p))
+                  for p in files(child(self.change, "new"))]
+        evidence = [(p, digest(v)) for p in ("import-map.json", "source-inventory.json", "import-review.md")
+                    if (v := optional(child(self.change, p)))]
+        self.delta = key(self.route, digest(canonical), digest(proposal), staged, evidence)
+        self.master_files = {p.relative_to(self.specs).as_posix(): file_hash(p)
+                             for name in ("00-masterspec-index.md", "00-glossary.md", "01-requirements",
+                                          "02-specifications", "04-decisions")
+                             for p in files(child(self.specs, name))}
+        self.dependency_warnings = []
+        self.dependency_blockers = []
+        self.review_input = key(self.delta, self.review_dependencies())
+        # A reserved or published sync is checked against its transaction and receipts.
+        # Its base-relative additions/removals may already be partially materialized.
+        if self.state.get("sync_ticket") or self.state.get("sync"):
+            self.dependency_blockers = []
+        if strict and self.dependency_blockers:
+            raise Blocked("Resolve incompatible review inputs:\n" + "\n".join(self.dependency_blockers))
+        self.design_hash = digest(optional(child(self.change, "design.md"))) if self.route == "implementation" else None
+        self.tasks_hash, self.checkboxes = tasks_info(child(self.change, "tasks.md"))
+        self.code = None
+        self.revisions = None
+
+    def review_dependencies(self):
+        """Pin declared targets, companions, and normative documents linked to their scope."""
+        try:
+            targets = set(self.operations())
+            # An explicitly modified machine file belongs to its Markdown companion.
+            machine_owners = {Path(n).with_name(Path(n).name.split(".", 1)[0] + ".md").as_posix()
+                              for n in targets if not n.endswith(".md")}
+            # Earlier review tickets did not hash the owner of a machine-only delta.
+            affected = targets.copy()
+            if self.state.get("review_format") == 2:
+                affected.update(machine_owners)
+            targets.update(machine_owners)
+        except ValueError:
+            # Staged work may still be a draft; record review validates complete declarations.
+            return self.master_files
+        documents = {Path(name).stem: name for name in self.master_files if name.endswith(".md")}
+        links = re.compile(r"(?:->|→)\s*\x60?([a-z][a-z0-9-]+)")
+        # Keep scanning for ASCII links in damaged Markdown. Its UTF-8 error is
+        # attached to that file by inventory(), then blocked if the change depends on it.
+        refs = {name: set(links.findall((self.specs / name).read_text(encoding="utf-8-sig", errors="replace")))
+                for name in documents.values() if name != "00-masterspec-index.md"}
+        seeds = {Path(name).stem for name in affected}
+        affected.update(name for name, dependencies in refs.items() if seeds & dependencies)
+        staged = self.review_change_text + "\n" + "\n".join(
+            p.read_text(encoding="utf-8-sig") for p in files(child(self.change, "new")) if p.suffix == ".md")
+        affected.update(documents[slug] for slug in links.findall(staged) if slug in documents)
+        pending = list(affected)
+        while pending:
+            for slug in refs.get(pending.pop(), ()):
+                if slug in documents and documents[slug] not in affected:
+                    affected.add(documents[slug])
+                    pending.append(documents[slug])
+        selected = {n for n in affected | targets if n.endswith(".md") and n in self.master_files}
+        folders = {Path(n).parent for n in selected}
+        local_docs = [n for n in self.master_files if n.endswith(".md") and Path(n).parent in folders]
+        machines, issues, unreadable = compatibility.inventory(release.kernel(), self.specs, local_docs)
+        for name in sorted(selected):
+            if name in machines:
+                affected.add(machines[name])
+            if name in issues:
+                messages = self.dependency_blockers if name in targets or name in unreadable else self.dependency_warnings
+                messages.extend(f"{name}: {reason}" for reason in issues[name])
+        return {name: self.master_files.get(name) for name in affected}
+
+    def set_lifecycle(self, status, *, blockers=None):
+        """Record authored lifecycle transitions without touching the reviewed body."""
+        path = child(self.change, "change.md")
+        content = path.read_bytes()
+        header = re.split(rb"(?m)^##\s", content, maxsplit=1)[0]
+        current = header
+        label = status.encode()
+        if blockers is not None:
+            current = CHANGE_BLOCKERS.sub(b"", current)
+            if blockers:
+                newline = b"\r\n" if b"\r\n" in current else b"\n"
+                label += newline + ("> **Блокеры**: " + "; ".join(blockers)).encode()
+            self.header_blockers = blockers
+        changed, count = re.subn(rb"(?m)^(>[ \t]*\*\*"+ "Статус".encode()
+                                + rb"\*\*:[ \t]*)[^\r\n]*",
+                                lambda m: m[1] + label, current, count=1)
+        ensure(count == 1 and self.lifecycle, "Expected a unique change status header")
+        result = changed + content[len(header):]
+        # Native import also carries a YAML status.
+        result = re.sub(rb"\A((?:\xef\xbb\xbf)?---\r?\n)(.*?)(\r?\n---(?:\r?\n|$))",
+                        lambda m: m[1] + re.sub(rb"(?m)^(status:[ \t]*)[^\r\n]+",
+                            lambda h: h[1] + status.encode(), m[2]) + m[3], result, count=1, flags=re.S)
+        if content != result:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+                temp = Path(out.name)
+                out.write(result)
+            try:
+                os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
+        self.lifecycle = status
+
+    def stamp(self, event, fingerprint, verdict="pass", **kwargs):
+        self.state[event] = dict(inputs=fingerprint, verdict=verdict,
+                                 at=datetime.now(timezone.utc).isoformat(), **kwargs)
+
+    def result(self, event, fingerprint):
+        item = self.state.get(event)
+        if not item:
+            return "missing"
+        if item["inputs"] != fingerprint:
+            return "stale"
+        return item["verdict"]
+
+    def report_hash(self, event):
+        return digest(optional(child(self.change, REPORT[event])))
+
+    def sync_evidence(self):
+        return key(self.report_hash("sync"),
+                   digest(optional(child(self.change, "apply-transaction.json"))))
+
+    def operations(self):
+        lines = scope.markdown_lines(self.change_text)
+        return {p.as_posix(): kind for number, kind in (("2.1", "modify"), ("2.2", "add"), ("2.3", "remove"))
+                for _, _, p in scope.declarations(lines, number)}
+
+    def possible_targets(self, declared):
+        """Include companions, the regenerated index and the certificate passport."""
+        allowed = declared | {"00-masterspec-index.md"} | {
+            name for name in self.master_files if is_passport(name)}
+        for name in declared:
+            target = Path(name)
+            if target.suffix != ".md":
+                continue
+            for source in (child(self.specs, *target.parts), child(self.change, "new", target.name)):
+                if source.is_file():
+                    fields = scope.frontmatter(source, optional=True) or {}
+                    companion = scope.sidecar(fields, target.stem, removing=True)
+                    if companion:
+                        allowed.add(target.with_name(companion).as_posix())
+        return allowed
+
+    def abort_sync(self):
+        ensure(self.branch["role"] == "release", "Recovery belongs to the owning release branch")
+        ticket = self.state.get("sync_ticket")
+        ensure(ticket and self.lifecycle == ticket["status"], "Restore the change status before aborting sync")
+        original = ticket["files"]
+        names = set(ticket["allowed"])
+        journal_path = child(self.change, "apply-transaction.json")
+        if journal_path.is_file():
+            journal = json.loads(journal_path.read_text(encoding="utf-8-sig"))
+            for row in journal.get("targets", []):
+                name = row["path"]
+                ensure(name == "00-masterspec-index.md" or scope.target_path(name).as_posix() == name,
+                       "Invalid transaction target")
+                names.add(name)
+        ensure(all(original.get(n) == self.master_files.get(n) for n in names),
+               "Restore the original affected files before aborting sync")
+        del self.state["sync_ticket"]
+
+    def check_other_transactions(self):
+        for entry in self.change.parent.iterdir():
+            if entry == self.change or entry.name == "archive" or not re.fullmatch(r"[a-z][\da-z-]*", entry.name):
+                continue
+            info = entry.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or
+                    getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+                continue
+            journal = child(self.change.parent, entry.name, ".mspx-state.json")
+            if journal.is_file():
+                pending = json.loads(journal.read_text(encoding="utf-8")).get("sync_ticket")
+                ensure(not pending, f"Unfinished sync in {entry.name}; finish or recover it before syncing")
+
+    def check_index_delta(self, operations):
+        """Check post-sync membership of added/removed artifacts without rechecking the pre-sync scope."""
+        if all(operation == "modify" for operation in operations.values()):
+            return
+        rows = index_rows(optional(child(self.specs, "00-masterspec-index.md")).decode("utf-8-sig"))
+        sections = index_sections()
+        aliases, _ = scope.routing_types()
+        for name, operation in operations.items():
+            if operation == "modify":
+                continue
+            if operation == "remove":
+                ensure(name not in rows, f"Removed artifact still has an index row: {name}")
+                continue
+            expected = sections[("glossary", None)]
+            if name != "00-glossary.md":
+                path = Path(name)
+                staged = scope.frontmatter(child(self.change, "new", path.name))
+                published = scope.frontmatter(child(self.specs, *path.parts))
+                ensure(staged == published, f"Published scope metadata differs from approved addition: {name}")
+                kind = aliases[staged["type"]]
+                if kind == "decision-record":
+                    ensure(name not in rows, f"Local decision must not have a standalone index row: {name}")
+                    continue
+                expected = sections.get((kind, staged.get("scope") if kind == "api" else None))
+                machine = scope.sidecar(staged, path.stem)
+                if machine:
+                    target = path.with_name(machine).as_posix()
+                    ensure(target in self.master_files, f"Missing published sidecar: {target}")
+                    ensure(target not in rows, f"Sidecar must be indexed through its Markdown companion: {target}")
+            if expected is not None:
+                ensure(rows.get(name) in ([(expected, "+")], [(expected, "-")]),
+                       f"Expected one published row in index section {expected}: {name}")
+
+    def receipt(self, ticket):
+        """Bind the completed journal to its original inputs and the published target bytes."""
+        journal = json.loads(optional(child(self.change, "apply-transaction.json")) or b"null")
+        ensure(isinstance(journal, dict), "Missing apply-transaction.json")
+        sha = journal.get("baseline_sha", "")
+        ensure(isinstance(sha, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha),
+               "Invalid baseline_sha in transaction")
+        ensure(sha == ticket["baseline_sha"], "Transaction baseline differs from the sync gate")
+        rows = journal.get("targets")
+        ensure(isinstance(rows, list) and rows, "Missing transaction targets")
+        operations = self.operations()
+        declared = set(operations)
+        original = ticket["files"]
+        before, tracked = {}, {}
+        for row in rows:
+            ensure(isinstance(row, dict) and {"path", "before_sha256", "after_sha256"} <= row.keys(),
+                   "Each transaction target requires path, before_sha256 and after_sha256")
+            name = row["path"]
+            if name != "00-masterspec-index.md":
+                ensure(isinstance(name, str) and scope.target_path(name).as_posix() == name,
+                       "Invalid transaction target")
+            ensure(name not in before, "Duplicate transaction target")
+            old, new = row["before_sha256"], row["after_sha256"]
+            ensure((old is None or isinstance(old, str) and re.fullmatch("[a-f0-9]{64}", old))
+                   and old == original.get(name), f"Before hash mismatch: {name}")
+            ensure(new == self.master_files.get(name), f"After hash mismatch: {name}")
+            ensure(old is not None or new is not None, f"Missing transaction target: {name}")
+            if name in declared:
+                kind = operations[name]
+                ensure(old != new and (old is None) == (kind == "add") and (new is None) == (kind == "remove"),
+                       f"Unfulfilled {kind} operation: {name}")
+            before[name] = old
+            # The release-wide certificate stamp comes after all transactions.
+            if is_passport(name) and name not in declared:
+                ensure(old == new, "Declare a passport change before publishing it")
+            if name in declared or (not is_passport(name) and name != "00-masterspec-index.md"):
+                tracked[name] = new
+        ensure(declared <= before.keys(), "Transaction must cover the declared scope")
+        ensure(before.keys() <= set(ticket["allowed"]),
+               "Unexpected target outside declared scope, companions, index or passport")
+        changed = {name for name in ticket["files"].keys() | self.master_files.keys()
+                   if ticket["files"].get(name) != self.master_files.get(name)}
+        changed.update(dirty_specs(self.root) - set(ticket["dirty"]))
+        ensure(changed <= before.keys(), f"Unjournaled factory edits: {sorted(changed - before.keys())}")
+        self.check_index_delta(operations)
+        cert = re.findall(r"(?im)^certification:[ \t]*(\S+)[ \t]*\r?$",
+                          optional(child(self.change, REPORT["sync"])).decode("utf-8-sig"))
+        ensure([v.lower() for v in cert] == ["pending"], "Expected certification: pending in apply-report.md")
+        return sha, before, tracked
+
+    def checks(self):
+        rr = key(self.review_input, self.report_hash("review"))
+        review = self.result("review", rr)
+        approve = self.result("approve", rr)
+        ticket = self.state.get("review_ticket")
+        if ticket:
+            review = "in-progress" if ticket == self.review_input else "stale"
+        elif review == "pass" and (self.header_blockers or self.lifecycle not in
+                                   ("На согласовании", "Согласовано", "В реализации")):
+            review = "stale"
+        if approve == "pass" and (review != "pass" or self.lifecycle not in ("Согласовано", "В реализации")):
+            approve = "stale"
+        design = self.result("design", key(rr, self.code_roots, self.design_hash))
+        tasks = self.result("tasks", key(rr, self.code_roots, self.design_hash, self.tasks_hash))
+        return dict(review=review, approval=approve, design=design, tasks=tasks)
+
+    def code_fingerprint(self):
+        if self.code is None:
+            selected = {p: (self.root / p).resolve() for p in self.code_roots}
+            self.revisions = {name: code_revision(path, self.root, selected.values()) for name, path in selected.items()}
+            self.code = key(sorted(self.revisions.items()))
+        return self.code
+
+    def committed_code_revisions(self):
+        """Include the exact commit behind each reconciled working tree in the certificate."""
+        commits = []
+        for name in self.code_roots:
+            root = (self.root / name).resolve(strict=True)
+            dirty = git_output(root, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
+                               "--ignore-submodules=none", "--", *code_pathspec(root, self.root))
+            ensure(not dirty, f"Commit the verified source and tests in {root} before full certification")
+            head = git_output(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+            row = {"root": name, "commit": head, "content_sha256": self.revisions[name]}
+            link = enclosing_gitlink(root, self.root)
+            if link:
+                parent, path, pin = link
+                staged = git_output(parent, "--literal-pathspecs", "diff", "--cached", "--name-only",
+                                    "--ignore-submodules=none", "HEAD", "--", path)
+                ensure(head == pin and not staged,
+                       f"Commit the verified submodule pin for {path} in {parent} before full certification")
+                if parent == repo_root(self.root):
+                    row["project_gitlink"] = path
+            commits.append(row)
+        return commits
+
+    def sync_subject(self):
+        return key(self.name, self.branch["owner"], self.delta, self.report_hash("review"),
+                   self.code_roots, self.design_hash, self.tasks_hash)
+
+    def sync_intact(self):
+        sync = self.state.get("sync", {})
+        return sync.get("inputs") == key(self.sync_subject(), self.sync_evidence())
+
+    def release_progress(self):
+        """Replay ordered overlapping receipts. Only the latest writer's bytes must be live."""
+        order = self.branch.get("order", [])
+        receipts, published, passports = {}, {}, {}
+        complete = True
+        for name in order:
+            path = child(self.change.parent, name, ".mspx-state.json")
+            other = self.state if name == self.name else json.loads(optional(path) or b"{}")
+            sync = other.get("sync")
+            if not sync:
+                complete = False
+                continue
+            directory = child(self.change.parent, name)
+            journal_hash = key(digest(optional(child(directory, REPORT["sync"]))),
+                               digest(optional(child(directory, "apply-transaction.json"))))
+            if not complete or sync.get("release") != self.branch["owner"] or sync.get("audit") != journal_hash:
+                return receipts, False, "Sync receipts disagree with the release plan"
+            for target, after in sync["targets"].items():
+                if target in published and sync["before"][target] != published[target]:
+                    return receipts, False, f"Broken chain of release receipts for {target}"
+                published[target] = after
+            passports.update(sync.get("passports", {}))
+            receipts[name] = sync
+        for p, expected in published.items():
+            if self.master_files.get(p) == expected:
+                continue
+            if p in passports:
+                semantic, valid = passport_stamp(child(self.specs, *Path(p).parts))
+                if valid and semantic and semantic == passports[p]:
+                    continue
+            return receipts, False, f"Published specification differs from the release receipts: {p}"
+        return receipts, complete and bool(receipts), None
+
+    def committed_receipt(self, name, receipt):
+        prefix = os.fsdecode(git_output(self.root, "rev-parse", "--show-prefix")).strip()
+        spec = "HEAD:" + prefix + f"openspec/changes/{name}/.mspx-state.json"
+        result = subprocess.run(["git", "-C", str(self.root), "show", spec], capture_output=True)
+        if result.returncode or json.loads(result.stdout).get("sync") != receipt:
+            return False
+        # A commit of state alone does not publish its journal, report and target files.
+        prefix = f"openspec/changes/{name}/"
+        for filename in (REPORT["sync"], "apply-transaction.json"):
+            path = prefix + filename
+            if not git_output(self.root, "ls-files", "--", path).strip():
+                return False
+            if git_output(self.root, "diff", "--name-only", "HEAD", "--", path).strip():
+                return False
+        return not dirty_specs(self.root).intersection(receipt["before"])
+
+    def verify_input(self):
+        receipts = self.release_progress()[0]
+        codemap = {p.relative_to(self.specs).as_posix(): file_hash(p)
+                   for p in files(child(self.specs, "03-codemap"))}
+        return key(self.sync_subject(), {n: x["inputs"] for n, x in receipts.items()},
+                   self.checkboxes, codemap, self.code_fingerprint())
+
+    def certification_basis(self, original_passports=None):
+        # A later factory-wide stamp may change only version/date in an already certified passport.
+        result = dict(self.master_files)
+        for name, hashed in self.master_files.items():
+            if is_passport(name):
+                semantic, stamped = passport_stamp(child(self.specs, *Path(name).parts))
+                if semantic and (original_passports is None or original_passports.get(name) == hashed or stamped):
+                    result[name] = semantic
+        return result
+
+    def may_skip_code(self):
+        if self.route != "spec-only" or any(files(child(self.specs, "03-codemap"))):
+            return False
+        source = repo_root(self.root)
+        selected = [(self.root / r).resolve() for r in self.code_roots]
+        if selected != [source]:
+            return False
+        return all(oid is None and (Path(name).suffix.lower() in {".md", ".rst", ".txt"}
+                                    or Path(name).name.lower() in {".gitignore", ".gitattributes", "license"})
+                   for name, oid in code_files(source, self.root).items())
+
+    def ready_for_rollover(self):
+        """Validate the preserved release against its recorded external code commits."""
+        self.load()
+        if self.schema != SCHEMA or self.branch["role"] != "release":
+            return False
+        self.inputs()
+        cert = self.state.get("certify", {})
+        recorded = cert.get("code_revisions", [])
+        if cert.get("verdict") != "pass" or [r["root"] for r in recorded] != self.code_roots:
+            return False
+        local = repo_root(self.root)
+        selected = {r["root"]: (self.root / r["root"]).resolve() for r in recorded}
+        revisions = {}
+        for row in recorded:
+            name = row["root"]
+            if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", row["commit"]):
+                return False
+            if not re.fullmatch(r"[0-9a-f]{64}", row["content_sha256"]):
+                return False
+            if "project_gitlink" in row:
+                pin_path = row["project_gitlink"]
+                if (not selected[name].is_relative_to(local) or
+                        selected[name].relative_to(local).as_posix() != pin_path or
+                        indexed_gitlink(local, pin_path) != row["commit"]):
+                    return False
+            elif selected[name] != local and selected[name].is_relative_to(local):
+                # A pre-gitlink certificate did not bind this child to the owning release's pin.
+                if indexed_gitlink(local, selected[name].relative_to(local).as_posix()):
+                    return False
+            revisions[name] = (code_revision(local, self.root, selected.values(), historical=True)
+                               if selected[name] == local else row["content_sha256"])
+        self.code = key(sorted(revisions.items()))
+        return self.snapshot()["next"] == "release-complete"
+
+    def rollover_ready(self):
+        # Source branch is immutable to this action. Use committed receipts from the fork;
+        # a subsequent code checkout or an intentional later change to a shared target is OK.
+        if self.lifecycle != "Реализовано" or self.state.get("certify", {}).get("verdict") != "pass" or not self.sync_intact():
+            return False
+        base = self.branch["base_commit"]
+        relative = f"openspec/changes/{self.name}"
+        tracked = git_output(self.root, "ls-tree", "-r", "--name-only", base, "--", relative).splitlines()
+        if not any(row.endswith(b"/.mspx-state.json") for row in tracked):
+            return False
+        if git_output(self.root, "diff", "--name-only", base, "--", relative).strip():
+            return False
+        extra = git_output(self.root, "ls-files", "--others", "--exclude-standard", "-z", "--", relative).split(b"\0")
+        return all(os.fsdecode(n) in {relative + "/.mspx.lock", relative + "/.mspx-archive.json"}
+                   for n in extra if n)
+
+    def effective_status(self, checks):
+        if not self.has_change or not self.lifecycle:
+            return None
+        if "sync" in self.state:
+            if checks["certify"] == "pass" and self.lifecycle == "Реализовано":
+                return self.lifecycle
+            return "Применено, не сертифицировано"
+        if checks["review"] == "fail" or self.lifecycle == "Заблокировано":
+            return "Заблокировано"
+        if checks["review"] == "pass" and self.lifecycle in ("На согласовании", "Согласовано", "В реализации"):
+            if checks["approval"] == "pass":
+                return "В реализации" if self.lifecycle == "В реализации" else "Согласовано"
+            return "На согласовании"
+        return "Черновик"
+
+    def snapshot(self):
+        checks = self.checks()
+        checks.update(sync="missing", verify="missing", certify="missing")
+        role = self.branch["role"]
+        prior = self.state.get("sync")
+        reason = self.branch.get("reason", "")
+        if prior:
+            checks.update(prior.get("checks", {}))
+            checks["sync"] = "pass" if self.sync_intact() else "stale"
+        if self.dependency_blockers:
+            checks.update(review="blocked", approval="blocked")
+            step = "resolve-inputs"
+            reason = "Resolve incompatible review inputs"
+        elif role not in ("feature", "release", "rollover"):
+            step = "use-original-version" if role == "unassigned" else "switch-branch"
+        elif role == "rollover":
+            step = "archive" if self.rollover_ready() else "inspect-sync"
+            checks["certify"] = "pass" if step == "archive" else "stale"
+        elif "sync_ticket" in self.state:
+            step = "recover-sync" if role == "release" else "switch-branch"
+        elif not prior and not self.has_proposal:
+            step = "proposal"
+        elif not prior and not self.has_change:
+            step = "change"
+        elif not prior and (checks["review"] != "pass" or self.lifecycle not in
+                            ("На согласовании", "Согласовано", "В реализации")):
+            step = "review"
+        elif not prior and checks["approval"] != "pass":
+            step = "approval"
+        elif not prior and self.route == "implementation" and checks["design"] != "pass":
+            step = "design"
+        elif not prior and checks["tasks"] != "pass":
+            step = "tasks"
+        elif role == "feature":
+            step = "feature-pr"
+        elif not self.branch["plan_ready"] or self.name not in self.branch["order"]:
+            step = "release-plan"
+        else:
+            receipts, complete, issue = self.release_progress()
+            if issue or prior and checks["sync"] == "stale":
+                step, reason = "inspect-sync", issue or "Modified package or journal after sync"
+            elif not prior:
+                order = self.branch["order"]
+                preceding = order[:order.index(self.name)]
+                step = "sync" if all(n in receipts for n in preceding) else "wait-sync"
+            elif not complete:
+                step = "wait-release-sync"
+            elif not all(self.committed_receipt(n, receipt) for n, receipt in receipts.items()):
+                step = "commit-sync"
+            elif self.route == "implementation" and not all(self.checkboxes):
+                step = "apply"
+            else:
+                vi = self.verify_input()
+                checks["verify"] = self.result("verify", key(vi, self.report_hash("verify")))
+                previous = self.state.get("certify", {})
+                checks["certify"] = self.result("certify", key(vi, self.report_hash("verify"), self.report_hash("certify"),
+                                                              self.certification_basis(previous.get("passports")),
+                                                              previous.get("code_revisions", [])))
+                if checks["verify"] not in ("pass", "na"):
+                    step = "verify"
+                elif checks["certify"] == "pass" and self.lifecycle == "Реализовано":
+                    step = "release-complete"
+                else:
+                    step = "certify"
+        ticket = self.state.get("review_ticket")
+        attempt = ({"state": "in-progress" if ticket == self.review_input else "stale",
+                    "started_at": self.state.get("review_started_at"), "inputs": ticket}
+                   if ticket else None)
+        current = "Заблокировано" if self.dependency_blockers else self.effective_status(checks)
+        last_review = self.state.get("review")
+        blockers = []
+        if current == "Заблокировано":
+            blockers = self.header_blockers
+            if last_review and last_review["verdict"] == "fail" and last_review.get("blockers"):
+                blockers = last_review["blockers"]
+        return dict(change=self.name, schema=self.schema, route=self.route, next=step, checks=checks,
+                    artifacts={"proposal": self.has_proposal, "change": self.has_change},
+                    certified_revisions=self.state.get("certify", {}).get("code_revisions", []),
+                    status=current, header_status=self.lifecycle,
+                    blockers=self.dependency_blockers or blockers,
+                    warnings=self.dependency_warnings,
+                    review={"last_completed": last_review, "attempt": attempt},
+                    report_inputs={event: self.state[event + "_ticket"] for event in ("review", "verify")
+                                   if event + "_ticket" in self.state},
+                    release=self.branch["owner"], branch=self.branch.get("branch"),
+                    branch_role=role, reason=reason, approval_basis=(
+                        self.state.get("approve", {}).get("basis") if checks["approval"] == "pass" else None),
+                    code_roots=self.code_roots, tasks_complete=sum(self.checkboxes), tasks_total=len(self.checkboxes))
+
+    def status(self):
+        self.load()
+        if self.schema != SCHEMA:
+            return dict(change=self.name, schema=self.schema, next="use-original-version",
+                        message="No explicit v4 schema; use the original workflow of this package")
+        self.inputs(strict=False)
+        return self.snapshot()
+
+    def use_review_format(self):
+        if self.state.get("review_format") != 2:
+            self.state["review_format"] = 2
+            self.inputs()
+
+    def begin(self, event):
+        if event == "review":
+            ensure(self.branch["role"] in ("feature", "release") and self.has_proposal and self.has_change and
+                   "sync" not in self.state and "sync_ticket" not in self.state,
+                   "Review requires a prepared package in its feature or owning release branch before sync")
+            self.use_review_format()
+            if self.state.get("review_ticket") != self.review_input or not self.state.get("review_started_at"):
+                self.state["review_started_at"] = datetime.now(timezone.utc).isoformat()
+            self.state["review_ticket"] = self.review_input
+            if self.lifecycle in ("На согласовании", "Согласовано", "В реализации"):
+                self.set_lifecycle("Черновик", blockers=[])
+        else:
+            self.require("verify", self.snapshot())
+            self.state["verify_ticket"] = self.verify_input()
+            self.state.pop("certify", None)
+            if self.lifecycle == "Реализовано":
+                self.set_lifecycle("Применено, не сертифицировано")
+            self.state.pop(event, None)
+
+    def require(self, action, status):
+        allowed = {"plan": ("design", "tasks", "feature-pr", "release-plan"),
+                   "apply": ("apply", "verify"), "verify": ("verify", "certify", "release-complete"),
+                   "sync": ("sync",), "certify": ("certify",), "archive": ("archive",)}
+        ensure(status["next"] in allowed[action] and (action != "apply" or self.route == "implementation"),
+               f"Cannot {action}: next={status['next']}. {status.get('reason', '')}")
+
+    def gate(self, action):
+        s = self.snapshot()
+        self.require(action, s)
+        if action == "sync":
+            self.check_other_transactions()
+            baseline = git_output(self.root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+            receipts = self.release_progress()[0]
+            ensure(all(self.committed_receipt(n, r) for n, r in receipts.items()),
+                   "Commit the preceding synchronized package and its normative changes first")
+            allowed = self.possible_targets(set(self.operations()))
+            dirty = dirty_specs(self.root)
+            ensure(not (dirty & allowed), "Commit or resolve existing target edits before sync")
+            required = {"openspec/specs/" + p for p in allowed if p in self.master_files}
+            tracked = {os.fsdecode(p) for p in git_output(self.root, "ls-files", "-z", "--", "openspec/specs").split(b"\0")}
+            ensure(required <= tracked, "Existing sync targets must be tracked in the Git baseline")
+            self.state["sync_ticket"] = {"subject": self.sync_subject(), "files": self.master_files, "checks": s["checks"],
+                                         "baseline_sha": baseline, "status": self.lifecycle,
+                                         "allowed": sorted(allowed), "dirty": sorted(dirty)}
+        if action == "certify":
+            self.state["certify_ticket"] = key(self.verify_input(), self.report_hash("verify"), self.certification_basis())
+        return dict(s, next_action=action)
+
+    def certify(self, verdict):
+        ensure(verdict in ("pass", "partial"), "Certification verdict must be pass or partial")
+        self.require("certify", self.snapshot())
+        vi = self.verify_input()
+        ensure(self.state.get("certify_ticket") == key(vi, self.report_hash("verify"), self.certification_basis()), "Open the certification gate again")
+        report = optional(child(self.change, REPORT["certify"])).decode("utf-8-sig")
+        cert = re.findall(r"(?im)^certification:[ \t]*(full|partial)[ \t]*\r?$", report)
+        ensure([s.lower() for s in cert] == ["full" if verdict == "pass" else "partial"]
+               and re.search(r"(?im)^EVIDENCE:[ \t]*\S", report), "Certification report needs its matching verdict and EVIDENCE")
+        layers = ["req"]
+        if self.route == "implementation" or child(self.specs, "02-specifications").is_dir():
+            layers.append("spec")
+        if self.route == "implementation" or any(files(child(self.specs, "03-codemap"))):
+            layers.append("code")
+        revisions = []
+        if verdict == "pass":
+            for layer in layers:
+                self.validate("check-operational-envelope.py", [self.specs, "--layer", layer])
+            self.inputs()
+            vi = self.verify_input()
+            ensure(self.state["certify_ticket"] == key(vi, self.report_hash("verify"), self.certification_basis()),
+                   "Certification inputs changed during validation")
+            revisions = self.committed_code_revisions()
+        self.set_lifecycle("Реализовано" if verdict == "pass" else "Применено, не сертифицировано")
+        self.stamp("certify", key(vi, self.report_hash("verify"), self.report_hash("certify"), self.certification_basis(), revisions),
+                   verdict, layers=layers, code_revisions=revisions,
+                   passports={p: h for p, h in self.master_files.items() if is_passport(p)})
+        del self.state["certify_ticket"]
+
+    def validate(self, script, args):
+        result = subprocess.run([sys.executable, SCRIPTS / script, *args], capture_output=True,
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        ensure(result.returncode == 0, (result.stdout + result.stderr).decode(errors="replace"))
+        return result.stdout.decode("utf-8")
+
+    def record(self, event, verdict, basis):
+        ensure(self.branch["role"] in ("feature", "release"), "Switch to the package's feature or owning release branch")
+        ensure(event in ("review", "verify", "sync", "certify") or verdict == "pass", f"Invalid verdict for {event}")
+        ensure("sync" not in self.state or event in ("verify", "certify"), "Package already synchronized")
+        ensure("sync_ticket" not in self.state or event == "sync", "Pending sync transaction")
+        rr = key(self.review_input, self.report_hash("review"))
+        s = self.snapshot()
+        if event in ("review", "verify"):
+            ticket = event + "_ticket"
+            expected = self.review_input if event == "review" else self.verify_input()
+            ensure(self.state.get(ticket) == expected, "Inputs changed or begin missing; inspect git status --porcelain "
+                   "--untracked-files=all and direct generated test output outside code roots before retrying")
+            ensure(event != "review" or self.state.get("review_format") == 2,
+                   "Reopen the legacy review with begin review and check the current inputs")
+            report = child(self.change, REPORT[event])
+            document = optional(report)
+            ensure(document.strip() and (verdict in ("pass", "fail") or event == "verify" and verdict == "na"), "Invalid report verdict")
+            body = bound_report_body(document, event, expected)
+            report_hash = digest(document)
+            if event == "review":
+                ready = re.findall(r"(?im)^\s*[-*]?\s*cascade_ready:[ \t]*([^\r\n]+)", body)
+                required = "yes" if verdict == "pass" else "no"
+                ensure([v.strip().lower() for v in ready] == [required], f"Expected a single cascade_ready: {required}")
+                audit = json.loads(self.validate("check-verify-report.py", [report, "--require-findings", "--json"]))
+                ensure(audit["report_sha256"] == report_hash, "Review report changed during validation; retry")
+                blockers = audit["blockers"]
+                if verdict == "pass":
+                    ensure(not blockers, "Review reports active blockers")
+                    checked_review_plan(self.change, self.specs, expected_change=self.change_text)
+                ensure(self.lifecycle in ("Черновик", "Заблокировано", "На согласовании", "Согласовано", "В реализации"),
+                       "Invalid pre-sync change status")
+                if verdict == "fail" and not blockers:
+                    blockers = [" ".join(basis.split()) or "См. verify-report.md (cascade_ready: no)"]
+            else:
+                self.require("verify", s)
+                lines = re.findall(r"(?im)^VERDICT:[ \t]*(PASS|FAIL|N/A)[ \t]*\r?$", body)
+                ensure([v.upper() for v in lines] == [{"pass":"PASS", "fail":"FAIL", "na":"N/A"}[verdict]],
+                       "Verification report verdict mismatch")
+                ensure(verdict == "fail" or re.search(r"(?im)^EVIDENCE:[ \t]*\S", body),
+                       "PASS or N/A requires a recorded EVIDENCE line")
+                ensure(verdict != "na" or self.may_skip_code(), "Code reconciliation applies; provide checked evidence")
+            self.inputs()
+            current = self.review_input if event == "review" else self.verify_input()
+            ensure(current == expected, f"Inputs changed during {event}; begin again and repeat the checks")
+            ensure(self.report_hash(event) == report_hash, f"{REPORT[event]} changed during validation; retry")
+            if event == "review":
+                self.set_lifecycle("На согласовании" if verdict == "pass" else "Заблокировано", blockers=blockers)
+                self.state.pop("approve", None)
+                if "review" in self.state:
+                    self.state.setdefault("review_history", []).append(self.state["review"])
+                self.stamp(event, key(expected, report_hash), verdict, checked_input=expected,
+                           report_sha256=report_hash, blockers=blockers,
+                           started_at=self.state.pop("review_started_at", None))
+            else:
+                self.state.pop("certify", None)
+                self.stamp(event, key(expected, report_hash), verdict, checked_input=expected, report_sha256=report_hash)
+            del self.state[ticket]
+        elif event == "approve":
+            ensure(s["checks"]["review"] == "pass" and basis.strip(), "Fresh review and human consent basis required")
+            ensure(self.lifecycle in ("На согласовании", "Согласовано", "В реализации"),
+                   "Change is not ready for approval")
+            self.set_lifecycle("Согласовано")
+            self.stamp(event, rr, basis=basis.strip())
+        elif event in ("design", "tasks"):
+            self.require("plan", s)
+            ensure(optional(child(self.change, REPORT[event])).strip(), "Missing planning artifact")
+            if event == "design":
+                ensure(self.route == "implementation", "Design belongs to implementation packages")
+                self.stamp(event, key(rr, self.code_roots, self.design_hash))
+            else:
+                ensure((self.route == "spec-only" or s["checks"]["design"] == "pass") and self.checkboxes, "Current design and numbered tasks required")
+                self.stamp(event, key(rr, self.code_roots, self.design_hash, self.tasks_hash))
+        elif event == "sync":
+            ensure(self.branch["role"] == "release" and self.branch["plan_ready"] and verdict == "pass",
+                   "Sync records a complete planned publication on the owning release; certification follows separately")
+            ticket = self.state.get("sync_ticket")
+            ensure(ticket and ticket["subject"] == self.sync_subject(), "Missing sync gate or changed sync inputs")
+            sha, before, targets = self.receipt(ticket)
+            self.set_lifecycle("Применено, не сертифицировано")
+            passports = {p: passport_stamp(child(self.specs, *Path(p).parts))[0] for p in targets if is_passport(p)}
+            self.stamp(event, key(self.sync_subject(), self.sync_evidence()), release=self.branch["owner"],
+                       baseline_sha=sha, before=before, targets=targets, checks=ticket["checks"],
+                       audit=self.sync_evidence(), passports=passports)
+            del self.state["sync_ticket"]
+        elif event == "certify":
+            self.certify(verdict)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    for verb in ("new", "status", "begin", "gate", "record", "abort-sync", "code-roots"):
+        p = verbs.add_parser(verb)
+        p.add_argument("change")
+        if verb == "new":
+            p.add_argument("--route", choices=ROUTES, default="spec-only")
+        if verb in ("new", "code-roots"):
+            p.add_argument("--code-root", action="append", required=(verb == "code-roots"))
+        if verb == "begin":
+            p.add_argument("event", choices=("review", "verify"))
+        if verb == "gate":
+            p.add_argument("action", choices=("plan", "apply", "verify", "sync", "archive", "certify"))
+        if verb == "record":
+            p.add_argument("event", choices=(*REPORT, "approve"))
+            p.add_argument("--verdict", choices=("pass", "fail", "partial", "na"), default="pass")
+            p.add_argument("--basis", default="")
+    args = parser.parse_args(argv)
+    try:
+        flow = Workflow(args.root, args.change)
+        if args.verb == "new":
+            result = flow.new(args.route, args.code_root)
+        elif args.verb == "status":
+            result = flow.status()
+        else:
+            ensure(flow.change.is_dir() and flow.read_meta().get("schema") == SCHEMA,
+                   "Unknown change or incompatible schema; run status")
+            reserving = args.verb == "gate" and args.action in ("sync", "certify")
+            guard = exclusive(flow.change.parent, ".mspx-sync.lock") if reserving else nullcontext()
+            with guard, exclusive(flow.change):
+                flow.load()
+                ensure(flow.schema == SCHEMA, "Change schema changed")
+                flow.inputs()
+                if args.verb == "begin":
+                    flow.begin(args.event)
+                elif args.verb == "record":
+                    flow.record(args.event, args.verdict, args.basis)
+                elif args.verb == "code-roots":
+                    flow.configure_roots(args.code_root)
+                elif args.verb == "abort-sync":
+                    flow.abort_sync()
+                if args.verb == "gate":
+                    result = flow.gate(args.action)
+                else:
+                    result = flow.snapshot()
+                if args.verb != "gate" or reserving:
+                    write_json(flow.state_file, flow.state)
+        print(json.dumps(result, ensure_ascii=True, indent=2))
+        return 0
+    except (ValueError, OSError, KeyError, TypeError, yaml.YAMLError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=True), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
