@@ -332,8 +332,10 @@ def update_ownership(data: bytes, block: dict, added: list) -> bytes:
         text[:match.start(1)] + replaced + text[match.end(1):]).encode("utf-8")
 
 
-def project_plan(change: Path, factory: Path, baseline: dict[str, bytes], *, review: bool = False) -> dict[str, bytes]:
-    text = regular(change / "change.md").read_text(encoding="utf-8-sig")
+def project_plan(change: Path, factory: Path, baseline: dict[str, bytes], *,
+                 review: bool = False, text: str | None = None) -> dict[str, bytes]:
+    if text is None:
+        text = regular(change / "change.md").read_text(encoding="utf-8-sig")
     lines = SCOPE.markdown_lines(text)
     groups = {operation: SCOPE.declarations(lines, number) for operation, number in
               (("MODIFIED", "2.1"), ("ADDED", "2.2"), ("REMOVED", "2.3"))}
@@ -415,6 +417,34 @@ def change_inputs(change: Path) -> dict:
     return result
 
 
+def checked_review_plan(change: Path, factory: Path, *, expected_change: str | None = None) -> tuple:
+    """Validate the declarations and apply every operation to an in-memory baseline."""
+    # Check names and redirections before opening any bytes in the staging directory.
+    regular(change / "change.md")
+    source_dir = safe_path(change / "new")
+    if source_dir.exists():
+        require(source_dir.is_dir(), "new/ must be a directory")
+        for source in source_dir.iterdir():
+            regular(source)
+            require(source.suffix.lower() not in SOURCE_EXTENSIONS, f"source code outside review scope: {source.name}")
+    draft = change_inputs(change)
+    text = draft["change.md"].decode("utf-8-sig")
+    require(expected_change is None or text == expected_change, "Inputs changed during review; begin again")
+    lines = SCOPE.markdown_lines(text)
+    targets = tuple(path for section in ("2.1", "2.2", "2.3")
+                    for _, _, path in SCOPE.declarations(lines, section))
+    for path in targets:
+        require(path.suffix.lower() not in SOURCE_EXTENSIONS and
+                not any(part.casefold() in {".git", ".work", ".research", "changes"} for part in path.parts),
+                f"source/service target outside review scope: {path}")
+    baseline = spec_slice(factory, review=True, targets=targets)
+    SCOPE.check(change, factory)
+    # Native import has a narrower operation set and separate source/snapshot checks.
+    imported = (change / "import-map.json").is_file()
+    planned = project_plan(change, factory, baseline, review=not imported, text=text)
+    return draft, targets, baseline, planned
+
+
 def review_projection(change: Path, run: str | None = None) -> dict:
     change = safe_path(change)
     require(change.is_dir() and change.parent.name == "changes" and change.parent.parent.name == "openspec",
@@ -429,25 +459,7 @@ def review_projection(change: Path, run: str | None = None) -> dict:
     work = safe_path(change / ".work")
     output = safe_path(work / run)
     require(not output.exists(), f"review output already exists: {output}")
-    # Check names and redirections before opening any bytes in the staging directory.
-    regular(change / "change.md")
-    source_dir = safe_path(change / "new")
-    if source_dir.exists():
-        require(source_dir.is_dir(), "new/ must be a directory")
-        for source in source_dir.iterdir():
-            regular(source)
-            require(source.suffix.lower() not in SOURCE_EXTENSIONS, f"source code outside review scope: {source.name}")
-    draft = change_inputs(change)
-    lines = SCOPE.markdown_lines(draft["change.md"].decode("utf-8-sig"))
-    targets = tuple(path for section in ("2.1", "2.2", "2.3")
-                    for _, _, path in SCOPE.declarations(lines, section))
-    for path in targets:
-        require(path.suffix.lower() not in SOURCE_EXTENSIONS and
-                not any(part.casefold() in {".git", ".work", ".research", "changes"} for part in path.parts),
-                f"source/service target outside review scope: {path}")
-    baseline = spec_slice(factory, review=True, targets=targets)
-    SCOPE.check(change, factory)
-    planned = project_plan(change, factory, baseline, review=True)
+    draft, targets, baseline, planned = checked_review_plan(change, factory)
     report = {"result": "review-projection", "production_apply": False, "scope": "spec-only",
               "baseline": str(output / "baseline"), "after": str(output / "after"),
               "changed_files": sorted(name for name in baseline.keys() | planned.keys()

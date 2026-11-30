@@ -95,9 +95,7 @@ def inventory(work, specs, documents):
 
 
 def preflight(work, root):
-    specs = work.child(root, "openspec", "specs")
-    if not specs.is_dir():
-        raise ValueError("Missing openspec/specs; run /mspx-init first")
+    specs = work.project_directory(root, "specs")
     docs = [path.relative_to(specs).as_posix()
             for layer in sorted(work.scope.LAYERS)
             for path in work.files(work.child(specs, layer)) if path.suffix == ".md"]

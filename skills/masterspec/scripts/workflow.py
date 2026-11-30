@@ -26,11 +26,9 @@ REPORT = {"review": "verify-report.md", "verify": "implementation-verification.m
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
+from change_projection import SCOPE as scope, checked_review_plan
 import spec_compatibility as compatibility
 
-scope_module = spec_from_file_location("mspx_scope", SCRIPTS / "check-change-scope.py")
-scope = module_from_spec(scope_module)
-scope_module.loader.exec_module(scope)
 # Resolve the module from this installed extension even when invoked via importlib.
 release_spec = spec_from_file_location("mspx_release", SCRIPTS / "release_flow.py")
 release = module_from_spec(release_spec)
@@ -209,6 +207,27 @@ def git_output(root, *args):
     return proc.stdout
 
 
+def require_project_schema(root):
+    config = child(root, "openspec", "config.yaml")
+    if not config.exists():
+        config = child(root, "openspec", "config.yml")
+    data = yaml.safe_load(optional(config)) or {}
+    ensure(isinstance(data, dict) and data.get("schema") == SCHEMA, "Run /mspx-init first")
+    ensure(child(root, "openspec", "schemas", SCHEMA, "schema.yaml").is_file(),
+           "Missing project schema; run /mspx-init")
+
+
+def project_directory(root, name):
+    """Git omits empty specs/changes directories in a fresh working tree."""
+    path = child(root, "openspec", name)
+    if not path.is_dir():
+        ensure(not path.exists(), f"Expected a directory: {path}")
+        require_project_schema(root)
+        ensure(not git_output(root, "ls-files", "--with-tree=HEAD", "--", f"openspec/{name}"),
+               f"Restore missing tracked files under openspec/{name}")
+    return path
+
+
 def repo_root(path):
     return Path(os.fsdecode(git_output(path, "rev-parse", "--show-toplevel")).strip()).resolve()
 
@@ -371,13 +390,7 @@ class Workflow:
                f"Switch to the feature branch for {self.name}, or create it from its release branch with "
                f"/mspx-release feature {self.name}. Then retry /mspx-new {self.name} with the original arguments")
         roots = self.normalize_roots(code_roots or [repo_root(self.root)])
-        config = child(self.root, "openspec", "config.yaml")
-        if not config.exists():
-            config = child(self.root, "openspec", "config.yml")
-        data = yaml.safe_load(optional(config)) or {}
-        ensure(isinstance(data, dict) and data.get("schema") == SCHEMA, "Run /mspx-init first")
-        ensure(child(self.root, "openspec", "schemas", SCHEMA, "schema.yaml").is_file(),
-               "Missing project schema; run /mspx-init")
+        require_project_schema(self.root)
         if self.change.exists():
             meta = self.read_meta()
             ensure(meta.get("schema") == SCHEMA and meta.get("mspx_route", "spec-only") == route,
@@ -385,6 +398,8 @@ class Workflow:
             result = self.status()
             ensure(not code_roots or roots == result.get("code_roots"), "Different code roots; use code-roots")
             return result
+        project_directory(self.root, "specs").mkdir(exist_ok=True)
+        project_directory(self.root, "changes").mkdir(exist_ok=True)
         self.change.mkdir()
         try:
             metadata = {"schema": SCHEMA, "mspx_route": route, "mspx_release": branch["release"],
@@ -1107,7 +1122,7 @@ class Workflow:
                 blockers = audit["blockers"]
                 if verdict == "pass":
                     ensure(not blockers, "Review reports active blockers")
-                    self.validate("check-change-scope.py", [self.change, "--factory", self.specs])
+                    checked_review_plan(self.change, self.specs, expected_change=self.change_text)
                 ensure(self.lifecycle in ("Черновик", "Заблокировано", "На согласовании", "Согласовано", "В реализации"),
                        "Invalid pre-sync change status")
                 if verdict == "fail" and not blockers:

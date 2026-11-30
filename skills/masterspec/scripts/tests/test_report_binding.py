@@ -3,6 +3,8 @@
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +21,38 @@ class ReportBindingTests(unittest.TestCase):
         self.addCleanup(self.case.doCleanups)
         self.case.setUp()
 
+    def test_review_pass_replays_current_delta_and_fail_can_report_a_broken_projection(self):
+        c = self.case
+        c.staged()
+        change = c.change / "change.md"
+        draft = change.read_text(encoding="utf-8")
+        target = c.specs / fixtures.TARGET
+        baseline = target.read_bytes()
+        subprocess.run([sys.executable, fixtures.SCRIPT.with_name("change_projection.py"), c.change,
+                        "--run", "earlier-review"], check=True, capture_output=True)
+
+        kind = "**Тип правки**: replace-section"
+        conflicts = "**Тип правки**: modify-bullet\nДО:\n```\nUnknown original value\n```"
+        for replacement, reason in (("", "Тип правки"), (conflicts, "BEFORE must match exactly once")):
+            with self.subTest(reason=reason):
+                c.write(change, draft.replace(kind, replacement))
+                attempt = c.cli("begin", "review")["report_inputs"]
+                c.write_review()
+                self.assertIn(reason, c.cli("record", "review", "--verdict", "pass", ok=False)["error"])
+                status = c.cli("status")
+                self.assertEqual(status["checks"]["review"], "in-progress")
+                self.assertEqual(status["report_inputs"], attempt)
+                c.cli("record", "approve", "--basis", "invalid diff", ok=False)
+
+        c.write_review("no")
+        self.assertEqual(c.cli("record", "review", "--verdict", "fail")["status"], "Заблокировано")
+        c.write(change, draft)
+        c.cli("begin", "review")
+        c.write_review()
+        self.assertEqual(c.cli("record", "review", "--verdict", "pass")["next"], "approval")
+        self.assertEqual([p.name for p in (c.change / ".work").iterdir()], ["earlier-review"])
+        self.assertEqual(target.read_bytes(), baseline)
+
     def test_review_after_changed_delta_needs_report_for_new_input(self):
         c = self.case
         c.staged()
@@ -29,7 +63,7 @@ class ReportBindingTests(unittest.TestCase):
         report = c.change / "verify-report.md"
         original_report = report.read_bytes()
         change = c.change / "change.md"
-        c.write(change, change.read_text(encoding="utf-8").replace("# Sent", "# Sent after receipt"))
+        c.write(change, change.read_text(encoding="utf-8").replace("\nSent\n", "\nSent after receipt\n"))
         second = c.cli("begin", "review")["report_inputs"]["review"]
         self.assertNotEqual(first, second)
         self.assertIn("checked_input", c.cli("record", "review", ok=False)["error"])
@@ -127,6 +161,28 @@ class ReportBindingTests(unittest.TestCase):
         with patch.object(flow.Workflow, "validate", validate_and_change_input):
             self.assertIn("Inputs changed during review", c.cli("record", "review", ok=False)["error"])
         self.assertEqual(c.cli("status")["review"]["attempt"]["state"], "stale")
+
+    def test_review_cannot_stamp_a_temporarily_substituted_diff(self):
+        c = self.case
+        c.staged()
+        change = c.change / "change.md"
+        applicable = change.read_text(encoding="utf-8")
+        invalid = applicable.replace("**Тип правки**: replace-section", "")
+        c.write(change, invalid)
+        c.cli("begin", "review")
+        c.write_review()
+        plan = flow.checked_review_plan
+
+        def project_other_diff(*args, **kwargs):
+            c.write(change, applicable)
+            try:
+                return plan(*args, **kwargs)
+            finally:
+                c.write(change, invalid)
+
+        with patch.object(flow, "checked_review_plan", side_effect=project_other_diff):
+            self.assertIn("Inputs changed during review", c.cli("record", "review", ok=False)["error"])
+        self.assertEqual(c.cli("status")["checks"]["review"], "in-progress")
 
     def test_review_cannot_stamp_bytes_different_from_the_validated_report(self):
         c = self.case

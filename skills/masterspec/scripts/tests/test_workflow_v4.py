@@ -30,7 +30,8 @@ telemetry = module("workflow_telemetry_fixture", Path(__file__).with_name("test_
 
 TARGET = "01-requirements/02-functions/fn-send.md"
 ORIGINAL = ("---\ntype: function\nslug: fn-send\ncriticality: low\n---\n# Send\n"
-            "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n")
+            "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
+            "## Delivery\nPending\n")
 
 
 class WorkflowTest(unittest.TestCase):
@@ -52,7 +53,7 @@ class WorkflowTest(unittest.TestCase):
         self.write(self.specs.parent / "schemas" / "masterspec-v4" / "schema.yaml", "name: masterspec-v4\n")
         self.write(self.specs / TARGET, ORIGINAL)
         passport = self.specs / "01-requirements/01-system/as-demo.md"
-        self.write(passport, "---\ntype: passport-as\nslug: as-demo\n---\n# System\n")
+        self.write(passport, "---\ntype: passport-as\nslug: as-demo\n---\n# System\n## Delivery\nPending\n")
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "test@example.invalid")
         self.git("config", "core.autocrlf", "false")
@@ -84,7 +85,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(code, 0 if ok else 1, err.getvalue() + out.getvalue())
         return json.loads(out.getvalue() if ok else err.getvalue())
 
-    def staged(self, route="spec-only", *args):
+    def staged(self, route="spec-only", *args, outcome="Sent"):
         self.assertEqual(self.cli("new", "--route", route, *args)["next"], "proposal")
         self.write(self.change / "proposal.md", "# Why\nDeliver messages.\n")
         self.assertEqual(self.cli("status")["next"], "change")
@@ -106,9 +107,11 @@ class WorkflowTest(unittest.TestCase):
 ## 4. MODIFIED — diff-блоки
 ### 4.1. change
 **Файл**: `{target}`
+**Раздел**: `## Delivery`
+**Тип правки**: replace-section
 ПОСЛЕ:
 ```
-# Sent
+{outcome}
 ```
 ## 5. ADDED
 Нет изменений.
@@ -159,13 +162,13 @@ class WorkflowTest(unittest.TestCase):
         self.baseline = self.commit("order changes")
         self.assertEqual(self.cli("status")["next"], "sync")
 
-    def publish(self, check_stray=False, expected="commit-sync", result="# Sent"):
+    def publish(self, check_stray=False, expected="commit-sync", result="Sent"):
         self.cli("gate", "sync")
         self.assertEqual(self.cli("status")["next"], "recover-sync")
         self.cli("gate", "sync", ok=False)
         target = self.specs / TARGET
         old = flow.file_hash(target)
-        self.write(target, ORIGINAL.replace("# Send", result))
+        self.write(target, ORIGINAL.replace("Pending", result))
         self.write(self.change / "apply-report.md", "Applied delivery\ncertification: pending")
         journal = {"baseline_sha": self.git("rev-parse", "HEAD"), "targets": [
             {"path": TARGET, "before_sha256": old, "after_sha256": flow.file_hash(target)}]}
@@ -391,7 +394,7 @@ class WorkflowTest(unittest.TestCase):
         self.git("switch", "release/one")
         flow.release.feature(self.root, "second")
         self.change = self.changes / "second"
-        self.staged()
+        self.staged(outcome="Confirmed")
         self.planned()
         self.commit("prepare second")
         self.git("switch", "release/one")
@@ -409,7 +412,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.cli("status")["next"], "review")
         self.approved()
         self.cli("record", "tasks")
-        self.publish(result="# Confirmed")
+        self.publish(result="Confirmed")
         for name in order:
             self.change = self.changes / name
             self.assertEqual(self.cli("status")["next"], "verify")
@@ -436,7 +439,7 @@ class WorkflowTest(unittest.TestCase):
         self.integrate()
         self.cli("gate", "sync")
         old = flow.file_hash(target)
-        self.write(target, target.read_text(encoding="utf-8").replace("# System", "# Delivery system"))
+        self.write(target, target.read_text(encoding="utf-8").replace("Pending", "Sent"))
         self.write(self.change / "apply-report.md", "certification: pending")
         self.write(self.change / "apply-transaction.json", json.dumps({"baseline_sha": self.baseline,
             "targets":[{"path":name, "before_sha256":old, "after_sha256":flow.file_hash(target)}]}))
@@ -450,7 +453,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.cli("status")["next"], "release-complete")
         self.write(target, stamped.replace("3.0", "8.0"))
         self.assertEqual(self.cli("status")["next"], "inspect-sync")
-        self.write(target, stamped.replace("# Delivery system", "# Different meaning"))
+        self.write(target, stamped.replace("Sent", "Different meaning"))
         self.assertEqual(self.cli("status")["next"], "inspect-sync")
 
     def test_new_on_release_branch_points_to_feature_command(self):

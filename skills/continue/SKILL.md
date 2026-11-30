@@ -13,7 +13,7 @@ argument-hint: "[<change>]"
 | resolve-inputs | Покажи пути и причины из `blockers`, а также связанные предупреждения из `warnings`. Уточни, какую редакцию или объявление контракта исправить. После исправления снова прочитай status. |
 | proposal, change | Вызови `/mspx-propose <change> step=proposal` или `step=change` согласно статусу. |
 | review | Вызови `/mspx-review <change> layer=change`. При успешной регистрации движок переводит черновик на согласование. При FAIL покажи блокеры. |
-| approval | Покажи редакцию и спроси решение владельца. Зафиксируй действующее явное разрешение через `python "<kernel>/scripts/workflow.py" --root "<project>" record <change> approve --basis "<решение и его источник>"`. |
+| approval | Покажи проверенную редакцию. Если остались `major`, укажи последствия каждого и дождись решения владельца по [порядку в playbook](../../PLAYBOOK.md#если-после-pass-остались-major). При явном согласовании редакции запиши решение через `python "<kernel>/scripts/workflow.py" --root "<project>" record <change> approve --basis "<решение и его источник>"`. |
 | design, tasks | Выполни указанный шаг `/mspx-impl-plan <change> step=design` или `step=tasks`. Для spec-only нужен план задач по спецификации. |
 | feature-pr | Пакет готов к PR из ветки фичи в её релизную ветку. Укажи обе ветки и подготовленные файлы. |
 | release-plan, wait-sync | Покажи порядок из `/mspx-release status` или предложи `/mspx-release plan`. Назови пакет, который требуется опубликовать первым. |

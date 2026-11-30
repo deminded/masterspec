@@ -74,8 +74,10 @@ def registry(root):
 
 def changes(root):
     work = kernel()
-    directory = work.child(root, "openspec", "changes")
+    directory = work.project_directory(root, "changes")
     found = {}
+    if not directory.exists():
+        return found
     for path in sorted(directory.iterdir()):
         if path.name == "archive" or path.name.startswith(".") or not path.is_dir():
             continue
@@ -225,8 +227,7 @@ def archive_module():
 def start(root, release, source=None):
     validate_id(release)
     work = kernel()
-    work.child(root, "openspec", "changes")
-    require((root / "openspec/changes").is_dir(), "Run /mspx-init first")
+    changes_dir = work.project_directory(root, "changes")
     current = branch_name(root)
     require(current, "Switch to the source branch before starting a release")
     dest = "release/" + release
@@ -304,6 +305,8 @@ def start(root, release, source=None):
                 continue
             archived.append(archiver.archive_change(root, name)["archive"])
         check_rollover(root, data)
+    changes_dir.mkdir(exist_ok=True)
+    work.child(root, "openspec", "specs").mkdir(exist_ok=True)
     return dict(release=release, branch=dest, base_commit=data["base_commit"], archived=archived,
                 compatibility=compatibility)
 

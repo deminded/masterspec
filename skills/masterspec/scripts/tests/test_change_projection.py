@@ -144,6 +144,11 @@ class ReviewProjectionTests(unittest.TestCase):
         draft.write_text(text.replace(new["sha256"], "f" * 64), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "digest differs"):
             project.review_projection(self.change)
+        draft.write_text(text, encoding="utf-8")
+        shutil.copyfile(EXAMPLE / "prepared/from-openspec-quote-breakdown/import-map.json",
+                        self.change / "import-map.json")
+        with self.assertRaisesRegex(ValueError, "unsupported projection operation: set-frontmatter"):
+            project.checked_review_plan(self.change, self.factory)
 
     def test_changed_input_during_projection_is_rejected_before_publication(self):
         orig = project.project_plan

@@ -4,6 +4,7 @@ from functools import partial
 import importlib.util
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,86 @@ spec = importlib.util.spec_from_file_location("release_workflow_fixture", fixtur
 fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 release = fixtures.flow.release
+
+
+class FreshCloneTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source = Path(tmp.name) / "source"
+        self.source.mkdir()
+        release.git(self.source, "init", "-q", "-b", "main")
+        installer = fixtures.module("clone_test_init", release.BRANCH_DIR.parents[1] / "init/scripts/init_project.py")
+        installer.install(self.source)
+        self.commit(self.source)
+
+    def commit(self, root):
+        release.git(root, "add", "-A")
+        release.git(root, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "stage")
+        return release.git(root, "rev-parse", "HEAD").stdout.decode().strip()
+
+    def clone(self, source, name):
+        dest = self.source.parent / name
+        release.git(self.source.parent, "clone", "-q", str(source), str(dest))
+        return dest
+
+    def test_start_with_committed_factory_and_empty_changes(self):
+        target = self.source / "openspec/specs" / fixtures.TARGET
+        target.parent.mkdir(parents=True)
+        target.write_text(fixtures.ORIGINAL, encoding="utf-8")
+        revision = self.commit(self.source)
+        root = self.clone(self.source, "working")
+        self.assertFalse((root / "openspec/changes").exists())
+        start = release.start(root, "one")
+        self.assertEqual(start["base_commit"], revision)
+        self.assertEqual(start["compatibility"]["checked"], 1)
+        self.assertEqual(start["archived"], [])
+        self.assertEqual(release.branch_name(root), "release/one")
+        self.assertTrue((root / "openspec/changes").is_dir())
+        self.assertEqual(release.start(root, "one")["base_commit"], revision)
+
+    def test_empty_factory_preflight_and_first_feature_across_checkouts(self):
+        root = self.clone(self.source, "working")
+        specs = root / "openspec/specs"
+        self.assertFalse(specs.exists())
+        preflight = fixtures.flow.compatibility.preflight(fixtures.flow, root)
+        self.assertEqual(preflight, {"checked": 0, "compatible": True, "issues": []})
+        self.assertFalse(specs.exists())  # Standalone preflight is read-only.
+        self.assertEqual(release.start(root, "one")["compatibility"], preflight)
+        self.assertTrue(specs.is_dir())
+        self.commit(root)
+        empty_release = self.clone(root, "release-checkout")
+        self.assertEqual(release.feature(empty_release, "send")["pr_base"], "release/one")
+        feature = self.clone(empty_release, "feature-checkout")
+        state = fixtures.flow.Workflow(feature, "send").new("spec-only")
+        self.assertEqual(state["next"], "proposal")
+        self.assertTrue((feature / "openspec/specs").is_dir())
+
+    def test_missing_schema_is_not_an_initialized_clone(self):
+        root = self.clone(self.source, "working")
+        (root / "openspec/schemas/masterspec-v4/schema.yaml").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing project schema"):
+            release.start(root, "one")
+        self.assertEqual(release.branch_name(root), "main")
+        self.assertFalse((root / "openspec/changes").exists())
+
+    def test_deleted_tracked_factory_is_not_empty(self):
+        (self.source / "openspec/specs/00-glossary.md").write_text("# Glossary", encoding="utf-8")
+        self.commit(self.source)
+        root = self.clone(self.source, "working")
+        specs = root / "openspec/specs"
+        (specs / "00-glossary.md").unlink()
+        specs.rmdir()
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                if staged:
+                    release.git(root, "add", "-u")
+                with self.assertRaisesRegex(ValueError, "Restore missing tracked files"):
+                    fixtures.flow.compatibility.preflight(fixtures.flow, root)
+                with self.assertRaisesRegex(ValueError, "Restore missing tracked files"):
+                    release.start(root, "one")
+        self.assertEqual(release.branch_name(root), "main")
+        self.assertFalse(specs.exists())
 
 
 class ReleaseFlowTests(unittest.TestCase):
@@ -94,7 +175,7 @@ class ReleaseFlowTests(unittest.TestCase):
         release.feature(self.root, "other")
         c.change = c.changes / "other"
         c.cli = partial(original_cli, name="other")
-        c.staged()
+        c.staged(outcome="Sent with validation")
         c.planned()
         c.commit("Feature other ready for PR")
         with self.assertRaisesRegex(ValueError, "release branch"):
@@ -135,7 +216,7 @@ class ReleaseFlowTests(unittest.TestCase):
             c.cli("gate", "sync")
             target = c.specs / fixtures.TARGET
             before = fixtures.flow.file_hash(target)
-            c.write(target, fixtures.ORIGINAL.replace("# Send", text))
+            c.write(target, fixtures.ORIGINAL.replace("Pending", text))
             c.write(c.change / "apply-transaction.json", json.dumps({
                 "baseline_sha": c.git("rev-parse", "HEAD"),
                 "targets": [{"path": fixtures.TARGET, "before_sha256": before,
@@ -144,7 +225,7 @@ class ReleaseFlowTests(unittest.TestCase):
             c.cli("record", "sync")
             c.commit("Publish " + name)
 
-        publish("send", "# Sent")
+        publish("send", "Sent")
         self.assertEqual(c.cli("status")["next"], "wait-release-sync")
         c.cli = partial(original_cli, name="other")
         c.change = c.changes / "other"
@@ -152,7 +233,7 @@ class ReleaseFlowTests(unittest.TestCase):
         c.approved()
         c.cli("record", "tasks")
         c.commit("Review other against the published send specification")
-        publish("other", "# Sent with validation")
+        publish("other", "Sent with validation")
         for name in ("send", "other"):
             c.cli = partial(original_cli, name=name)
             c.change = c.changes / name
