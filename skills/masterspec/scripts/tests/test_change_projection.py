@@ -118,6 +118,56 @@ class ReviewProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid heading route"):
             project.apply_block(text, dict(block, path=FN))
 
+    def test_review_inserts_one_h2_group_after_the_complete_anchor_section(self):
+        relative = "01-requirements/04-rules/rules-business.md"
+        target = self.factory / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        anchor = "## Постраничная выдача"
+        group = "## Нормализация выдачи реквизитов сертификата"
+        payload = group + "\n\n- R-PAYLOAD-01. Номер выдаётся в нормализованном виде."
+        original = ("---\ntype: rules\nslug: rules-business\n" + group + "\n---\n# Правила\n\n" + anchor +
+                    "\n\n### Примеры\n```md\n" + group + "\n```\n\n---\n\nКонец примеров.\n\n## Архив\n")
+
+        def encoded(text):
+            return text.replace("\n", "\r\n").encode("utf-8-sig")
+
+        target.write_bytes(encoded(original))
+        draft = self.change / "change.md"
+        text = draft.read_text(encoding="utf-8").replace(
+            "\n### 2.2.", f"\n| 4 | rules | rules-business | {relative} | Новая группа |\n\n### 2.2."
+        ).replace("## 5. Файлы", f"### 4.7. rules-business\n**Файл**: {relative}\n**Раздел**: {anchor}\n"
+                  f"**Тип правки**: add-section\nПОСЛЕ:\n```md\n{payload}\n```\n\n## 5. Файлы")
+        draft.write_text(text, encoding="utf-8")
+        result = project.review_projection(self.change)
+        self.assertIn(relative, result["changed_files"])
+        self.assertEqual((Path(result["after"]) / relative).read_bytes(),
+                         encoded(original.replace("## Архив", payload + "\n\n## Архив")))
+        self.assertEqual((Path(result["baseline"]) / relative).read_bytes(), target.read_bytes())
+        self.assertEqual(target.read_bytes(), encoded(original))
+
+    def test_add_section_at_eof_and_duplicate_detection(self):
+        block = dict(path=FN, section="## Last", operation="add-section", after="## New\n### Child\nRule.")
+        for ending in (b"", b"\n"):
+            with self.subTest(ending=ending):
+                data = b"# Rules\n<!--\n## New\n-->\n## Last\nOld." + ending
+                result = project.apply_block(data, block)
+                self.assertEqual(result, data.rstrip(b"\n") + b"\n\n## New\n### Child\nRule." + ending)
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    project.apply_block(result, block)
+
+    def test_add_section_rejects_invalid_payload_or_anchor(self):
+        data = b"# Rules\n## Parent\n### Child\n  ## Taken ##\n"
+        block = dict(path=FN, section="## Parent", operation="add-section", after="## New")
+        for after in ("", "intro\n## New", "### Child", "# Root", "## ###", "## New\n## Second",
+                      "## New\n  # Escapes", "```\nexample\n```\n## New", "## Taken"):
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                project.apply_block(data, dict(block, after=after))
+        for anchor in ("# Rules", "### Child", "## Missing"):
+            with self.subTest(anchor=anchor), self.assertRaises(ValueError):
+                project.apply_block(data, dict(block, section=anchor))
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            project.apply_block(data + b"## Parent\n", block)
+
     def test_ownership_updates_are_local_and_require_declared_evidence(self):
         text = b"---\r\ntype: api\r\ncontract_origin: imported  # policy\r\n---\r\n# API\r\n"
         block = dict(field="contract_origin", before="imported", after="authored", basis="-> dr-adopt-api")
