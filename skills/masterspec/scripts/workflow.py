@@ -227,25 +227,34 @@ def dirty_specs(root):
     return {name for name in paths if not name.startswith(".work/")}
 
 
-def passport_stamp(path):
+def passport_location(name):
+    return bool(re.fullmatch(r"01-requirements/01-system/[^/]+\.md", name))
+
+
+def passport_stamp(content, *, legacy=False):
     """Separate the two certificate metadata fields from the reviewed passport content."""
-    content = optional(path)
     header = re.match(rb"\A((?:\xef\xbb\xbf)?---\r?\n)(.*?)(^---(?:\r?\n|$))", content, re.M | re.S)
     if not header:
         return None, False
     body = header[2]
-    fields = yaml.safe_load(body) or {}
-    if not isinstance(fields, dict):
+    try:
+        fields = yaml.load(body, Loader=yaml.BaseLoader)
+    except yaml.YAMLError:
+        return None, False
+    if not isinstance(fields, dict) or (not legacy and
+                                        fields.get("type") not in ("passport-as", "as", "automated-system")):
         return None, False
     mask = rb"(?m)^(?:updated|meta_model_version):[^\r\n]*(?:\r?\n|$)"
     semantic = digest(content[:header.start(2)] + re.sub(mask, b"", body) + content[header.end(2):])
-    valid = (str(fields.get("meta_model_version")) == "3.0" and
+    valid = (len(re.findall(rb"(?m)^updated:", body)) == len(re.findall(rb"(?m)^meta_model_version:", body)) == 1
+             and str(fields.get("meta_model_version")) == "3.0" and
              re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(fields.get("updated"))) is not None)
+    if valid:
+        try:
+            datetime.fromisoformat(str(fields["updated"]))
+        except ValueError:
+            valid = False
     return semantic, valid
-
-
-def is_passport(name):
-    return bool(re.fullmatch(r"01-requirements/01-system/as-[^/]+\.md", name))
 
 
 def code_pathspec(root, project):
@@ -347,6 +356,7 @@ class Workflow:
         self.meta = child(self.change, ".openspec.yaml")
         self.state_file = child(self.change, ".mspx-state.json")
         self.state = {}
+        self.passports = {}
 
     def read_meta(self):
         data = yaml.safe_load(optional(self.meta).decode("utf-8-sig")) or {}
@@ -447,10 +457,16 @@ class Workflow:
         evidence = [(p, digest(v)) for p in ("import-map.json", "source-inventory.json", "import-review.md")
                     if (v := optional(child(self.change, p)))]
         self.delta = key(self.route, digest(canonical), digest(proposal), staged, evidence)
-        self.master_files = {p.relative_to(self.specs).as_posix(): file_hash(p)
-                             for name in ("00-masterspec-index.md", "00-glossary.md", "01-requirements",
-                                          "02-specifications", "04-decisions")
-                             for p in files(child(self.specs, name))}
+        self.master_files, self.passports = {}, {}
+        for folder in ("00-masterspec-index.md", "00-glossary.md", "01-requirements", "02-specifications", "04-decisions"):
+            for path in files(child(self.specs, folder)):
+                name = path.relative_to(self.specs).as_posix()
+                content = plain(path).read_bytes()
+                self.master_files[name] = digest(content)
+                if passport_location(name):
+                    semantic, stamped = passport_stamp(content)
+                    if semantic:
+                        self.passports[name] = (semantic, stamped)
         self.dependency_warnings = []
         self.dependency_blockers = []
         self.review_input = key(self.delta, self.review_dependencies())
@@ -567,8 +583,7 @@ class Workflow:
 
     def possible_targets(self, declared):
         """Include companions, the regenerated index and the certificate passport."""
-        allowed = declared | {"00-masterspec-index.md"} | {
-            name for name in self.master_files if is_passport(name)}
+        allowed = declared | {"00-masterspec-index.md"} | self.passports.keys()
         for name in declared:
             target = Path(name)
             if target.suffix != ".md":
@@ -678,9 +693,9 @@ class Workflow:
                        f"Unfulfilled {kind} operation: {name}")
             before[name] = old
             # The release-wide certificate stamp comes after all transactions.
-            if is_passport(name) and name not in declared:
+            if name not in declared and passport_location(name):
                 ensure(old == new, "Declare a passport change before publishing it")
-            if name in declared or (not is_passport(name) and name != "00-masterspec-index.md"):
+            elif name in declared or name != "00-masterspec-index.md":
                 tracked[name] = new
         ensure(declared <= before.keys(), "Transaction must cover the declared scope")
         ensure(before.keys() <= set(ticket["allowed"]),
@@ -751,7 +766,7 @@ class Workflow:
     def release_progress(self):
         """Replay ordered overlapping receipts. Only the latest writer's bytes must be live."""
         order = self.branch.get("order", [])
-        receipts, published, passports = {}, {}, {}
+        receipts, published = {}, {}
         complete = True
         for name in order:
             path = child(self.change.parent, name, ".mspx-state.json")
@@ -766,20 +781,39 @@ class Workflow:
             if not complete or sync.get("release") != self.branch["owner"] or sync.get("audit") != journal_hash:
                 return receipts, False, "Sync receipts disagree with the release plan"
             for target, after in sync["targets"].items():
-                if target in published and sync["before"][target] != published[target]:
+                if target in published and sync["before"][target] != published[target][0]:
                     return receipts, False, f"Broken chain of release receipts for {target}"
-                published[target] = after
-            passports.update(sync.get("passports", {}))
+                published[target] = (after, (sync.get("passports") or {}).get(target), name)
             receipts[name] = sync
-        for p, expected in published.items():
+        for p, (expected, recorded_semantic, owner) in published.items():
             if self.master_files.get(p) == expected:
                 continue
-            if p in passports:
-                semantic, valid = passport_stamp(child(self.specs, *Path(p).parts))
-                if valid and semantic and semantic == passports[p]:
+            semantic, stamped = self.passports.get(p, (None, False))
+            if stamped and expected is not None:
+                if semantic == recorded_semantic:
                     continue
+                if recorded_semantic is None:
+                    # Older releases recorded only a raw after-hash for non-as-* passports.
+                    if semantic == expected or any(old.get(p) == expected for old in self.historical_passports(
+                            {p}, f"openspec/changes/{owner}/apply-transaction.json", expected)):
+                        continue
             return receipts, False, f"Published specification differs from the release receipts: {p}"
         return receipts, complete and bool(receipts), None
+
+    def historical_passports(self, names, receipt_path, fingerprint):
+        """Recover candidate raw hashes only for semantically identical, validly stamped passports."""
+        revision = git_output(self.root, "--literal-pathspecs", "log", "-1", "--format=%H",
+                              "-S" + fingerprint, "--", receipt_path).decode().strip() or "HEAD"
+        prefix = os.fsdecode(git_output(self.root, "rev-parse", "--show-prefix")).rstrip("\r\n")
+        for ref in (revision, revision + "^"):
+            hashes = {}
+            for name in names:
+                result = subprocess.run(["git", "-C", str(self.root), "cat-file", "--filters",
+                                         f"{ref}:{prefix}openspec/specs/{name}"], capture_output=True)
+                if result.returncode == 0 and passport_stamp(result.stdout)[0] == self.passports[name][0]:
+                    hashes[name] = digest(result.stdout)
+            if hashes:
+                yield hashes
 
     def committed_receipt(self, name, receipt):
         prefix = os.fsdecode(git_output(self.root, "rev-parse", "--show-prefix")).strip()
@@ -797,8 +831,9 @@ class Workflow:
                 return False
         return not dirty_specs(self.root).intersection(receipt["before"])
 
-    def verify_input(self):
-        receipts = self.release_progress()[0]
+    def verify_input(self, receipts=None):
+        if receipts is None:
+            receipts = self.release_progress()[0]
         codemap = {p.relative_to(self.specs).as_posix(): file_hash(p)
                    for p in files(child(self.specs, "03-codemap"))}
         return key(self.sync_subject(), {n: x["inputs"] for n, x in receipts.items()},
@@ -807,12 +842,48 @@ class Workflow:
     def certification_basis(self, original_passports=None):
         # A later factory-wide stamp may change only version/date in an already certified passport.
         result = dict(self.master_files)
-        for name, hashed in self.master_files.items():
-            if is_passport(name):
-                semantic, stamped = passport_stamp(child(self.specs, *Path(name).parts))
-                if semantic and (original_passports is None or original_passports.get(name) == hashed or stamped):
+        for name, (semantic, stamped) in self.passports.items():
+            if original_passports is None or (name in original_passports and
+                                              (original_passports[name] == result[name] or stamped)):
+                result[name] = semantic
+        # Older receipts could include an as-* document whose type is not a passport.
+        # Reproduce that receipt only while the original raw bytes are still present.
+        for name in original_passports or {}:
+            if name not in self.passports and passport_location(name) and result.get(name) == original_passports[name]:
+                semantic, _ = passport_stamp(optional(child(self.specs, *Path(name).parts)), legacy=True)
+                if semantic:
                     result[name] = semantic
         return result
+
+    def certification_result(self, vi):
+        previous = self.state.get("certify")
+        if not previous:
+            return "missing", None
+        original = previous.get("passports", {})
+        basis = self.certification_basis(original)
+        reports = (vi, self.report_hash("verify"), self.report_hash("certify"))
+        revisions = previous.get("code_revisions", [])
+
+        def matches(files):
+            return key(*reports, files, revisions) == previous["inputs"]
+
+        if matches(basis):
+            return previous["verdict"], None
+        # Before passport type detection, these files entered the certificate as raw bytes.
+        # Try the exact pre-stamp bytes, then the passport committed with the original receipt.
+        candidates = {p: semantic for p, (semantic, stamped) in self.passports.items()
+                      if stamped and p not in original}
+        if candidates:
+            if matches(basis | candidates):
+                return previous["verdict"], None
+            state_path = self.state_file.relative_to(self.root).as_posix()
+            for hashes in self.historical_passports(candidates, state_path, previous["inputs"]):
+                if matches(basis | hashes):
+                    return previous["verdict"], None
+            return "stale", ("Cannot reproduce the original certificate from its reports, normative files "
+                             f"and legacy passport bytes ({', '.join(sorted(candidates))}). "
+                             "Inspect the changes and repeat gate certify and record certify.")
+        return "stale", "Certification inputs changed. Inspect the reports and normative files, then repeat certification."
 
     def may_skip_code(self):
         if self.route != "spec-only" or any(files(child(self.specs, "03-codemap"))):
@@ -871,9 +942,10 @@ class Workflow:
             return False
         if git_output(self.root, "diff", "--name-only", base, "--", relative).strip():
             return False
-        extra = git_output(self.root, "ls-files", "--others", "--exclude-standard", "-z", "--", relative).split(b"\0")
-        return all(os.fsdecode(n) in {relative + "/.mspx.lock", relative + "/.mspx-archive.json"}
-                   for n in extra if n)
+        extra = git_output(self.root, "ls-files", "--others", "--exclude-standard", "-z", "--", relative)
+        local = {relative + "/.mspx.lock", relative + "/.mspx-archive.json"}
+        return all(path in local or path.startswith(relative + "/.work/")
+                   for path in os.fsdecode(extra).split("\0") if path)
 
     def effective_status(self, checks):
         if not self.has_change or not self.lifecycle:
@@ -942,18 +1014,17 @@ class Workflow:
             elif self.route == "implementation" and not all(self.checkboxes):
                 step = "apply"
             else:
-                vi = self.verify_input()
+                vi = self.verify_input(receipts)
                 checks["verify"] = self.result("verify", key(vi, self.report_hash("verify")))
-                previous = self.state.get("certify", {})
-                checks["certify"] = self.result("certify", key(vi, self.report_hash("verify"), self.report_hash("certify"),
-                                                              self.certification_basis(previous.get("passports")),
-                                                              previous.get("code_revisions", [])))
+                checks["certify"], certification_reason = self.certification_result(vi)
                 if checks["verify"] not in ("pass", "na"):
                     step = "verify"
                 elif checks["certify"] == "pass" and self.lifecycle == "Реализовано":
                     step = "release-complete"
                 else:
                     step = "certify"
+                    if certification_reason:
+                        reason = certification_reason
         ticket = self.state.get("review_ticket")
         attempt = ({"state": "in-progress" if ticket == self.review_input else "stale",
                     "started_at": self.state.get("review_started_at"), "inputs": ticket}
@@ -1066,7 +1137,7 @@ class Workflow:
         self.set_lifecycle("Реализовано" if verdict == "pass" else "Применено, не сертифицировано")
         self.stamp("certify", key(vi, self.report_hash("verify"), self.report_hash("certify"), self.certification_basis(), revisions),
                    verdict, layers=layers, code_revisions=revisions,
-                   passports={p: h for p, h in self.master_files.items() if is_passport(p)})
+                   passports={p: self.master_files[p] for p in self.passports})
         del self.state["certify_ticket"]
 
     def validate(self, script, args):
@@ -1154,7 +1225,7 @@ class Workflow:
             ensure(ticket and ticket["subject"] == self.sync_subject(), "Missing sync gate or changed sync inputs")
             sha, before, targets = self.receipt(ticket)
             self.set_lifecycle("Применено, не сертифицировано")
-            passports = {p: passport_stamp(child(self.specs, *Path(p).parts))[0] for p in targets if is_passport(p)}
+            passports = {p: self.passports[p][0] for p in targets if p in self.passports}
             self.stamp(event, key(self.sync_subject(), self.sync_evidence()), release=self.branch["owner"],
                        baseline_sha=sha, before=before, targets=targets, checks=ticket["checks"],
                        audit=self.sync_evidence(), passports=passports)

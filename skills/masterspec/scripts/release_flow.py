@@ -53,6 +53,42 @@ def validate_id(value):
     return value
 
 
+def release_branches(release):
+    return ("release/" + release, "release-" + release)
+
+
+def release_refs(root):
+    """Local branches and fetched remote branches, excluding tags and feature refs."""
+    remotes = os.fsdecode(git(root, "remote").stdout).splitlines()
+    namespaces = ["refs/heads/"] + [f"refs/remotes/{remote}/" for remote in remotes]
+    patterns = [prefix + pattern for prefix in namespaces for pattern in ("release/*", "release-*")]
+    refs = os.fsdecode(git(root, "for-each-ref", "--format=%(refname)", *patterns).stdout).splitlines()
+    return {ref: match[1] for ref in refs
+            if (match := re.search(r"/(release[/-][a-z0-9][a-z0-9._-]{0,99})$", ref))}
+
+
+def first_release_branch(release, current, refs):
+    options = release_branches(release)
+    if current in options:
+        return current
+    names = set(refs.values())
+    matching = names.intersection(options)
+    if len(matching) == 1:
+        return matching.pop()
+    separators = {name[len("release")] for name in names}
+    require(len(separators) <= 1,
+            f"Both release branch conventions exist; specify --branch {options[0]} or {options[1]}")
+    return "release" + next(iter(separators), "/") + release
+
+
+def branch_mismatch(current, data):
+    if current != data["branch"] and current in release_branches(data["release"]):
+        return (f"Release branch mismatch: checked out {current}, but {REGISTRY} names {data['branch']}. "
+                f"Verify the release history; if {current} is the integration branch, correct only the "
+                "registry branch and preserve base_commit.")
+    return ""
+
+
 def registry(root):
     path = kernel().child(root, "openspec", ".mspx-release.json")
     if not path.is_file():
@@ -60,7 +96,7 @@ def registry(root):
     value = json.loads(path.read_bytes())
     require(isinstance(value, dict) and value.get("version") == 1, "Invalid release registry version")
     validate_id(value.get("release"))
-    require(value.get("branch") == "release/" + value["release"], "Invalid release branch in registry")
+    require(value.get("branch") in release_branches(value["release"]), "Invalid release branch in registry")
     require(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value.get("base_commit", "")),
             "Invalid base commit in release registry")
     previous = value.get("previous_release")
@@ -97,8 +133,21 @@ def wrong_owners(items, data):
 def dirty(root, *paths):
     raw = git(root, "status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all",
               "--", *paths).stdout
-    return [os.fsdecode(row[3:]) for row in raw.split(b"\0") if row
-            and row[3:].split(b"/")[-1] not in {b".mspx.lock", b".mspx-sync.lock"}]
+    if not raw:
+        return []
+    # Porcelain paths are repository-relative even when the project lives in a subdirectory.
+    changes = git(root, "rev-parse", "--show-prefix").stdout.rstrip(b"\r\n") + b"openspec/changes/"
+    edited = []
+    for row in raw.rstrip(b"\0").split(b"\0"):
+        path = row[3:]
+        if path.rsplit(b"/", 1)[-1] in {b".mspx.lock", b".mspx-sync.lock"}:
+            continue
+        if row.startswith(b"?? ") and path.startswith(changes):
+            package_path = path[len(changes):].removeprefix(b"archive/")
+            if package_path.partition(b"/")[2].startswith(b".work/"):
+                continue
+        edited.append(os.fsdecode(path))
+    return edited
 
 
 def require_clean(root, *paths):
@@ -212,7 +261,8 @@ def context(root, name, meta):
                 else:
                     ctx["reason"] = "Restore the normative release baseline before the first sync"
     else:
-        ctx["reason"] = f"Use {feature} to plan this feature or {data['branch']} to integrate it"
+        ctx["reason"] = (branch_mismatch(current, data) or
+                         f"Use {feature} to plan this feature or {data['branch']} to integrate it")
     return ctx
 
 
@@ -224,31 +274,37 @@ def archive_module():
     return archiver
 
 
-def start(root, release, source=None):
+def start(root, release, source=None, branch=None):
     validate_id(release)
+    options = release_branches(release)
+    require(branch is None or branch in options, f"--branch must be {options[0]} or {options[1]}")
     work = kernel()
     changes_dir = work.project_directory(root, "changes")
     current = branch_name(root)
     require(current, "Switch to the source branch before starting a release")
-    dest = "release/" + release
     data = registry(root)
     compatibility = work.compatibility.preflight(work, root)
     git_dir = Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir").stdout).strip())
     intent = work.child(git_dir, "mspx-start-pending.json")
     if intent.exists():
         pending = json.loads(intent.read_bytes())
-        require(pending["root"] == str(root) and pending["data"]["branch"] == dest,
+        dest = pending["data"]["branch"]
+        require(pending["root"] == str(root) and pending["data"]["release"] == release and
+                dest in options and (branch is None or branch == dest),
                 "Finish the pending release start before starting another")
         sha = git(root, "rev-parse", "HEAD").stdout.decode().strip()
         require(current in (pending["source"], dest) and sha == pending["data"]["base_commit"],
                 "Restore the branch and revision of the interrupted release start")
-        if current == pending["source"]:
+        if current != dest:
             git(root, "switch", "-c", dest)
         data = pending["data"]
         work.write_json(work.child(root, "openspec", ".mspx-release.json"), data)
         intent.unlink()
         current = dest
-    if current == dest and data and data["release"] == release:
+    if data and data["release"] == release:
+        dest = data["branch"]
+        require(current == dest and (branch is None or branch == dest),
+                branch_mismatch(current, data) or f"Resume this release on its registered branch {dest}")
         previous = data["inherited"]
     else:
         if source is not None:
@@ -256,9 +312,12 @@ def start(root, release, source=None):
         require_clean(root, "openspec")
         head = git(root, "rev-parse", "--verify", "HEAD").stdout.decode().strip()
         members = changes(root)
+        refs = release_refs(root)
         previous = []
         if data:
-            require(current == data["branch"], "Start the successor from the preserved previous release branch")
+            require(current == data["branch"], branch_mismatch(current, data) or
+                    "Start the successor from the preserved previous release branch")
+            dest = branch or data["branch"].removesuffix(data["release"]) + release
             require_tracked(root, REGISTRY)
             check_rollover(root, data)
             require(not wrong_owners(members, data), "Previous branch contains foreign or unowned v4 packages")
@@ -275,24 +334,24 @@ def start(root, release, source=None):
         else:
             require(not members, "Resolve pre-release v4 packages before selecting an initial release")
             prefix = os.fsdecode(git(root, "rev-parse", "--show-prefix").stdout).rstrip("\r\n")
-            refs = git(root, "for-each-ref", "--format=%(refname)", "refs/heads/release/",
-                       "refs/remotes/*/release/").stdout.splitlines()
             for ref in refs:
-                recorded = git(root, "cat-file", "-e", os.fsdecode(ref) + ":" + prefix + REGISTRY,
-                               allow_failure=True)
-                require(recorded.returncode != 0, "An existing release is registered. Switch to it to start its successor")
+                recorded = git(root, "cat-file", "-e", ref + ":" + prefix + REGISTRY, allow_failure=True)
+                require(recorded.returncode != 0, f"An existing release is registered at {ref}. "
+                        "Switch to it to start its successor")
+            dest = branch or first_release_branch(release, current, refs)
+        occupied = sorted(ref for ref, name in refs.items() if name in options)
+        require(current == dest or not occupied, f"Release branch already exists: {', '.join(occupied)}. "
+                "For a first release, check out the intended branch before starting it.")
         data = dict(version=1, release=release, branch=dest, previous_release=data["release"] if data else None,
                     base_commit=head, inherited=previous, plan=None)
-        require(current != dest, "Switch to the source branch to create the new release")
-        require(git(root, "show-ref", "--verify", "--quiet", "refs/heads/" + dest,
-                    allow_failure=True).returncode == 1, f"Release branch already exists: {dest}")
         work.write_json(intent, dict(root=str(root), source=current, data=data))
-        try:
-            git(root, "switch", "-c", dest)
-        except ValueError:
-            if branch_name(root) == current:
-                intent.unlink()
-            raise
+        if current != dest:
+            try:
+                git(root, "switch", "-c", dest)
+            except ValueError:
+                if branch_name(root) == current:
+                    intent.unlink()
+                raise
         work.write_json(work.child(root, "openspec", ".mspx-release.json"), data)
         intent.unlink()
     archived = []
@@ -337,14 +396,16 @@ def package_targets(root, name):
     require(declared, f"No declared targets for {name}")
     # possible_targets also includes shared bookkeeping files. Only explicit
     # business targets and their sidecars require an integration decision.
-    flow.master_files = {}
     return declared | (flow.possible_targets(declared) - {"00-masterspec-index.md"})
 
 
 def plan_release(root, order, dependencies, resolutions):
     work = kernel()
     data = registry(root)
-    require(data and branch_name(root) == data["branch"], "Build the sync plan on the release branch")
+    require(data, "Build the sync plan on the release branch")
+    current = branch_name(root)
+    require(current == data["branch"], branch_mismatch(current, data) or
+            f"Build the sync plan on the release branch {data['branch']} (current: {current})")
     items = changes(root)
     require(not wrong_owners(items, data), "Archive inherited packages and reconcile foreign owners before planning")
     require(order and len(order) == len(set(order)) and set(order) == set(items),
@@ -428,6 +489,7 @@ def main(argv=None):
     start_cmd = commands.add_parser("start")
     start_cmd.add_argument("release")
     start_cmd.add_argument("--from", dest="source")
+    start_cmd.add_argument("--branch", help="release/<id> or release-<id> for this release")
     commands.add_parser("feature").add_argument("name")
     p = commands.add_parser("plan")
     p.add_argument("--order", nargs="+", required=True)
@@ -454,7 +516,7 @@ def main(argv=None):
                 if args.command == "migrate-sidecar":
                     result = kernel().compatibility.migrate_sidecar(kernel(), root, args.companion, args.apply)
                 elif args.command == "start":
-                    result = start(root, args.release, args.source)
+                    result = start(root, args.release, args.source, args.branch)
                 elif args.command == "feature":
                     result = feature(root, args.name)
                 else:

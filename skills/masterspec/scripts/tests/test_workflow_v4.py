@@ -428,13 +428,12 @@ class WorkflowTest(unittest.TestCase):
             self.assertTrue(any((self.changes/"archive").glob("*-"+name)))
             self.assertIn("Реализовано", self.git("show", f"release/one:openspec/changes/{name}/change.md"))
 
-    def test_stamp_allows_only_certificate_metadata_of_a_declared_passport(self):
+    def publish_passport(self, name):
         self.staged()
-        name = "01-requirements/01-system/as-demo.md"
         target = self.specs / name
         canon = self.change / "change.md"
         content = canon.read_text(encoding="utf-8").replace(TARGET, name)
-        self.write(canon, content.replace("| function | fn-send |", "| passport-as | as-demo |"))
+        self.write(canon, content.replace("| function | fn-send |", f"| passport-as | {target.stem} |"))
         self.planned()
         self.integrate()
         self.cli("gate", "sync")
@@ -447,6 +446,11 @@ class WorkflowTest(unittest.TestCase):
         self.commit("sync passport")
         self.verified()
         self.certified()
+
+    def test_stamp_allows_only_certificate_metadata_of_a_declared_passport(self):
+        name = "01-requirements/01-system/as-demo.md"
+        target = self.specs / name
+        self.publish_passport(name)
         stamped = target.read_text(encoding="utf-8").replace("slug: as-demo", 'slug: as-demo\nmeta_model_version: "3.0"\nupdated: 2026-11-28')
         self.write(target, stamped)
         self.commit("stamp certified release")
@@ -455,6 +459,103 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.cli("status")["next"], "inspect-sync")
         self.write(target, stamped.replace("Sent", "Different meaning"))
         self.assertEqual(self.cli("status")["next"], "inspect-sync")
+
+    def alternate_passport(self, *, prestamped=False, with_neighbors=False):
+        self.fixture(open_release=False)
+        name = "01-requirements/01-system/asn-factory.md"
+        target = self.specs / name
+        original = target.with_name("as-demo.md")
+        content = original.read_text(encoding="utf-8").replace("as-demo", "asn-factory")
+        original.unlink()
+        if prestamped:
+            content = content.replace("slug:", 'updated: 2026-10-01\nmeta_model_version: "3.0"\nslug:')
+        self.write(target, content)
+        if with_neighbors:
+            self.write(target.with_name("as-other.md"), content.replace("passport-as", "decision-record")
+                       .replace("asn-factory", "as-other"))
+            self.write(target.parent / "notes" / "as-nested.md", content.replace("asn-factory", "as-nested"))
+        self.commit("use the factory passport identifier")
+        flow.release.start(self.root, "one")
+        self.commit("release")
+        flow.release.feature(self.root, "send")
+        return name, target
+
+    def test_alternate_passport_stamp_survives_rollover_and_neighbors_remain_normative(self):
+        name, target = self.alternate_passport(with_neighbors=True)
+        self.publish_passport(name)
+        engine = flow.Workflow(self.root, "send")
+        engine.status()
+        self.assertIn(name, engine.possible_targets(set()))
+        self.assertEqual(set(engine.state["sync"]["passports"]), {name})
+        self.assertEqual(set(engine.state["certify"]["passports"]), {name})
+        unstamped = target.read_text(encoding="utf-8")
+        stamped = unstamped.replace("slug:", 'updated: 2026-11-28\nmeta_model_version: "3.0"\nslug:')
+        self.write(target, stamped)
+        self.commit("stamp factory")
+        self.assertEqual(self.cli("status")["next"], "release-complete")
+        for invalid in (stamped.replace("3.0", "8.0"), stamped.replace("2026-11-28", '"2026-02-31"'),
+                        stamped.replace("Sent", "Revised"),
+                        stamped.replace("passport-as", "decision")):
+            self.write(target, invalid)
+            self.assertEqual(self.cli("status")["next"], "inspect-sync")
+        self.write(target, stamped)
+        self.assertEqual(engine.possible_targets(set()), {"00-masterspec-index.md", name})
+        for neighbor in (target.with_name("as-other.md"), target.parent / "notes" / "as-nested.md"):
+            original = neighbor.read_text(encoding="utf-8")
+            self.write(neighbor, original.replace("slug:", 'updated: 2026-11-28\nmeta_model_version: "3.0"\nslug:'))
+            self.assertEqual(self.cli("status")["checks"]["certify"], "stale")
+            self.write(neighbor, original)
+        flow.release.start(self.root, "two")
+        self.assertTrue(any((self.changes / "archive").glob("*-send")))
+
+    def test_older_raw_only_passport_receipts_verify_before_and_after_a_new_stamp(self):
+        name, target = self.alternate_passport(prestamped=True)
+        self.publish_passport(name)
+        engine = flow.Workflow(self.root, "send")
+        engine.status()
+        # Recreate the persisted v4 receipts from an already stamped asn-* factory.
+        engine.state["sync"]["passports"] = {}
+        cert = engine.state["certify"]
+        cert["passports"] = {}
+        cert["inputs"] = flow.key(engine.verify_input(), engine.report_hash("verify"),
+                                  engine.report_hash("certify"), engine.master_files, cert["code_revisions"])
+        flow.write_json(engine.state_file, engine.state)
+        self.commit("original raw-only certificate")
+        self.assertEqual(self.cli("status")["next"], "release-complete")
+        stamped = target.read_text(encoding="utf-8").replace("2026-10-01", "2026-11-28")
+        self.write(target, stamped)
+        self.commit("update factory stamp")
+        self.assertEqual(self.cli("status")["next"], "release-complete")
+        self.write(target, stamped.replace("3.0", "4.0"))
+        self.assertEqual(self.cli("status")["next"], "inspect-sync")
+        self.write(target, stamped.replace("Sent", "Revised"))
+        self.assertEqual(self.cli("status")["next"], "inspect-sync")
+        self.write(target, stamped)
+        self.write(self.specs / TARGET, ORIGINAL.replace("Pending", "Unapproved change"))
+        status = self.cli("status")
+        self.assertEqual(status["checks"]["certify"], "stale")
+        self.assertIn(name, status["reason"])
+
+    def test_passport_types_include_older_factories(self):
+        for kind in (b"passport-as", b"as", b"automated-system"):
+            base = b"---\ntype: " + kind + b"\n---\n# Passport"
+            self.assertEqual(flow.passport_stamp(base), (flow.digest(base), False))
+
+    def test_implicit_passport_in_sync_ticket_cannot_be_changed_or_retyped(self):
+        name, target = self.alternate_passport()
+        self.staged()
+        self.planned()
+        self.integrate()
+        self.cli("gate", "sync")
+        original = target.read_text(encoding="utf-8")
+        old = flow.file_hash(target)
+        for content in (original.replace("slug:", 'updated: 2026-11-28\nmeta_model_version: "3.0"\nslug:'),
+                        original.replace("passport-as", "decision-record")):
+            self.write(target, content)
+            self.write(self.change / "apply-transaction.json", json.dumps({
+                "baseline_sha": self.baseline, "targets": [
+                    {"path": name, "before_sha256": old, "after_sha256": flow.file_hash(target)}]}))
+            self.assertIn("Declare a passport change", self.cli("record", "sync", ok=False)["error"])
 
     def test_new_on_release_branch_points_to_feature_command(self):
         self.git("switch", "release/one")

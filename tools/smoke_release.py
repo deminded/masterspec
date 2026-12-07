@@ -22,7 +22,6 @@ from zipfile import ZipFile
 
 
 FN = "01-requirements/02-functions/fn-credits.md"
-PASSPORT = "01-requirements/01-system/as-billing.md"
 OLD = "AC-01. Return the supplied balance."
 NEW = "AC-01. Return zero for a negative balance and preserve a non-negative balance."
 BASIS = "Smoke fixture owner approves this change and its declared AC-01."
@@ -163,13 +162,15 @@ Display balance for negative credit inputs.
 """
 
 
-def make_corpus(project, route):
+def make_corpus(project, route, passport):
     root = project / "openspec/specs"
-    write(project / ".gitignore", "/openspec/changes/**/.work/\n")
+    if route == "implementation":
+        write(project / ".gitignore", "/openspec/changes/**/.work/\n")
     write(root / "00-masterspec-index.md", f"# Billing\n\n[fn-credits]({FN})\n")
-    write(root / PASSPORT, "---\ntype: automated-system\nslug: as-billing\n---\n# Billing\n")
+    passport_type = "passport-as" if route == "spec-only" else "automated-system"
+    write(root / passport, f"---\ntype: {passport_type}\nslug: as-billing\n---\n# Billing\n")
     write(root / FN, "---\ntype: function\nslug: fn-credits\n"
-          f"provenance:\n- docs:openspec/specs/{PASSPORT}#billing\n"
+          f"provenance:\n- docs:openspec/specs/{passport}#billing\n"
           "- docs:openspec/specs/00-masterspec-index.md#billing\ncriticality: low\n---\n"
           "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
           f"\n## Acceptance\n{OLD}\n")
@@ -193,7 +194,8 @@ class Acceptance(unittest.TestCase):
 
 
 def commit(project, message):
-    run(project, "git", "add", "--all", "--", ".", ":(exclude)**/.mspx.lock", ":(exclude)**/.mspx-sync.lock")
+    run(project, "git", "add", "--all", "--", ".", ":(exclude)**/.mspx.lock", ":(exclude)**/.mspx-sync.lock",
+        ":(exclude)openspec/changes/**/.work/**")
     run(project, "git", "commit", "-qm", message)
     return run(project, "git", "rev-parse", "HEAD").stdout.strip()
 
@@ -276,7 +278,16 @@ def exercise(installed, project, route, openspec):
         actual = json.loads(run(project, PY, init, "--project", project).stdout)
         expect(actual["status"] == status, str(actual))
     run(project, openspec, "schema", "validate", "masterspec-v4")
-    baseline = make_corpus(project, route)
+    if route == "spec-only":
+        passport = "01-requirements/01-system/asn-factory.md"
+        branch_prefix = "release-"
+    else:
+        passport = "01-requirements/01-system/as-billing.md"
+        branch_prefix = "release/"
+    baseline = make_corpus(project, route, passport)
+    if route == "spec-only":
+        run(project, "git", "branch", "release-previous")
+    release_one = branch_prefix + "one"
     name = "bound-credits"
     change = project / "openspec/changes" / name
 
@@ -297,7 +308,7 @@ def exercise(installed, project, route, openspec):
     expect(preflight["compatible"] and not preflight["issues"], str(preflight))
     expect(release("start", "one")["compatibility"] == preflight, "Start must report its preflight")
     commit(project, "Open release one")
-    expect(release("feature", name)["pr_base"] == "release/one", "Incorrect feature PR base")
+    expect(release("feature", name)["pr_base"] == release_one, "Incorrect feature PR base")
     action("new", "--route", route, next_step="proposal")
     status = json.loads(run(project, openspec, "status", "--change", name, "--json").stdout)
     expect(status["schemaName"] == "masterspec-v4", str(status))
@@ -332,7 +343,11 @@ def exercise(installed, project, route, openspec):
     expect(OLD in (project / "openspec/specs" / FN).read_text(encoding="utf-8"),
            "Feature planning changed normative content")
     commit(project, "Prepare feature PR with plan")
-    run(project, "git", "switch", "release/one")
+    if route == "spec-only":
+        scratch = run(project, "git", "ls-files", "--others", "--exclude-standard", "--",
+                      change.relative_to(project) / ".work")
+        expect(scratch.stdout.strip(), "Expected an untracked review snapshot before release planning")
+    run(project, "git", "switch", release_one)
     run(project, "git", "merge", "--no-ff", f"feature/one/{name}", "-m", "Merge fixture feature PR")
     action("status", next_step="release-plan")
     release("plan", "--order", name)
@@ -352,12 +367,14 @@ def exercise(installed, project, route, openspec):
     write(change / "certification-report.md",
           "certification: full\nEVIDENCE: Completed release verification, OE and layout checks.\n")
     action("record", "certify", "--verdict", "pass", next_step="release-complete")
-    replace(project / "openspec/specs" / PASSPORT, "slug: as-billing",
+    replace(project / "openspec/specs" / passport, "slug: as-billing",
             f'slug: as-billing\nmeta_model_version: "3.0"\nupdated: {now().date().isoformat()}')
+    action("status", next_step="release-complete")
     previous_sha = commit(project, "Certify the completed release including verification and code")
     action("gate", "archive", blocked=True)
     expect(change.is_dir(), "Owning release lost its active package")
     moved = release("start", "two")
+    expect(moved["branch"] == branch_prefix + "two", str(moved))
     expect(moved["base_commit"] == previous_sha and len(moved["archived"]) == 1, str(moved))
     archive = Path(moved["archived"][0])
     expect(not change.exists() and (archive / "certification-report.md").is_file(), "Archive incomplete")
@@ -365,7 +382,7 @@ def exercise(installed, project, route, openspec):
     repeat = json.loads(run(project, *archive_cmd).stdout)
     expect(repeat["result"] == "already-archived" and Path(repeat["archive"]) == archive, str(repeat))
     commit(project, "Open successor and retain archived evidence")
-    run(project, "git", "switch", "release/one")
+    run(project, "git", "switch", release_one)
     expect(run(project, "git", "rev-parse", "HEAD").stdout.strip() == previous_sha, "Previous release moved")
     expect((change / "certification-report.md").is_file(), "Previous release lost its active package")
     action("status", next_step="release-complete")

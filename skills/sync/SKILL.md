@@ -19,7 +19,7 @@ allowed-tools:
 
 Мультиартефактный мерж: diff-блоки из `change.md §4` применяются к существующим файлам фабрики, файлы из `new/` копируются в целевые директории по `type:` фронтматтера, `00-masterspec-index.md` обновляется.
 
-`/mspx-sync <name>` публикует один пакет по утверждённому плану в его ветке `release/<release>`. `/mspx-sync <name> certify` запускает §13 после синхронизации всех пакетов и сверки с кодом. Для обеих операций прочитай `python "<kernel>/scripts/workflow.py" --root "<project>" status <name>`. При `next=recover-sync` перейди к разделу «Продолжение». При `next=release-complete` покажи итоговый отчёт и путь к активному пакету. В feature-ветке маршрут заканчивается планом реализации и PR в релизную ветку.
+`/mspx-sync <name>` публикует один пакет по утверждённому плану в ветке, указанной в `openspec/.mspx-release.json`. `/mspx-sync <name> certify` запускает §13 после синхронизации всех пакетов и сверки с кодом. Для обеих операций прочитай `python "<kernel>/scripts/workflow.py" --root "<project>" status <name>`. При `next=recover-sync` перейди к разделу «Продолжение». При `next=release-complete` покажи итоговый отчёт и путь к активному пакету. В feature-ветке маршрут заканчивается планом реализации и PR в релизную ветку.
 
 Корни проекта — `openspec/specs/` и `openspec/changes/`. Ядро установлено в `../masterspec/`. Рабочие файлы lean лежат в `<project>/.work/` или в каталоге change, вне нормативного дерева.
 
