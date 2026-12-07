@@ -43,7 +43,7 @@ python "<skill-dir>/scripts/prepare_workspace.py" project --workspace <workspace
 одинаковый разрешённый scope: `01/02/04`, словарь, индекс и объявленные сайдкары.
 Код, codemap, native specs, changes и рабочие каталоги не копируются.
 
-Поддерживаются `modify-bullet`, `replace-section`, `add-subsection`, ADDED/REMOVED
+Поддерживаются `modify-bullet`, `replace-section`, `add-subsection`, `add-section`, ADDED/REMOVED
 и замены authored-сайдкаров. Сопоставление строгое в указанном разделе; неоднозначный
 якорь, несовпадающий ДО у `modify-bullet`, устаревший snapshot или неподдерживаемый
 `set-frontmatter` дают ошибку. Не ослабляй diff ради прохождения проектора.

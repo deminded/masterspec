@@ -165,14 +165,27 @@ def spec_slice(factory: Path, *, review: bool = False, targets: tuple = (), targ
     return result
 
 
-def section_range(text: str, selector: str, *, glossary: bool = False) -> tuple[int, int, int]:
-    """Return body line bounds and level, ignoring fenced examples and comments."""
+def visible_body_lines(text: str) -> list[str]:
     original, visible = visible_lines(text)
     # Frontmatter is metadata, never the body of a normal diff operation.
     if original and original[0].lstrip("\ufeff") == "---":
         end = next((i for i in range(1, len(original)) if original[i] == "---"), None)
         require(end is not None, "unterminated target frontmatter")
         visible[:end + 1] = [""] * (end + 1)
+    return visible
+
+
+def h2_title(line: str) -> str:
+    match = re.fullmatch(r" {0,3}##[ \t]+(.*)", line)
+    if not match:
+        return ""
+    # ATX headings may end with a space and optional closing hashes.
+    return re.sub(r"(?:^|[ \t]+)#+$", "", match[1].strip())
+
+
+def section_range(text: str, selector: str, *, glossary: bool = False) -> tuple[int, int, int]:
+    """Return body line bounds and level, ignoring fenced examples and comments."""
+    visible = visible_body_lines(text)
     selector = selector.strip()
     if selector.startswith("`") and selector.endswith("`") and selector.count("`") == 2:
         selector = selector[1:-1]
@@ -186,7 +199,7 @@ def section_range(text: str, selector: str, *, glossary: bool = False) -> tuple[
         require(len(positions) == 1, f"section missing or ambiguous: {selector}")
         lower = positions[0] + 1
         upper = next((i for i in range(lower, upper)
-                      if re.match(rf"^#{{1,{level}}}\s", visible[i])), upper)
+                      if re.match(rf"^ {{0,3}}#{{1,{level}}}(?:[ \t]|$)", visible[i])), upper)
     return lower, upper, level
 
 
@@ -217,7 +230,7 @@ def diff_blocks(text: str, *, review: bool = False) -> list[dict[str, str]]:
                           basis=one("Основание"))
             result.append(record)
             continue
-        require(record["operation"] in {"modify-bullet", "replace-section", "add-subsection"},
+        require(record["operation"] in {"modify-bullet", "replace-section", "add-subsection", "add-section"},
                 f"unsupported projection operation: {record['operation']}")
         record["section"] = one("Раздел")
         for label, key in (("ДО:", "before"), ("ПОСЛЕ:", "after")):
@@ -248,9 +261,17 @@ def apply_block(data: bytes, block: dict[str, str]) -> bytes:
     newline = "\r\n" if "\r\n" in text else "\n"
     after = block["after"].splitlines()
     _, after_visible = visible_lines(block["after"])
-    require(not any(re.match(rf"^#{{1,{level}}}\s", line) for line in after_visible),
-            "payload escapes its selected section")
     operation = block["operation"]
+    if operation == "add-section":
+        require(level == 2, "add-section requires an H2 anchor")
+        heading_index = next((i for i, line in enumerate(after) if line.strip()), len(after))
+        title = h2_title(after_visible[heading_index]) if heading_index < len(after) else ""
+        require(bool(title) and after[heading_index].startswith("##"), "add-section must start with an H2 heading")
+        require(all(h2_title(line) != title for line in visible_body_lines(text)), "add-section heading already exists")
+        after = after[heading_index:]
+        after_visible = after_visible[heading_index + 1:]
+    require(not any(re.match(rf"^ {{0,3}}#{{1,{level}}}(?:[ \t]|$)", line) for line in after_visible),
+            "payload escapes its selected section")
     if operation == "modify-bullet":
         before = block["before"].splitlines()
         require(bool(before), "modify-bullet requires nonempty BEFORE")
@@ -269,7 +290,19 @@ def apply_block(data: bytes, block: dict[str, str]) -> bytes:
         prefix = [newline] if start < end and not lines[start].strip() else []
         suffix = [newline] if start < end and not lines[end - 1].strip() else []
         lines[start:end] = prefix + [line + newline for line in after] + suffix
+    elif operation == "add-section":
+        # Insert after all descendants, preserving the file's line ending at EOF.
+        insertion = [line + newline for line in after]
+        if not lines[end - 1].endswith(("\r", "\n")):
+            lines[end - 1] += newline
+            insertion[-1] = after[-1]
+        if lines[end - 1].strip():
+            insertion.insert(0, newline)
+        if end < len(lines):
+            insertion.append(newline)
+        lines[end:end] = insertion
     else:
+        require(operation == "add-subsection", f"unsupported projection operation: {operation}")
         first = next((line for line in after_visible if line.strip()), "")
         require(re.match(rf"^#{{{level + 1}}}\s+\S", first) is not None,
                 "add-subsection must start with a direct child heading")
