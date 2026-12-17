@@ -35,7 +35,7 @@ Read-only по отношению к артефактам: я нахожу ды�
   **Гейт расхождений (если фабрика восстановлена из двух источников).** Есть `recover/_reconciliation.yaml` — прочитай его: неразрешённые `spec-drift`, `declared-not-implemented` и `ambiguous_matches[]` — **блокеры codegen_ready**. Спека, у которой заявленное и фактическое разошлись, к кодогенерации не готова по определению: неизвестно, какую из двух правд кодировать. Свободный текст §7 оси не читают — читается манифест.
 - `layer=change` — полнота каскада: каскад-вниз-к-верификации (правка/подъём → AC), обе стороны контракта, scope-fence (вердикт каждому соседу), правило немого вердикта и немого подъёма. Сверь в обе стороны proposal.md (Why / What Changes / Impact) с §1/§2/§7 канонического change.md. И лишний факт, и потеря затронутого артефакта блокируют cascade_ready. Критерий выхода: **cascade_ready** (нет немых вердиктов и немых подъёмов, нет недоведённого каскад-AC, каждый сосед покрыт вердиктом scope-fence, нет `contract-both-sides: missing`, нет открытых `blockers` по узлам) — симметричен spec_ready/codegen_ready, делает результат change-аудита однозначным для gate. Покрывает ВЕСЬ контракт layer=change (включая обе стороны контракта и блокеры узлов), не только четыре списка-метрики.
 - `context=full` / `context=lean` (дефолт) — при standalone-аудите большого слоя в `lean` проверка декомпозируется по файловому контракту (`../masterspec/references/patterns/context-isolation.md §Lean в других скиллах`): `layer=req|spec` — субагент на ЭЛЕМЕНТ (оси элемента разделами в `verify/<elem>.md`), негатив-ось O5 и O0/O6/O7 — отдельными `verify/_negative.md` / `verify/_spec-o0o6o7.md`; `layer=change` — discovery узлов каскада (отдельный субагент → `verify/_change-nodes.md`, считает каскад ЗАНОВО от change-якорей), затем субагент на каждый узел (`verify/<node>.md` нормированного формата: cascade-AC / contract-both-sides / scope-fence / silent-verdict / silent-raise / blockers). verify-оркестратор сводит частичные `verify/*.md` в `verify-report.md`, сам слой не читает; `.work/<run-id>/` чистится. Для ограниченного контекста.
-- `guardrails=auto|off|<paths>` — внешние корпоративные правила (`patterns/guardrails.md`): `auto` (дефолт) берёт пакеты из `masterspec-config.yaml` фабрики; используй значение `operation: verify` для вычитки и остальные селекторы `applies_to`; применённые правила и конфликты фиксируются в route-run секцией «Guardrails applied».
+- `guardrails=auto|off|<paths>` — внешние корпоративные правила (`patterns/guardrails.md`): `auto` (дефолт) берёт пакеты из `masterspec-config.yaml` фабрики; используй значение `operation: verify` для вычитки и остальные селекторы `applies_to`; применённые правила и конфликты фиксируются секцией «Guardrails applied» в `verify-report.md` для `layer=change`, в route-run для остальных слоёв.
 
 ## Метод
 
@@ -116,6 +116,15 @@ jsonschema и его зависимости. Отсутствующая зави
    До LLM-осей запустить `python "<kernel>/scripts/check-change-scope.py" "<change-dir>" --factory "<specs-root>"`.
    Ошибка — blocker и `cascade_ready: no`. Нет Python — явная ручная сверка тех же множеств
    §2/§4/§5/new и путей; не записывать её как машинный PASS.
+   Выполни `python "<kernel>/scripts/workflow.py" --root "<project>" coverage <name>` на тех же входах.
+   Любая ошибка блокирует PASS. Включи пропуски в находки и укажи `cascade_ready: no`.
+   Самостоятельно проверь все изменённые условия, в том числе не распознанные программой.
+   Сверь по каждому исходу входные данные, границу наблюдения и ожидаемый результат
+   со связанным шагом в `after`. Для отказа проверь строку FLT и её владельца.
+   Одинаковый HTTP-статус разных проверок недостаточен. Проверь основания `editorial`,
+   `removed` и исключения соседей. Долг по обязательному новому исходу блокирует PASS.
+   См. `../masterspec/references/norm-coverage.md`. Сохраняй маршрут неизменным с момента
+   `begin review`. Исправление возвращай в propose или import с повторной вычиткой.
    Отдельно проверить смысл `change.md`, `new/`, route-run и итогового ответа: предложения
    редактировать исходники, классы, методы, миграции или исполняемые тесты запрещены даже
    без записи в кодовые файлы. Архитектура, API и схемы `02-` допустимы.

@@ -1,0 +1,161 @@
+"""Exercise route and code coverage at the same PASS gates used by the skills."""
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+
+
+spec = importlib.util.spec_from_file_location("route_fixture", Path(__file__).with_name("test_workflow_v4.py"))
+fixtures = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixtures)
+ALG = "02-specifications/03-algorithms/alg-request-validation.md"
+TC = "02-specifications/08-test-cases/tc-int-request-validation.md"
+STEP = """1. **Действие:** Запросите список. <!-- step:bad-size -->
+   **Тестовые данные:** заголовок page_size=150
+   **Ожидаемый результат:** обработчик отвечает 403.
+"""
+
+
+class CoverageGateTests(unittest.TestCase):
+    def setUp(self):
+        self.c = fixtures.WorkflowTest()
+        self.addCleanup(self.c.doCleanups)
+        self.c.fixture(open_release=False)
+        self.c.write(self.c.specs / TC, "## Шаги выполнения\n" + STEP)
+        self.c.commit("Existing test case")
+        fixtures.flow.release.start(self.c.root, "one")
+        self.c.commit("Open first release")
+        fixtures.flow.release.feature(self.c.root, "send")
+        self.c.staged()
+
+    def test_missing_audit_blocks_pass_not_failure(self):
+        c = self.c
+        self.assertEqual(c.cli("coverage", ok=False)["route_run"]["state"], "missing")
+        c.cli("begin", "review")
+        c.write_review()
+        self.assertIn("Missing route-run", c.cli("record", "review", ok=False)["error"])
+        c.write_review("no")
+        self.assertEqual(c.cli("record", "review", "--verdict", "fail")["checks"]["review"], "fail")
+        approved = c.approved()
+        self.assertEqual(approved["route_run"]["state"], "current")
+        self.assertEqual(c.cli("status")["checks"]["approval"], "pass")
+
+    def test_same_slug_changed_behavior_and_replaced_audit_invalidate_approval(self):
+        c = self.c
+        approved = c.approved()
+        draft = c.change / "change.md"
+        c.write(draft, draft.read_text(encoding="utf-8").replace("\nSent\n", "\nQueued\n"))
+        stale = c.cli("status")
+        self.assertNotEqual(stale["route_run"]["input"], approved["route_run"]["input"])
+        self.assertEqual(stale["route_run"]["state"], "stale")
+        c.cli("begin", "review")
+        c.write_review()
+        self.assertIn("expected route_input", c.cli("record", "review", ok=False)["error"])
+        current = c.approved()
+        route = c.change / current["route_run"]["file"]
+        self.assertTrue(route.name.endswith("-2.md"))
+        c.write(route, route.read_text(encoding="utf-8") + "\n## Scope-fence\nNew assessment\n")
+        checks = c.cli("status")["checks"]
+        self.assertEqual((checks["review"], checks["approval"]), ("stale", "stale"))
+        c.cli("record", "approve", "--basis", "old audit", ok=False)
+
+    def test_duplicate_unexpected_missing_and_numeric_collision(self):
+        c = self.c
+        first = c.write_route()
+        second = c.write_route("fn-bad", "fn-bad")
+        result = c.cli("coverage", ok=False)
+        self.assertEqual(result["route_run"]["file"], second.name)
+        self.assertIn("Missing: ['fn-send'], extra: ['fn-bad'], duplicates: ['fn-bad']", result["errors"][0])
+        last = first.with_name(first.stem + "-10.md")
+        c.write(last, first.read_text(encoding="utf-8"))
+        self.assertEqual(c.cli("coverage")["route_run"]["file"], last.name)
+        c.cli("begin", "review")
+        c.write_review()
+        c.write(last, last.read_text(encoding="utf-8").replace("flow: change", "flow: generation"))
+        self.assertIn("Inputs changed", c.cli("record", "review", ok=False)["error"])
+        self.assertEqual(c.cli("coverage", ok=False)["route_run"]["state"], "stale")
+
+    def test_replay_changed_rule_without_case_then_repair_in_projected_layer(self):
+        c = self.c
+        c.write(c.specs / ALG, "---\ntype: algorithm\nslug: alg-request-validation\n---\n"
+                "## Правила\n7. Размер страницы не меньше 1.\n")
+        c.write(c.specs / TC, "---\ntype: test-integration\nslug: tc-int-request-validation\n---\n"
+                "## Проверяет\n-> alg-request-validation\n## Шаги выполнения\n"
+                "1. **Действие:** Отправьте невалидное тело JSON.\n")
+        draft = c.change / "change.md"
+        change = (draft.read_text(encoding="utf-8").replace(fixtures.TARGET, ALG)
+                  .replace("function | fn-send", "algorithm | alg-request-validation")
+                  .replace("## Delivery", "## Правила")
+                  .replace("\nSent\n", "\n7. Размер страницы от 1 до 100, иначе отказ 403.\n"))
+        c.write(draft, change)
+        c.write_route("alg-request-validation")
+        c.cli("begin", "review")
+        c.write_review()
+        error = c.cli("record", "review", ok=False)["error"]
+        self.assertIn("alg-request-validation#rule-7", error)
+        self.assertIn("tc-int-request-validation: missing Scope-fence", error)
+        case_delta = (f"### 4.2. case\n**Файл**: `{TC}`\n**Раздел**: `## Шаги выполнения`\n"
+                      f"**Тип правки**: replace-section\nПОСЛЕ:\n```\n{STEP}```\n")
+        c.write(draft, change.replace("### 2.2.", f"| 2 | test-integration | tc-int-request-validation | "
+                                     f"`{TC}` | Отказ |\n### 2.2.").replace("## 5.", case_delta + "## 5."))
+        self.assertIn("1 rows vs 2 slugs", " ".join(c.cli("coverage", ok=False)["errors"]))
+        route = c.write_route("alg-request-validation", "tc-int-request-validation")
+        c.write(route, route.read_text(encoding="utf-8") + """
+## Покрытие норм
+| Пункт | Шаг | Вход и ожидаемый результат или обоснование |
+|---|---|---|
+| alg-request-validation#rule-7 | tc-int-request-validation#bad-size | page_size=150 → 403 |
+""")
+        self.assertEqual(c.cli("coverage")["clauses"], ["alg-request-validation#rule-7"])
+        c.cli("begin", "review")
+        c.write_review()
+        self.assertEqual(c.cli("record", "review")["next"], "approval")
+        self.assertNotIn("step:bad-size", (c.specs / TC).read_text(encoding="utf-8"))
+
+    def test_go_links_are_required_on_verify_and_bound_to_the_published_step(self):
+        c = self.c
+        c.planned()
+        # A metadata rewrite after planning cannot silently turn off test checks.
+        meta = c.change / ".openspec.yaml"
+        data = fixtures.flow.yaml.safe_load(meta.read_text(encoding="utf-8"))
+        pinned = data.pop("mspx_test_bases")
+        c.write(meta, fixtures.flow.yaml.safe_dump(data))
+        self.assertEqual(c.cli("status")["test_bases"], pinned)
+        c.integrate()
+        c.publish()
+        source = c.root / "page_test.go"
+        test = 'func TestPageSize(t *testing.T) { t.Log("page_size") }\n'
+        c.write(source, 'package page\nimport "testing"\n' + test)
+        c.commit("Add an unlinked behavior test")
+        ticket = c.cli("begin", "verify")["report_inputs"]["verify"]
+        c.write_verification(ticket, "PASS", "Tested invalid page size")
+        self.assertIn("TestPageSize", c.cli("record", "verify", ok=False)["error"])
+        c.write(source, 'package page\nimport "testing"\n// mspx:tc tc-int-request-validation#bad-size\n' + test)
+        c.commit("Link the test to the exact published step")
+        self.assertEqual(c.verified("pass")["next"], "certify")
+        c.write(c.specs / TC, "## Шаги выполнения\n" + STEP.replace("bad-size", "different"))
+        self.assertEqual(c.cli("status")["checks"]["verify"], "stale")
+
+    def test_existing_format_two_approval_survives_until_reopened(self):
+        c = self.c
+        c.approved()
+        engine = fixtures.flow.Workflow(c.root, c.change.name)
+        engine.load()
+        engine.state["review_format"] = 2
+        engine.inputs()
+        historical = fixtures.flow.key(engine.review_input, engine.report_hash("review"))
+        engine.state["approve"]["inputs"] = engine.state["review"]["inputs"] = historical
+        c.write(engine.state_file, json.dumps(engine.state))
+        for route in c.change.glob("route-run-*.md"):
+            route.unlink()
+        self.assertEqual(c.cli("status")["route_run"]["state"], "legacy")
+        self.assertEqual(c.cli("status")["checks"]["approval"], "pass")
+        # A pre-upgrade PASS still awaiting consent is the original regression.
+        del engine.state["approve"]
+        c.write(engine.state_file, json.dumps(engine.state))
+        c.set_status("На согласовании")
+        self.assertEqual(c.cli("status")["next"], "review")
+        c.cli("record", "approve", "--basis", "old audit without a route", ok=False)
+        c.cli("begin", "review")
+        c.write_review()
+        self.assertIn("Missing route-run", c.cli("record", "review", ok=False)["error"])

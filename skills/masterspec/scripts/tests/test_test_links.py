@@ -1,0 +1,158 @@
+"""Use real Git history to check release, submodule and external test diffs."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+import test_links
+sys.path.pop(0)
+
+
+CASE = """# Validation
+## Шаги выполнения
+1. **Действие:** Запросите список. <!-- step:invalid-size -->
+   **Тестовые данные:** page_size=150
+   **Ожидаемый результат:** HTTP 403
+"""
+LINK = "// mspx:tc tc-int-validation#invalid-size\n"
+LEGACY = 'func TestLegacy(t *testing.T) { t.Log("before") }\n'
+TEST = '''func TestPage(t *testing.T) {
+    // } and func TestFake(t *testing.T) {}
+    t.Log(`}`, '{', "}", "quoted \\" brace }") /* { */
+    t.Run("reject", func(t *testing.T) { checkSize(t, 150) })
+}
+'''
+
+
+class TestLinks(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name).resolve() / "parent"
+        self.project = self.repo / "tenant"
+        self.case = self.project / "openspec/specs/02-specifications/08-test-cases/tc-int-validation.md"
+        self.case.parent.mkdir(parents=True)
+        self.case.write_text(CASE, encoding="utf-8")
+        self.source = self.repo / "page size_test.go"
+        self.source.write_text(LEGACY)
+        self.git(self.repo, "init", "-q")
+        self.fork = self.commit(self.repo)
+        self.bases = test_links.capture_bases(self.project, [".."], self.fork)
+
+    @staticmethod
+    def git(root, *args):
+        return subprocess.check_output(["git", "-C", str(root), "-c", "user.name=Tester",
+                                        "-c", "user.email=test@example.invalid", *args],
+                                       stderr=subprocess.DEVNULL, text=True).strip()
+
+    def commit(self, root):
+        self.git(root, "add", "-A")
+        self.git(root, "commit", "-qm", "test change")
+        return self.git(root, "rev-parse", "HEAD")
+
+    def check(self, bases=None, **options):
+        bases = self.bases if bases is None else bases
+        return "\n".join(test_links.check(self.project, list(bases), bases, **options))
+
+    def test_only_changed_tests_and_subtests_including_later_commits(self):
+        self.source.write_text(LEGACY + TEST)
+        self.assertIn("commit test changes", self.check())
+        self.commit(self.repo)
+        (self.repo / "note").write_text("no tests in this commit")
+        self.commit(self.repo)
+        errors = self.check()
+        self.assertIn("TestPage: missing", errors)
+        self.assertNotIn("TestLegacy", errors)
+        self.assertNotIn("TestFake", errors)
+        baseline = {"..": self.git(self.repo, "rev-parse", "HEAD")}
+        self.source.write_text(LEGACY + TEST.replace("150", "101"))
+        self.commit(self.repo)
+        self.assertIn("TestPage: missing", self.check(baseline))
+
+    def test_links_resolve_only_to_published_actions(self):
+        self.source.write_text(LEGACY + LINK + TEST)
+        self.commit(self.repo)
+        self.assertEqual(self.check(), "")
+        self.case.write_text(CASE.replace("invalid-size", "other"), encoding="utf-8")
+        self.assertIn("invalid-size", self.check())
+        self.case.unlink()
+        self.assertIn("missing test case", self.check())
+        self.source.write_text(LEGACY + LINK.replace("#invalid-size", "") + TEST)
+        self.commit(self.repo)
+        self.assertIn("expected tc-int", self.check())
+
+    def test_suite_methods_are_compared_per_receiver(self):
+        self.source.write_text("func (s *HeaderSuite) TestInvalidPage() {}\n"
+                               + LINK + "func (s *BodySuite) TestInvalidPage() {}\n")
+        self.commit(self.repo)
+        errors = self.check()
+        self.assertIn("HeaderSuite.TestInvalidPage: missing", errors)
+        self.assertNotIn("BodySuite.TestInvalidPage", errors)
+
+    def test_unit_only_requires_reason_and_marker_is_scoped_to_its_function(self):
+        for reason, blocked in [("", True), ("TODO later", True), ("Checks mock cleanup", False)]:
+            self.source.write_text("// mspx:unit-only " + reason + "\n" + TEST + LEGACY)
+            self.commit(self.repo)
+            self.assertEqual("requires a specific reason" in self.check(), blocked)
+        self.source.write_text(LINK + LEGACY + TEST)
+        self.commit(self.repo)
+        self.assertIn("TestPage: missing", self.check())
+
+    def test_empty_external_repo_and_opt_in_markers(self):
+        external = self.repo.parent / "other"
+        external.mkdir()
+        self.git(external, "init", "-q")
+        bases = test_links.capture_bases(self.project, ["../../other"], self.fork)
+        (external / "main.txt").write_text("pending")
+        self.assertEqual(self.check(bases), "")
+        (external / "PageTests.kt").write_text(LINK.replace("invalid-size", "unknown"))
+        self.commit(external)
+        self.assertEqual(test_links.capture_bases(self.project, list(bases), self.fork, bases), bases)
+        self.assertIn("unknown", self.check(bases))
+
+    def test_cli_uses_workflow_roots_and_emits_reverse_index(self):
+        change = self.project / "openspec/changes/size"
+        change.mkdir(parents=True)
+        metadata = change / ".openspec.yaml"
+        metadata.write_text(json.dumps({"schema": "masterspec-v4", "mspx_code_roots": [".."],
+                                        "mspx_test_bases": self.bases}))
+        self.source.write_text(LEGACY + LINK + TEST)
+        (self.repo / "Validation.kt").write_text("package test\n" + LINK)
+        self.commit(self.repo)
+        cmd = [sys.executable, "-X", "utf8", str(SCRIPTS / "test_links.py"), "--root", str(self.project), "size"]
+        report = json.loads(subprocess.check_output(cmd))
+        self.assertEqual(report["tests_by_step"], {
+            "tc-int-validation#invalid-size": ["../Validation.kt:2", "../page size_test.go::TestPage"]})
+        metadata.write_text("schema: legacy\n")
+        result = subprocess.run(cmd, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("MasterSpec 4", json.loads(result.stdout)["errors"][0])
+
+    def test_selected_or_implicit_gitlink_diff_uses_release_pin(self):
+        service = self.repo / "service"
+        service.mkdir()
+        self.git(service, "init", "-q")
+        (service / "page_test.go").write_text(LEGACY)
+        pin = self.commit(service)
+        fork = self.commit(self.repo)
+        (service / "page_test.go").write_text(LEGACY + TEST)
+        self.commit(service)
+        self.git(self.repo, "add", "service")
+        self.assertIn("commit the submodule pin", self.check({"..": fork}))
+        self.commit(self.repo)
+        bases = test_links.capture_bases(self.project, ["..", "../service"], fork)
+        self.assertEqual(bases["../service"], pin)
+        self.assertEqual(self.check(bases).count("TestPage: missing"), 1)
+        self.assertIn("TestPage: missing", self.check({"..": fork}))
+        service.rename(self.repo.parent / "parked")
+        warnings = []
+        self.assertEqual(self.check({"..": fork}, warnings=warnings), "")
+        self.assertIn("tests not checked", warnings[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -30,6 +30,7 @@ class ReportBindingTests(unittest.TestCase):
         result = json.loads(subprocess.check_output(projection, encoding="utf-8"))
         for tree in ("baseline", "after"):
             self.assertFalse((Path(result[tree]) / auxiliary).exists())
+        c.write_route()
         c.cli("begin", "review")
         c.write_review()
         self.assertEqual(c.cli("record", "review")["next"], "approval")
@@ -67,6 +68,7 @@ class ReportBindingTests(unittest.TestCase):
         c.write_review("no")
         self.assertEqual(c.cli("record", "review", "--verdict", "fail")["status"], "Заблокировано")
         c.write(change, draft)
+        c.write_route()
         c.cli("begin", "review")
         c.write_review()
         self.assertEqual(c.cli("record", "review", "--verdict", "pass")["next"], "approval")
@@ -76,6 +78,7 @@ class ReportBindingTests(unittest.TestCase):
     def test_review_after_changed_delta_needs_report_for_new_input(self):
         c = self.case
         c.staged()
+        c.write_route()
         first = c.cli("begin", "review")["report_inputs"]["review"]
         c.write_review()
         passed = c.cli("record", "review")
@@ -139,6 +142,7 @@ class ReportBindingTests(unittest.TestCase):
         journal["review_ticket"] = legacy.review_input
         flow.write_json(state_file, journal)
         self.assertIn("Reopen the legacy review", c.cli("record", "review", ok=False)["error"])
+        c.write_route()
         c.cli("begin", "review")
         c.write_review()
         self.assertEqual(c.cli("record", "review")["next"], "approval")
@@ -168,6 +172,7 @@ class ReportBindingTests(unittest.TestCase):
     def test_review_inputs_are_still_current_after_the_report_validator_runs(self):
         c = self.case
         c.staged()
+        c.write_route()
         c.cli("begin", "review")
         c.write_review()
         validate = flow.Workflow.validate
@@ -207,6 +212,7 @@ class ReportBindingTests(unittest.TestCase):
     def test_review_cannot_stamp_bytes_different_from_the_validated_report(self):
         c = self.case
         c.staged()
+        c.write_route()
         c.cli("begin", "review")
         c.write_review()
         report = c.change / "verify-report.md"

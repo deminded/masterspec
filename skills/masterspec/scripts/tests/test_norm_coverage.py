@@ -1,0 +1,164 @@
+"""Clause-level delta checks independent of code and workflow metadata."""
+from pathlib import Path
+import sys
+import unittest
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from norm_coverage import check_coverage, check_step, coverage_keys
+sys.path.pop(0)
+
+
+ALG = "02-specifications/03-algorithms/alg-request-validation.md"
+TC = "02-specifications/08-test-cases/tc-int-request-validation.md"
+CATALOG = "02-specifications/08-test-cases/tc-flt-validation.md"
+KEY = "alg-request-validation#rule-7"
+LINK = "tc-int-request-validation#invalid-page"
+FAULT = "tc-flt-validation/FLT-003"
+ROUTE = f"""## Покрытие норм
+| Пункт | Шаг | Вход и ожидаемый результат или обоснование | Отказ |
+|---|---|---|---|
+| {KEY} | {LINK} | page_size=150 → 403 | {FAULT} |
+"""
+CASE = f"""## Проверяет
+-> alg-request-validation
+-> {FAULT}
+
+## Шаги выполнения
+1. **Действие:** Передайте ошибочное тело запроса.
+   **Тестовые данные:** отсутствует клиент
+   **Ожидаемый результат:** Отказ 403.
+"""
+STEP = f"""2. **Действие:** Передайте заголовок списка. <!-- step:invalid-page -->
+   **Тестовые данные:** page_size=150
+   **Ожидаемый результат:**
+   - Обработчик вернул 403. -> {FAULT}
+"""
+BASE = {
+    ALG: "## Правила\n7. Размер страницы не меньше 1.\n9. Вернуть результат.\n".encode(),
+    TC: CASE.encode(),
+    CATALOG: ("## Матрица отказов\n| FLT-003 | шаг 3 | business-reject | — | отказ 403 "
+              "| -> alg-request-validation | feasible | -> tc-int-request-validation |\n").encode(),
+}
+AFTER = {**BASE, ALG: BASE[ALG].replace(b"1.", "1\n   и не больше 100.".encode())}
+
+
+class CoverageTests(unittest.TestCase):
+    def test_existing_case_and_fault_references_do_not_cover_new_header_check(self):
+        self.assertEqual(coverage_keys(BASE, AFTER), [KEY])
+        errors = "\n".join(check_coverage(BASE, AFTER, ""))
+        self.assertIn(f"{KEY}: changed clause has no test step", errors)
+        self.assertIn("tc-int-request-validation: missing Scope-fence", errors)
+        self.assertIn("tc-flt-validation: missing Scope-fence", errors)
+        self.assertIn("expected exactly one anchored action", check_coverage(BASE, AFTER, ROUTE)[0])
+
+    def test_explicit_step_and_fault_row_in_projected_layer(self):
+        after = {**AFTER, TC: (CASE + STEP).encode()}
+        self.assertEqual(check_coverage(BASE, after, ROUTE), [])
+        self.assertEqual(check_coverage({**BASE, TC: after[TC]}, after, ROUTE), [])  # already covered
+        header_only = {**after, TC: (CASE + STEP.replace(f"-> {FAULT}", "")).encode()}
+        self.assertIn("missing fault reference", check_coverage(BASE, header_only, ROUTE)[0])
+        for invalid in (b"", BASE[CATALOG] * 2, BASE[CATALOG].replace(b"feasible", b"infeasible"),
+                        BASE[CATALOG].replace(b"tc-int-", b"tc-int-wrong-")):
+            missing = {**after, CATALOG: invalid}
+            self.assertIn("fault row linked back", check_coverage(BASE, missing, ROUTE)[0])
+
+    def test_step_ids_resolve_once_on_an_executable_action(self):
+        self.assertFalse(check_step({TC: (CASE + STEP.replace("2.", "12.")).encode()}, LINK))
+        for bad in (STEP + STEP, "```\n" + STEP + "```\n", "## Примечание\n" + STEP,
+                    STEP.replace("page_size=150", "N/A"), STEP.replace("**Ожидаемый результат:**", ""),
+                    STEP.split("Обработчик")[0], STEP.replace("invalid-page", "invalid-page-2"),
+                    STEP.replace("<!-- step:", "<!-- step:other --> <!-- step:")):
+            with self.subTest(bad=bad):
+                self.assertTrue(check_step({TC: (CASE + bad).encode()}, LINK))
+        for broken in (LINK.split("#")[0], FAULT, LINK.replace("validation", "other")):
+            self.assertTrue(check_step({TC: (CASE + STEP).encode()}, broken))
+
+    def test_scope_and_explicit_editorial_rationale(self):
+        route = f"""## Покрытие норм
+| {KEY} | editorial | Исправлена опечатка в пояснении без изменения условий. |
+## Scope-fence
+| tc-int-request-validation | Исходы валидации не изменились. |
+| tc-flt-validation | Описание отказов осталось тем же. |
+"""
+        corrected = {**BASE, ALG: BASE[ALG].replace(b"1.", b"1!")}
+        self.assertEqual(check_coverage(BASE, corrected, route), [])
+        for invalid in (route.replace("editorial", "DEFERRED"), route.replace("editorial", "tc-int-request-validation"),
+                        route.replace("Исходы валидации не изменились.", "—"), route.replace(KEY, KEY + "0"),
+                        route.replace("Исправлена опечатка в пояснении без изменения условий.", ""),
+                        "<!--\n" + route + "-->", "~~~\n" + route + "~~~"):
+            self.assertTrue(check_coverage(BASE, corrected, invalid))
+
+    def test_removed_rule_and_renamed_criterion_need_separate_dispositions(self):
+        fn = "01-requirements/02-functions/fn-card.md"
+        baseline = {ALG: BASE[ALG], fn: "## Критерии приёмки (AC)\n- AC-01: Сумма.\n".encode()}
+        after = {ALG: "## Правила\n9. Вернуть результат.\n".encode(),
+                 fn: baseline[fn].replace(b"AC-01", b"AC-02")}
+        self.assertEqual(coverage_keys(baseline, after), [KEY, "fn-card#AC-01", "fn-card#AC-02"])
+        route = f"""## Покрытие норм
+| {KEY} | removed | Ограничение перенесено в контракт. |
+| fn-card#AC-01 | removed | Новое имя AC-02. |
+| fn-card#AC-02 | editorial | Изменён ID. |
+"""
+        errors = check_coverage(baseline, after, route)
+        self.assertTrue(errors)
+        self.assertTrue(all("fn-card#AC-02" in error for error in errors))
+        after["01-requirements/08-test-cases/tc-acc-card.md"] = (
+            "## Шаги выполнения\n1. **Действие:** Запросите сумму. <!-- step:sum -->\n"
+            "   **Тестовые данные:** 2+3\n   **Ожидаемый результат:** 5\n").encode()
+        complete = route.replace("editorial", "tc-acc-card#sum")
+        self.assertFalse(check_coverage(baseline, after, complete))
+        self.assertTrue(check_coverage(baseline, after, complete.replace("removed", "editorial")))
+
+    def test_change_only_to_a_multiline_criterion_outcome(self):
+        fn = "01-requirements/02-functions/fn-card.md"
+        heading = "## Критерии приёмки\n### AC-01\n\nРезультат 20.\n".encode()
+        self.assertEqual(coverage_keys({fn: heading}, {fn: heading.replace(b"20", b"100")}), ["fn-card#AC-01"])
+        for label in ("- AC-01:", "### AC-01"):
+            for indent in ("", "  "):
+                source = (f"## Критерии приёмки (AC)\n{label}\n{indent}- Дано: баланс 1.\n"
+                          f"{indent}- Когда: запрос 10.\n{indent}- Тогда: отказ.\n"
+                          "### AC-02\nРезультат второго вызова.\n").encode()
+                after = source.replace("отказ".encode(), "ошибка 403".encode())
+                self.assertEqual(coverage_keys({fn: source}, {fn: after}), ["fn-card#AC-01"])
+
+    def test_compact_table_cells_do_not_hide_rule_deltas(self):
+        rules = "01-requirements/04-rules/rules-business.md"
+        baseline = b"|Rule|Status|\n|---|---|\n|R-INPUT-02|403|\n"
+        self.assertEqual(coverage_keys({rules: baseline}, {rules: baseline.replace(b"403", b"404")}),
+                         ["rules-business#R-INPUT-02"])
+
+    def test_heading_criterion_owns_nested_tables_and_subheadings(self):
+        fn = "01-requirements/02-functions/fn-card.md"
+        for body in ("| Input | Response |\n|---|---|\n| x | 403 |", "#### Результат\nОтказ 403."):
+            source = f"## Критерии приёмки\n### AC-01\n{body}\n### Примечание\nLegacy\n".encode()
+            self.assertEqual(coverage_keys({fn: source}, {fn: source.replace(b"403", b"404")}), ["fn-card#AC-01"])
+            self.assertEqual(coverage_keys({fn: source}, {fn: source.replace(b"Legacy", b"New")}), [])
+
+    def test_added_criteria_rules_and_branches_ignore_code_examples_and_ordinary_links(self):
+        after = {
+            "01-requirements/02-functions/fn-card.md": (
+                "## **6. Критерии приёмки**\n- **AC-02**: вернуть карту.\n### A6\nОтказ.\n"
+                "## Связи\n- AC-03: внешняя ссылка.\n").encode(),
+            "01-requirements/02-functions/fn-credits.md": b"## Acceptance\nAC-01. Return zero.",
+            "01-requirements/04-rules/rules-business.md": (
+                "## Правила\n- R-PAGE-01. Страница по умолчанию.\n<!-- R-SKIP-01. hidden -->\n"
+                "| `R-INPUT-02` | При ошибке → 403 |\n").encode(),
+            "02-specifications/02-scenarios/scn-list.md": (
+                "## Ветвления\n- **В3**. Невалидный запрос.\n4. Возврат списка.\n"
+                "## Шаги\n5. Проверка не ветвление.").encode(),
+            ALG: ("## Правила\n```\n8. Example\n```\n1. Допустимое значение.\n"
+                  "## Связи\n2. Справочный текст.").encode(),
+        }
+        self.assertEqual(coverage_keys({}, after), [
+            "alg-request-validation#rule-1", "fn-card#A6", "fn-card#AC-02", "fn-credits#AC-01",
+            "rules-business#R-INPUT-02", "rules-business#R-PAGE-01", "scn-list#branch-3", "scn-list#branch-4",
+        ])
+        self.assertFalse(coverage_keys(after, {**after, ALG: after[ALG].replace(b"Example", b"New example")}))
+        self.assertFalse(coverage_keys(after, {**after, ALG: after[ALG].replace(b"\n", b"\r\n")}))
+        self.assertFalse(check_coverage(after, after, ""))
+
+    def test_every_clause_requires_evidence_even_if_another_is_covered(self):
+        after = {**AFTER, TC: (CASE + STEP).encode(), ALG: AFTER[ALG] + b"10. Another condition."}
+        self.assertIn("#rule-10", check_coverage(BASE, after, ROUTE)[0])
+        self.assertFalse(check_coverage(BASE, after, ROUTE + f"| alg-request-validation#rule-10 | {LINK} | 403 |\n"))
