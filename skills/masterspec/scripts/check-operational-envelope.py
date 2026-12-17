@@ -427,9 +427,13 @@ def acceptance_definitions(lines: list[str], headings: list[Heading]) -> set[str
             if not match:
                 continue
             content = match.group(2)
+            # A blank first line permits a wrapped definition. An explicit placeholder
+            # cannot be completed by incidental text that follows it.
+            if content.strip() and not clean(content):
+                continue
             if definition_heading:
                 content += "\n" + "\n".join(section_lines(body, definition_heading, body_headings))
-            elif not clean(content):
+            elif not content.strip():
                 # A criterion may wrap onto indented continuation lines.
                 for following in body[number + 1 :]:
                     if not following.strip():
@@ -437,7 +441,7 @@ def acceptance_definitions(lines: list[str], headings: list[Heading]) -> set[str
                     if not following[:1].isspace() or bullet_body(following) is not None:
                         break
                     content += "\n" + following.strip()
-            if clean(content):
+            if clean(content) and not re.match(r"\s*(?:TODO|TBD|MIGRATE-TODO|OPEN|placeholder)\b", content, re.I):
                 result.add(match.group(1))
     return result
 

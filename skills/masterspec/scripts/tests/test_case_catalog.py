@@ -143,6 +143,18 @@ class CaseCatalogTests(unittest.TestCase):
         both = both.replace("равны. ->", "равны. -> " + other + " ->")
         self.assertFalse(CaseIndex({**self.data, path: both.encode()}).case(path).errors)
 
+    def test_unfinished_criterion_stays_uncovered_despite_following_lines(self):
+        first = "- AC-02: история отличает принятие от конечной доставки и отказа."
+        for value in ("TODO", "OPEN", "\n  TBD", "placeholder"):
+            with self.subTest(value=value):
+                data = self.edited(FUNCTION, first, "- AC-02: " + value)
+                report = self.query(data=data, plan=None)
+                self.assertIn("incomplete acceptance criterion: " + KEY, " ".join(report["issues"]))
+                self.assertIn(KEY, report["inventory"]["without_acceptance"])
+                self.assertNotIn("fn-send-notification#AC-01", report["inventory"]["without_acceptance"])
+        wrapped = self.edited(FUNCTION, first, first.replace(": ", ":\n  "))
+        self.assertFalse(self.query(data=wrapped, plan=None)["issues"])
+
     def test_internal_fault_can_reference_a_requirement_without_an_external_call(self):
         body = self.data[FAULT].decode().replace("api-notification-channel/publishNotification",
                                                "cmp-notifications/cap-schedule")

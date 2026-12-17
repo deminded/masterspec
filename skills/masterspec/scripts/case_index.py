@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 
-from case_model import Case, mapping, parse_case
+from case_model import Case, UNRESOLVED, mapping, parse_case
 from change_projection import SCOPE, declared_review_sidecar, header_text, require, safe_path, visible_body_lines
 from norm_coverage import ARROW, SLUG, TC_DIRS, Snapshot, clauses, fault_owner, rows
 
@@ -153,6 +153,17 @@ class CaseIndex:
             self._clauses[slug] = clauses(slug, self.data[self.source(slug)], reject_duplicates=True)
         return self._clauses[slug]
 
+    def check_clause(self, key: str) -> None:
+        slug, point = key.split("#")
+        definition = self.norms(slug).get(key)
+        if definition is None:
+            raise ValueError(f"unresolved clause: {key}")
+        if slug.startswith("fn-"):
+            # Keep unfinished ACs in the inventory as gaps, never as resolved evidence.
+            statement = definition.partition(point)[2].strip(" .:|-—–*_\x60")
+            if not statement or UNRESOLVED.fullmatch(statement) or re.match(r"placeholder\b", statement, re.I):
+                raise ValueError(f"incomplete acceptance criterion: {key}")
+
     def check_target(self, target: str) -> None:
         slug, _, point = target.partition("/")
         path = self.source(slug)
@@ -203,8 +214,8 @@ class CaseIndex:
             try:
                 if key.startswith("tc-flt-"):
                     fault_owner(self.data, key, case.slug)
-                elif key not in self.norms(key.split("#")[0]):
-                    case.errors.append(f"unresolved clause: {key}")
+                else:
+                    self.check_clause(key)
             except ValueError as exc:
                 case.errors.append(str(exc))
         for surface in case.surfaces:

@@ -247,6 +247,9 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             "## Связи\n- AC-04: текст вне раздела приёмки.",
             "> AC-04: цитата не определяет критерий функции.",
             "- AC-04: TODO",
+            "- AC-04: OPEN",
+            "- AC-04:\n  TBD",
+            "### AC-04: TODO\nПояснение к будущему критерию.",
             "### AC-04\n\n## Связи\n- Контракт функции.",
         )
         with tempfile.TemporaryDirectory() as directory:
