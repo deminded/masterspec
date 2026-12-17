@@ -108,6 +108,10 @@ SLA, связи) принадлежит фабрике. Переход `imported
    и ожидаемый результат с шагом `tc-acc-*` или `tc-int-*` в проекции. Для отказа сверь и строку
    каталога. Если подходящего шага нет, дополни кейс через §2 и §4 либо добавь новый через §2 и §5.
    Сохраняй действующие проверки. Порядок и формат описаны в `../masterspec/references/norm-coverage.md`.
+   Для новых и изменённых кейсов примени [стандарт](../masterspec/references/test-case-standard.md).
+   Для прежнего формата получи заготовку `/mspx-migrate cases --case <slug> --format change`.
+   Совмести её с правками того же раздела и закрой `OPEN`. Не меняй опубликованный слой.
+   Проверь потребителей изменённой поверхности, включая шаги восстановления.
 7. **Запиши короткий аудит.** `route-run-<ts>.md` по `../masterspec/templates/tpl-route-run.md`:
    `<ts>` — UTC `YYYYMMDDTHHMMZ`; переносимые имена и коллизии — `../masterspec/references/file-naming.md`.
    Выполни `python "<kernel>/scripts/workflow.py" --root "<project>" coverage <name>`.

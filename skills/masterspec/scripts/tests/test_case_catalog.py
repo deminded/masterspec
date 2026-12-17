@@ -1,0 +1,320 @@
+"""Portable case review, traceability, plan selection and command-line behaviour."""
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+from case_catalog import catalogue, main, markdown
+from case_index import CaseIndex, check_changes, operations, read_snapshot
+from case_model import mapping, parse_case
+from norm_coverage import TC_DIRS, coverage_keys
+sys.path.pop(0)
+
+
+EXAMPLE = SCRIPTS.parent / "examples/operational-envelope-factory"
+PLAN = EXAMPLE.with_name("notification-plan.yaml")
+ACCEPTANCE = TC_DIRS[0] + "tc-acc-send-notification.md"
+MANUAL = "tc-int-channel-unavailable"
+FAULT = TC_DIRS[1] + MANUAL + ".md"
+CONTRACT = TC_DIRS[1] + "tc-int-notification-contract.md"
+CATALOG = TC_DIRS[1] + "tc-flt-send-notification.md"
+FUNCTION = "01-requirements/02-functions/fn-send-notification.md"
+NFR = "01-requirements/03-nfr/nfr-notification.md"
+API = "02-specifications/04-apis/external/api-notification-channel.asyncapi.yaml"
+KEY = "fn-send-notification#AC-02"
+
+
+class CaseCatalogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.data = read_snapshot(EXAMPLE)
+        cls.plan = mapping(PLAN.read_text(encoding="utf-8"))
+
+    def edited(self, path, old, new):
+        original = self.data[path].decode()
+        self.assertIn(old, original)
+        return {**self.data, path: original.replace(old, new).encode()}
+
+    def query(self, *tags, plan=True, data=None, **options):
+        return catalogue(CaseIndex(self.data if data is None else data),
+                         plan=self.plan if plan is True else plan, tags=tags, **options)
+
+    def test_inventory_starts_at_the_basis_and_resolves_points(self):
+        report = self.query(plan=None)
+        self.assertFalse(report["issues"])
+        self.assertEqual((report["matched"], report["active"]), (10, 10))
+        inventory = report["inventory"]
+        self.assertEqual(len(inventory["by_source"]), 10)
+        self.assertFalse(inventory["without_step"])
+        self.assertFalse(inventory["without_acceptance"])
+        self.assertEqual(inventory["by_source"]["tc-flt-send-notification/FLT-001"], [MANUAL + "#pending"])
+        self.assertIn(MANUAL + "#diagnostic", inventory["by_source"]["nfr-notification#NFR-OBS-01"])
+        target = "api-notification-channel/publishNotification"
+        steps = [v for v in inventory["by_surface"][target] if v["step"].startswith(MANUAL)]
+        self.assertEqual([v["role"] for v in steps], ["control", "restore"])
+        self.assertEqual(self.query(surface=target)["matched"], 2)
+        self.assertEqual(self.query(surface="api-notification-channel")["matched"], 3)
+        self.assertIn("План не задан", markdown(report))
+        self.assertFalse(any(path.startswith("03-") for path in self.data))
+
+    def test_an_integration_step_does_not_close_missing_acceptance(self):
+        after = {k: v for k, v in self.data.items() if not k.startswith(TC_DIRS[0])}
+        report = self.query(data=after, plan=None)
+        self.assertIn(KEY, report["inventory"]["without_acceptance"])
+        self.assertNotIn(KEY, report["inventory"]["without_step"])
+        self.assertIn("нет приёмочного шага", markdown(report))
+
+    def test_acceptance_excludes_mechanics_but_allows_a_participant_audit(self):
+        for phrase in ("-> scn-send-notification", "api-notification-channel", "Заглушку канала",
+                       "Fidelity: synthetic", "Проверьте диагностический журнал", "HTTP 200",
+                       "Проверьте логи", "Выполните SQL", "Запись в БД", "POST /jobs", "Внутренний журнал",
+                       "На ИФТ", "curl localhost", "~~~sh\nrun\n~~~",
+                       "## Поверхности", "## Ограничения воздействия"):
+            with self.subTest(phrase=phrase):
+                case = parse_case(ACCEPTANCE, self.data[ACCEPTANCE] + ("\n" + phrase).encode())
+                self.assertTrue(case.errors)
+        case = parse_case(ACCEPTANCE, self.data[ACCEPTANCE] + "\nКлиент видит журнал своих обращений.".encode())
+        self.assertFalse(case.errors)
+
+    def test_configuration_and_commands_stay_out_of_spec(self):
+        for phrase in ("kubectl scale", "docker exec", "WireMock", "https://example.org",
+                       "На стенде DEV", "SELECT id FROM jobs"):
+            with self.subTest(phrase=phrase):
+                case = parse_case(FAULT, self.data[FAULT] + ("\n" + phrase).encode())
+                self.assertTrue(any("implementation" in error for error in case.errors))
+
+    def test_profile_requires_one_stable_step_one_binding_and_unconditional_cleanup(self):
+        for old, new, diagnostic in (
+            ("step:pending", "step:isolate", "duplicate step"),
+            ("<!-- step:pending -->", "", "stable step ID"),
+            ("| pending | observe |", "| absent | observe |", "unknown or duplicate"),
+            ("| pending | observe |", "| release | observe |", "duplicate surface"),
+            ("| pending | observe |", "| pending | OPEN |", "expected role"),
+            ("| release | restore |", "| release | observe |", "restore"),
+            ("| release | restore | -> api-notification-channel/publishNotification",
+             "| release | restore | -> scn-send-notification", "without paired restore"),
+            ("| pending | observe |", "| pending | restore |", "come last"),
+            ("| isolate | control |", "| isolate | prepare |", "needs explicit control"),
+            ("- Остановка:", "- Причина:", "Остановка"),
+            ("- techniques: [fault-injection]", "- techniques: [fault-injection, fault-injection]", "duplicate"),
+            ("- impact: disruptive", "- impact: isolated\n- impact: destructive", "duplicate"),
+            ("- scope: integration", "- scope: DEV", "invalid"),
+            ("- objectives: [resilience, observability]", "- objectives: []", "invalid"),
+            ("- path: fault", "- path: happy", "FLT reference disagree"),
+            ("-> nfr-notification#NFR-OBS-01", "", "diagnostic assertion"),
+            ("-> tc-flt-send-notification/FLT-001", "", "FLT reference disagree"),
+            ("## Шаги выполнения", "## Шаги выполнения\n## Шаги выполнения", "duplicate section"),
+            ("## Классификация", "## Классификация\n## Классификация", "duplicate section"),
+        ):
+            with self.subTest(old=old, new=new):
+                after = self.edited(FAULT, old, new)
+                self.assertIn(diagnostic, "\n".join(check_changes(self.data, after, "")))
+
+    def test_resolved_result_not_reference_or_hidden_example(self):
+        data = self.data[CONTRACT].decode()
+        before = data.rsplit("**Ожидаемый результат:**", 1)[0] + "**Ожидаемый результат:** "
+        for outcome in ("-> " + KEY, "TODO -> " + KEY, "<статус> -> " + KEY,
+                        "всё работает корректно. -> " + KEY, "успешно -> " + KEY):
+            with self.subTest(outcome=outcome):
+                case = parse_case(CONTRACT, (before + outcome).encode())
+                self.assertIn("not an observable result", " ".join(case.errors))
+        case = parse_case(CONTRACT, (before + "принято <!-- -> " + KEY + " -->\n").encode())
+        self.assertNotIn(KEY, case.references)
+        data = self.edited(ACCEPTANCE, "-> " + KEY, "обработка завершена")
+        self.assertIn("AC-02", " ".join(check_changes(self.data, data, "")))
+
+    def test_local_criterion_id_does_not_substitute_for_another_function(self):
+        path = TC_DIRS[0] + "tc-acc-checksum.md"
+        original = self.data[path].decode().replace("criticality: low", "criticality: medium")
+        other = "fn-send-notification#AC-01"
+        qualified = "-> " + other + ", -> fn-calculate-checksum#AC-01"
+        for claim in ("-> fn-send-notification, AC-01", qualified):
+            with self.subTest(claim=claim):
+                text = original.replace("-> fn-calculate-checksum, AC-01", claim)
+                case = CaseIndex({**self.data, path: text.encode()}).case(path)
+                self.assertEqual(case.errors, [other + ": acceptance claim without a step result"])
+        both = original.replace("-> fn-calculate-checksum, AC-01", qualified)
+        both = both.replace("равны. ->", "равны. -> " + other + " ->")
+        self.assertFalse(CaseIndex({**self.data, path: both.encode()}).case(path).errors)
+
+    def test_internal_fault_can_reference_a_requirement_without_an_external_call(self):
+        body = self.data[FAULT].decode().replace("api-notification-channel/publishNotification",
+                                               "cmp-notifications/cap-schedule")
+        body = body.replace("-> tc-flt-send-notification/FLT-001 ", "")
+        component = "02-specifications/01-components/cmp-notifications.md"
+        data = {**self.data, FAULT: body.encode(), component: (
+            "---\ntype: component\nslug: cmp-notifications\n---\n"
+            "## Возможности\n### cap-schedule\nНазначить повтор.\n").encode()}
+        self.assertFalse(CaseIndex(data).case(FAULT).errors)
+        data[component] = data[component].replace(b"### cap-schedule", b"mention cap-schedule")
+        self.assertIn("unresolved surface point", " ".join(CaseIndex(data).case(FAULT).errors))
+
+    def test_invalid_claims_and_malformed_steps_cannot_be_hidden_by_another_valid_step(self):
+        for path, old, new, error in (
+            (ACCEPTANCE, "2. **Действие:**", "2. Другой шаг:", "unrecognized numbered step"),
+            (ACCEPTANCE, "step:received -->", "step:received --> <!-- step:BAD -->", "malformed step marker"),
+            (ACCEPTANCE, "**Тестовые данные:**", "**Тестовые данные:** повтор **Тестовые данные:**", "exactly once"),
+            (FUNCTION, "- AC-01:", "- AC-01: Другая норма.\n- AC-01:", "ambiguous clause"),
+            (CATALOG, "| feasible |", "| infeasible |", "with a reason"),
+            (CATALOG, "FLT-001", "FLT-002", "duplicate or malformed"),
+        ):
+            with self.subTest(path=path, old=old):
+                after = self.edited(path, old, new)
+                self.assertIn(error, "\n".join(check_changes(self.data, after, "")))
+
+    def test_stale_basis_breaks_linked_cases_without_gating_unrelated_legacy(self):
+        legacy = self.edited(ACCEPTANCE, "## Классификация", "## Старый раздел")
+        self.assertTrue(check_changes(self.data, legacy, ""))
+        self.assertEqual(check_changes(legacy, {**legacy, "00-glossary.md": b"one"}, ""), [])
+        for path, old, new, error in (
+            (FUNCTION, "AC-02:", "AC-22:", "unresolved clause"),
+            (FUNCTION, "status: draft", "status: deprecated", "retired source"),
+            (FUNCTION, "criticality: medium", "criticality: high", "criticality below"),
+            (NFR, "NFR-OBS-01.", "NFR-OBS-02.", "unresolved surface point"),
+            (API, "operationId: publishNotification", "operationId: other", "unresolved API operation"),
+            (CATALOG, "-> " + MANUAL, "-> tc-int-unknown", "tc-int-unknown"),
+            (FAULT, "factory: oe-example", "factory: other", "foreign source"),
+            (CONTRACT, "-> " + KEY, "-> fn-absent#AC-01", "missing or ambiguous owner"),
+            (CONTRACT, "/consumeDeliveryReceipt", "/absent", "unresolved API operation"),
+        ):
+            with self.subTest(path=path, old=old):
+                after = self.edited(path, old, new)
+                self.assertIn(error, "\n".join(check_changes(self.data, after, "")))
+        after = dict(self.data)
+        del after[FAULT]
+        self.assertIn(MANUAL, "\n".join(check_changes(self.data, after, "")))
+        self.assertIn("tc-flt-send-notification/FLT-001", self.query(plan=None, data=after)["inventory"]["without_step"])
+
+    def test_named_route_must_match_the_actual_step(self):
+        row = "## Покрытие норм\n| " + KEY + " | " + MANUAL + "#pending | статус виден |\n"
+        self.assertFalse(check_changes(self.data, self.data, row))
+        self.assertIn("expected ->", " ".join(check_changes(self.data, self.data, row.replace("#pending", "#submit"))))
+        ref = "tc-flt-send-notification/FLT-001"
+        row = row.rstrip() + " " + ref + " |\n"
+        self.assertFalse(check_changes(self.data, self.data, row))
+        moved = self.edited(FAULT, "-> " + ref + " -> " + KEY, "-> " + KEY)
+        moved[FAULT] = moved[FAULT].replace("N2 принята.".encode(), ("N2 принята. -> " + ref).encode())
+        self.assertIn("expected -> " + ref, " ".join(check_changes(self.data, moved, row)))
+        after = self.edited(NFR, "ровно одна", "хотя бы одна")
+        self.assertEqual(coverage_keys(self.data, after), ["nfr-notification#NFR-OBS-01"])
+
+    def test_old_cases_visible_without_counting_as_step_coverage(self):
+        old = self.edited(FAULT, "## Классификация", "## Архив")
+        report = self.query("legacy", data=old)
+        self.assertEqual(report["matched"], 1)
+        self.assertIn("tc-flt-send-notification/FLT-001", report["inventory"]["without_step"])
+        self.assertTrue(all(v["readiness"] != "ready" for v in report["cases"][0]["variants"]))
+        retired = self.edited(ACCEPTANCE, "status: draft", "status: deprecated")
+        self.assertEqual(self.query(data=retired, plan=None)["matched"], 9)
+        self.assertEqual(self.query(data=retired, plan=None, include_deprecated=True)["matched"], 10)
+        with self.assertRaises(ValueError):
+            self.query(data=retired)
+
+    def test_filters_match_one_execution_variant_and_one_case(self):
+        tags = ("критический", "регресс", "интеграционный", "ручной", "ИФТ", "blocked")
+        report = self.query(*tags)
+        self.assertEqual(report["matched"], 1)
+        self.assertEqual(report["cases"][0]["slug"], MANUAL)
+        row, = report["cases"][0]["variants"]
+        self.assertEqual(row["stand"], "ИФТ")
+        self.assertIn("release", " ".join(row["blockers"]))
+        self.assertIn("explicit permit required", row["blockers"])
+        self.assertIn("tc-acc-checksum", report["without_variant"])
+        records = report["inventory"]["by_surface"]["api-notification-channel/publishNotification"]
+        confirmations = {s["step"]: v["confirmation"] for s in records for v in s["variants"]
+                         if s["step"].startswith(MANUAL) and v["stand"] == "ИФТ"}
+        self.assertEqual(confirmations, {MANUAL + "#isolate": "confirmed", MANUAL + "#release": "missing"})
+        for tags in (("ИФТ", "automated"), ("АТ", "manual"), ("НТ", "critical"),
+                     ("ИФТ", "manual", "ready"), ("DEV", "ИФТ")):
+            with self.subTest(tags=tags):
+                self.assertEqual(self.query(*tags)["matched"], 0)
+        self.assertEqual(self.query("НТ", "inapplicable")["matched"], 1)
+        self.assertEqual(self.query("ИФТ", "unassessed")["matched"], 1)
+        self.assertEqual(self.query("load", "NT", "assisted", "ready")["matched"], 1)
+        self.assertEqual(self.query("контрактный", "suite:smoke", "DEV")["matched"], 1)
+        self.assertEqual(self.query("сквозной", "функциональный")["matched"], 2)
+        self.assertEqual(self.query("приёмочный", "сквозной", "happy-path")["matched"], 1)
+        self.assertEqual(self.query("нфт", "наблюдаемость", "сбой", "tc-int")["matched"], 2)
+        self.assertEqual(self.query("нфт", "функциональный", "восстановление")["matched"], 1)
+        self.assertEqual(self.query("негативный")["matched"], 3)
+        self.assertEqual(self.query("регресс", plan=None)["matched"], 0)
+        self.assertEqual(self.query("нагрузочный", plan=None)["matched"], 1)
+        self.assertEqual(self.query("manual", plan=None)["matched"], 0)
+        with self.assertRaisesRegex(ValueError, "unknown tag"):
+            self.query("typo")
+
+    def test_ready_depends_on_revision_purpose_and_permissions(self):
+        self.assertEqual(self.query("DEV", "ready", purpose="representative")["matched"], 0)
+        self.assertEqual(self.query("DEV", "ready")["matched"], 3)
+        self.assertEqual(self.query("AT", "ready", purpose="representative")["matched"], 1)
+        changed = self.edited(FAULT, "impact: disruptive", "impact: destructive")
+        picked = self.query("деструктивный", "АТ", data=changed)["cases"][0]
+        self.assertIn("missing or stale case revision", picked["variants"][0]["blockers"])
+        plan = deepcopy(self.plan)
+        row = next(item for item in plan["variants"] if item["stand"] == "АТ")
+        row.update(permit=False, revision=picked["revision"])
+        self.assertEqual(self.query("АТ", "ready", data=changed, plan=plan)["matched"], 0)
+        row.update(permit=True)
+        self.assertEqual(self.query("АТ", "ready", data=changed, plan=plan)["matched"], 1)
+        row["confirmed_steps"].append("obsolete")
+        self.assertEqual(self.query("АТ", "ready", data=changed, plan=plan)["matched"], 0)
+
+    def test_malformed_plans_never_become_ready(self):
+        for patch in ({"case": "tc-int-absent"}, {"stand": "PROD"}, {"permit": "false"},
+                      {"mode": "guess"}, {"applicability": "yes"}, {"fidelity": ["stub"]},
+                      {"confirmed_steps": ["x", "x"]}, {"applicability": "inapplicable"},
+                      {"unsupported": True}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                plan = deepcopy(self.plan)
+                plan["variants"][0].update(patch)
+                self.query(plan=plan)
+        for patch in ({"factory": "other"}, {"version": True}, {"suites": {"smoke": ["absent"]}},
+                      {"variants": [self.plan["variants"][0]] * 2}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                self.query(plan={**self.plan, **patch})
+        with self.assertRaisesRegex(ValueError, "unique"):
+            mapping("version: 1\nversion: 2")
+
+    def test_operations_are_not_found_in_examples_or_arbitrary_properties(self):
+        document = {"openapi": "3.1.0", "paths": {"/x": {"get": {"operationId": "getX"}}},
+                    "examples": [{"operationId": "notAnOperation"}]}
+        self.assertEqual(list(operations(document)), ["getX"])
+        self.assertEqual(list(operations({"asyncapi": "3.0.0", "operations": {"send": {}}})), ["send"])
+        self.assertEqual(list(operations({"openapi": "3.0.0", "paths": []})), [])
+        numeric = mapping("openapi: 3.1.0\npaths: {/jobs: {get: {operationId: on, responses: {200: {}}}}}",
+                          contract=True)
+        self.assertEqual(list(operations(numeric)), ["on"])
+
+    def test_markdown_explains_blockers_and_separates_the_inventory_from_the_selection(self):
+        output = markdown(self.query("регресс", "ИФТ", "ручной"))
+        for text in ("Отобрано 1.", "Активных в фабрике 10.", "Недоступность публикации",
+                     "не подтверждены шаги release", "нет допуска", "нет подтверждения (channel-owner)",
+                     "Оснований без шага — 0 из 10.", "Критериев без приёмочного шага — 0."):
+            self.assertIn(text, output)
+
+    def test_cli_handles_layer_boundaries_status_and_empty_inputs(self):
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(main([str(EXAMPLE), "--layer", "req", "--strict", "--tag", "критический"]), 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["active"], 5)
+        self.assertFalse(report["inventory"]["by_surface"])
+        with tempfile.TemporaryDirectory() as tmp:
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main([tmp, "--strict"]), 2)
+            self.assertIn("no specifications", err.getvalue())
+            path = Path(tmp) / ACCEPTANCE
+            path.parent.mkdir(parents=True)
+            path.write_bytes(self.data[ACCEPTANCE])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main([tmp, "--strict"]), 1)
+                self.assertEqual(main([tmp]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

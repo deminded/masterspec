@@ -342,7 +342,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 with self.subTest(title=title):
                     self.assertEqual(self._test_case_errors(directory, title), [])
 
-    def test_actual_failure_still_requires_evidence_and_log_oracles(self) -> None:
+    def test_actual_failure_requires_customer_evidence_without_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             for title in (
                 "Отказ без потери данных", "Обработка сбоя", "Ошибка валидации",
@@ -352,7 +352,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 with self.subTest(title=title):
                     errors = self._test_case_errors(directory, title)
                     self.assertTrue(any("no OE-EVIDENCE reference" in error for error in errors), errors)
-                    self.assertTrue(any("no separate log-check step" in error for error in errors), errors)
+                    self.assertEqual(len(errors), 1, errors)
 
     def test_explicit_not_failure_labels_do_not_require_error_oracles(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -372,7 +372,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 with self.subTest(title=title):
                     errors = self._test_case_errors(directory, title)
                     self.assertTrue(any("no OE-EVIDENCE reference" in error for error in errors), errors)
-                    self.assertTrue(any("no separate log-check step" in error for error in errors), errors)
+                    self.assertEqual(len(errors), 1, errors)
 
     def test_not_failure_label_cannot_hide_fault_reference(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -380,7 +380,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 directory, "Предупреждение, не отказ", "- Каталог: -> tc-flt-demo/FLT-001"
             )
             self.assertTrue(any("no OE-EVIDENCE reference" in error for error in errors), errors)
-            self.assertTrue(any("no separate log-check step" in error for error in errors), errors)
+            self.assertEqual(len(errors), 1, errors)
 
     def test_positive_title_cannot_hide_fault_reference_or_failure_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -391,7 +391,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 with self.subTest(extra=extra):
                     errors = self._test_case_errors(directory, "Сообщение без отказа", extra)
                     self.assertTrue(any("no OE-EVIDENCE reference" in error for error in errors), errors)
-                    self.assertTrue(any("no separate log-check step" in error for error in errors), errors)
+                    self.assertEqual(len(errors), 1, errors)
 
     def test_refs_ignore_html_comments_and_fenced_code(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -961,6 +961,9 @@ class ExternalDeliveryOwnershipTest(unittest.TestCase):
         )
         tests = root / "02-specifications/08-test-cases"
         (tests / "tc-flt-send-notification.md").unlink()
+        # This fixture retains only the test of the external delivery path.
+        for extra in ("channel-error", "channel-unavailable", "notification-contract", "notification-load"):
+            (tests / f"tc-int-{extra}.md").unlink()
         integration = tests / "tc-int-send-notification.md"
         text = integration.read_text(encoding="utf-8")
         for fault in ("FLT-000", "FLT-001", "FLT-002"):

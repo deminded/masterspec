@@ -1117,12 +1117,14 @@ class Workflow:
 
     def coverage(self):
         """Check the very same projected trees on preflight and on recording PASS."""
+        from case_index import check_changes
         from norm_coverage import check_coverage, coverage_keys
         ensure("sync" not in self.state and "sync_ticket" not in self.state,
                "Check change coverage before synchronization")
         _, _, before, after = checked_review_plan(self.change, self.specs, expected_change=self.change_text,
                                                   full_snapshot=True)
         errors = self.route_run["errors"] + check_coverage(before, after, self.route_text)
+        errors.extend(check_changes(before, after, self.route_text))
         return dict(route_run=self.route_run, clauses=coverage_keys(before, after), errors=errors)
 
     def begin(self, event):

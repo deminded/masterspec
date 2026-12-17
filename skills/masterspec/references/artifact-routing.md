@@ -74,6 +74,10 @@ updated: YYYY-MM-DD
 Для `function`, `test-acceptance`, `test-integration`, `test-fault-catalog` обязательно
 `criticality: high | medium | low`; веса покрытия — `5 | 3 | 1`.
 
+Для тестов используй плоские каталоги `08-test-cases/`. Срезы по охвату,
+свойствам, техникам, риску и стендам строит [каталог](test-management.md).
+Правила разметки находятся в [стандарте](test-case-standard.md).
+
 ---
 
 ## 4. Имя файла

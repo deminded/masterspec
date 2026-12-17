@@ -17,6 +17,12 @@ Nested capability `pricing/quotes` сохраняет свой путь. Две 
 одной существующей функции; правило «один requirement = один новый файл» не используется.
 Все три native scenario отображены в стабильные AC и приёмочные тесты.
 
+Каталоги `before`, `prepared` и `after` сохраняют прежний формат кейсов для
+воспроизведения исторического импорта. Для новых пакетов используй
+[действующий стандарт](../../../masterspec/references/test-case-standard.md).
+На копии `after` можно [проверить миграцию](../../../masterspec/references/test-management.md#миграция-фабрики)
+с [решениями для pricing](../../../masterspec/examples/pricing-case-decisions.yaml).
+
 ## 1. Успешный перенос и повторный запуск
 
 Из корня репозитория, Python 3.10+; дополнительные пакеты не нужны:

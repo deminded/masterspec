@@ -95,6 +95,9 @@ def inventory(work, specs, documents):
 
 
 def preflight(work, root):
+    from case_index import CaseIndex, read_snapshot
+    from norm_coverage import TC_DIRS
+
     specs = work.project_directory(root, "specs")
     docs = [path.relative_to(specs).as_posix()
             for layer in sorted(work.scope.LAYERS)
@@ -110,6 +113,14 @@ def preflight(work, root):
             for name in sorted(issues)
         ],
     }
+    tests = [name for name in docs if name.startswith(TC_DIRS) and Path(name).stem.startswith(("tc-acc-", "tc-int-"))]
+    if tests:
+        # Compatibility of historical sidecars and adoption of the case profile are independent.
+        index = CaseIndex(read_snapshot(specs))
+        cases = [index.case(name) for name in tests if name in index.data]
+        report["cases"] = dict(checked=len(cases), legacy=[c.slug for c in cases if c.legacy and c.active],
+                               invalid=[c.slug for c in cases if c.active and not c.legacy and c.errors],
+                               guidance="Preview /mspx-migrate cases. Review affected cases before editing.")
     if issues:
         report["guidance"] = (
             "Before the first /mspx-release start, fix and commit review blockers for the planned "

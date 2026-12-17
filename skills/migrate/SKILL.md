@@ -1,6 +1,8 @@
 ---
 name: migrate
 description: >
+  Получить план перехода тест-кейсов фабрики на профиль 4.2, выгрузить блоки для дельты
+  или применить просмотренный план до открытия релиза.
   Переразложить отдельный артефакт фабрики на текущую schema-first / нотационную форму:
   api/data → машинный сайдкар (OpenAPI/AsyncAPI/JSON Schema), scn → notation, alg → form.
   Трансформация ФОРМЫ без обогащения — содержание артефакта уже полно, migrate детерминированно
@@ -11,7 +13,7 @@ when_to_use: >
   перевести артефакт на schema-first форму, догенерировать машинный сайдкар к готовой спеке
   (api/data без sidecar), определить notation сценария или form алгоритма, переразложить legacy
   md-first артефакт (api-, data-, scn-, alg-) на текущую форму, migrate scn/alg
-argument-hint: "sidecar <путь-от-openspec/specs> [--apply <fingerprint>] | artifact=<путь к .md> | factory=<путь к папке фабрики> [dry-run]"
+argument-hint: "cases [--case <slug>]... [--decisions <путь.yaml>] [--apply <fingerprint> | --format change] | sidecar <путь-от-openspec/specs> [--apply <fingerprint>] | artifact=<путь к .md> | factory=<путь к папке фабрики> [dry-run]"
 allowed-tools:
   - Read
   - Write
@@ -20,6 +22,17 @@ allowed-tools:
 ---
 
 # mspx:migrate — переразложение формы артефакта
+
+При `cases` используй [порядок миграции тест-кейсов](../masterspec/references/test-management.md#миграция-фабрики).
+Вызови `python "<kernel>/scripts/release_flow.py" --root "<project>" migrate-cases`
+с переданными аргументами. `<kernel>` — каталог установленного `mspx:masterspec`.
+Покажи список кейсов, диффы, сохранённые ID, незакрытые решения и `fingerprint`.
+Не назначай значения по названию или старым тегам. Для зарегистрированного релиза
+выгрузи раздел §4 через `--format change`. До открытия релиза прямое применение
+возможно только с отпечатком просмотренного плана. Если менялся статус,
+пересобери индекс по [алгоритму reindex](../masterspec/references/index-canonical.md).
+Затем проверь каталог и отправь черновики на вычитку. На этом режим `cases`
+закончен. Правила ниже относятся к миграции отдельных артефактов и сайдкаров.
 
 При `sidecar <путь-от-openspec/specs>` вызови `python "<kernel>/scripts/release_flow.py" --root "<project>" migrate-sidecar "<путь>"`. Здесь `<kernel>` — каталог установленного скилла `mspx:masterspec`. Покажи владельца файла, `before`, `after` и SHA-256 машинного контракта. Для согласованного применения передай `--apply <fingerprint>` из просмотренного плана; затем проверь diff и зафиксируй подготовку исходной модели до создания релиза. Подробности в [правилах миграции](../masterspec/references/migration.md).
 

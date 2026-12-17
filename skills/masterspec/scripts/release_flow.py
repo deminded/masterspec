@@ -500,10 +500,29 @@ def main(argv=None):
     migrate_cmd = commands.add_parser("migrate-sidecar")
     migrate_cmd.add_argument("companion", help="path relative to openspec/specs")
     migrate_cmd.add_argument("--apply", metavar="FINGERPRINT", help="apply the exact inspected preview")
+    cases = commands.add_parser("migrate-cases")
+    cases.add_argument("--case", dest="cases", action="append", default=[], help="case slug, repeatable")
+    cases.add_argument("--decisions", type=Path, help="reviewed case classifications and step mappings")
+    cases.add_argument("--format", choices=("json", "change"), default="json",
+                       help="change prints a §4 draft for the registered release, without direct writes")
+    cases.add_argument("--apply", metavar="FINGERPRINT", help="apply the exact preview before release start")
     args = parser.parse_args(argv)
     try:
-        root = args.root.resolve(strict=True)
-        if args.command == "preflight":
+        root = kernel().scope.safe_path(args.root) if args.command == "migrate-cases" else args.root.resolve(strict=True)
+        if args.command == "migrate-cases":
+            work = kernel()
+            from case_migration import change_section, migrate_cases
+            require(not (args.apply is not None and args.format == "change"), "--format change is preview only")
+            if args.apply is None:
+                result = migrate_cases(work, root, args.cases, args.decisions)
+                if args.format == "change":
+                    print(change_section(result))
+                    return 0
+            else:
+                git_dir = Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir").stdout).strip())
+                with work.exclusive(git_dir, "mspx-release.lock"):
+                    result = migrate_cases(work, root, args.cases, args.decisions, args.apply)
+        elif args.command == "preflight":
             result = kernel().compatibility.preflight(kernel(), root)
         elif args.command == "migrate-sidecar" and args.apply is None:
             result = kernel().compatibility.migrate_sidecar(kernel(), root, args.companion)

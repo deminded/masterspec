@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import unittest
 
+import yaml
+
 
 spec = importlib.util.spec_from_file_location("route_fixture", Path(__file__).with_name("test_workflow_v4.py"))
 fixtures = importlib.util.module_from_spec(spec)
@@ -12,8 +14,50 @@ ALG = "02-specifications/03-algorithms/alg-request-validation.md"
 TC = "02-specifications/08-test-cases/tc-int-request-validation.md"
 STEP = """1. **Действие:** Запросите список. <!-- step:bad-size -->
    **Тестовые данные:** заголовок page_size=150
-   **Ожидаемый результат:** обработчик отвечает 403.
+   **Ожидаемый результат:** обработчик отвечает 403. -> alg-request-validation#rule-7
 """
+
+
+class MigrationReviewTests(unittest.TestCase):
+    def test_registered_release_reviews_exported_sections_and_blocks_open_decisions(self):
+        from case_migration import change_section, migrate_cases
+
+        c = fixtures.WorkflowTest()
+        self.addCleanup(c.doCleanups)
+        c.fixture(open_release=False)
+        sample = Path(__file__).resolve().parents[3] / "import-from-openspec/examples/code-factory/after/openspec/specs"
+        decisions = Path(__file__).resolve().parents[2] / "examples/pricing-case-decisions.yaml"
+        case = "tc-acc-taxed-quote"
+        selected = c.root.parent / "decisions.yaml"
+        c.write(selected, yaml.safe_dump({case: yaml.safe_load(decisions.read_bytes())[case]}, allow_unicode=True))
+        target = f"01-requirements/08-test-cases/{case}.md"
+        for path in (target, "01-requirements/08-test-cases/tc-acc-quote-breakdown.md",
+                     "01-requirements/02-functions/fn-calculate-quote.md"):
+            c.write(c.specs / path, (sample / path).read_text(encoding="utf-8"))
+        before = (c.specs / target).read_bytes()
+        c.commit("Legacy cases")
+        fixtures.flow.release.start(c.root, "one")
+        c.commit("Open first release")
+        fixtures.flow.release.feature(c.root, "send")
+        c.staged()
+        draft = c.change / "change.md"
+        intro = draft.read_text(encoding="utf-8").split("## 4. MODIFIED")[0]
+        intro = intro.replace(fixtures.TARGET, target).replace("function | fn-send", "test-acceptance | " + case)
+        for reviewed in (False, True):
+            preview = migrate_cases(fixtures.flow, c.root, [case], decisions=selected if reviewed else None)
+            c.write(draft, intro + change_section(preview) + "\n## 5. ADDED\nНет изменений.\n")
+            c.write_route(case)
+            coverage = c.cli("coverage", ok=reviewed)
+            self.assertEqual(coverage["clauses"], [])
+            c.cli("begin", "review")
+            c.write_review()
+            result = c.cli("record", "review", ok=reviewed)
+            if reviewed:
+                self.assertEqual(result["next"], "approval")
+            else:
+                self.assertIn("decision required", "\n".join(coverage["errors"]))
+                self.assertIn("decision required", result["error"])
+            self.assertEqual(before, (c.specs / target).read_bytes())
 
 
 class CoverageGateTests(unittest.TestCase):
@@ -79,7 +123,12 @@ class CoverageGateTests(unittest.TestCase):
         c = self.c
         c.write(c.specs / ALG, "---\ntype: algorithm\nslug: alg-request-validation\n---\n"
                 "## Правила\n7. Размер страницы не меньше 1.\n")
-        c.write(c.specs / TC, "---\ntype: test-integration\nslug: tc-int-request-validation\n---\n"
+        c.write(c.specs / TC, "---\ntype: test-integration\nslug: tc-int-request-validation\n"
+                "factory: demo\nstatus: draft\ncriticality: low\n---\n"
+                "## Классификация\n- scope: function\n- objectives: [functional]\n- path: rejection\n"
+                "- techniques: [boundary-values]\n- impact: isolated\n"
+                "## Поверхности\n| Шаг | Роль | Поверхность | Условие |\n|---|---|---|---|\n"
+                "| bad-size | stimulate | -> alg-request-validation | Заголовок сверх лимита |\n"
                 "## Проверяет\n-> alg-request-validation\n## Шаги выполнения\n"
                 "1. **Действие:** Отправьте невалидное тело JSON.\n")
         draft = c.change / "change.md"

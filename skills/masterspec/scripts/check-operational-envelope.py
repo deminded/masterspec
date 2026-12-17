@@ -294,7 +294,10 @@ def fm(text: str, name: str) -> str:
 
 
 def artifact_type(text: str) -> str:
-    return frontmatter_value(text, "type")
+    value = fm(text.lstrip("\ufeff"), "type")
+    return {"tc-acc": "test-acceptance", "tc-int": "test-integration", "tc-flt": "test-fault-catalog"}.get(
+        value, value
+    )
 
 
 def matches_artifact(path: Path, text: str, kind: str) -> bool:
@@ -672,7 +675,8 @@ def markdown_files(root: Path, relative: str) -> list[Path]:
 def paths_of_type(root: Path, relative: str, kind: str) -> list[Path]:
     result: list[Path] = []
     for path in markdown_files(root, relative):
-        if artifact_type(path.read_text(encoding="utf-8")) == kind:
+        text = path.read_text(encoding="utf-8-sig")
+        if artifact_type(text) == kind and fm(text, "status") != "deprecated":
             result.append(path)
     return result
 
@@ -737,11 +741,11 @@ def describes_failure(description: str) -> bool:
     return bool(re.search(r"\b(?:ошиб\w*|отказ\w*|сбо(?:й|я|и|ев|ем|ям|ями|ях)|errors?|failures?)\b", description, re.I))
 
 
-def parse_test_cases(paths: list[Path]) -> tuple[list[TestCase], list[str]]:
+def parse_test_cases(paths: list[Path], evidence_functions: set[str] | None = None) -> tuple[list[TestCase], list[str]]:
     result: list[TestCase] = []
     errors: list[str] = []
     for path in paths:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
         kind = artifact_type(text)
         criticality = criticality_of(text, path, errors)
         result.append(
@@ -763,16 +767,20 @@ def parse_test_cases(paths: list[Path]) -> tuple[list[TestCase], list[str]]:
         descriptions.extend(
             parsed[1] for line in visible.splitlines() if (parsed := field_start(line, ("Путь",)))
         )
-        error_case = any(describes_failure(value) for value in descriptions) or any(
+        # A structured path supersedes legacy prose. Diagnostics belong to explicit
+        # requirements, not to every negative test or every word "failure" in a title.
+        branch = re.search(r"(?m)^\s*- path:\s*(\S+)\s*$", visible)
+        negative = (branch[1] in ("fault", "rejection", "recovery") if branch else
+                    any(describes_failure(value) for value in descriptions))
+        error_case = negative or any(
             fault != "FLT-000" for _, fault in result[-1].fault_refs
         )
-        if error_case:
-            if not re.search(r"->\s*fn-[a-z0-9-]+/OE-EVIDENCE\b", visible):
-                errors.append(f"{path}: error/failure tc has no OE-EVIDENCE reference")
-            if not re.search(
-                r"(?im)^\s*\d+\.\s+\*\*Действие:\*\*.*(?:лог|журнал)", visible
-            ):
-                errors.append(f"{path}: error/failure tc has no separate log-check step")
+        if error_case and evidence_functions is None and not re.search(r"->\s*fn-[a-z0-9-]+/OE-EVIDENCE\b", visible):
+            errors.append(f"{path}: error/failure tc has no OE-EVIDENCE reference")
+        elif error_case and evidence_functions is not None:
+            for fn in sorted(evidence_functions & result[-1].function_refs):
+                if (fn, "OE-EVIDENCE") not in result[-1].oe_refs:
+                    errors.append(f"{path}: error/failure tc has no OE-EVIDENCE reference for {fn}")
     return result, errors
 
 
@@ -1299,7 +1307,8 @@ def _run(root: Path, scope: str) -> int:
     tc_acc_paths = paths_of_type(
         root, "01-requirements/08-test-cases", "test-acceptance"
     )
-    tc_acc, tc_errors = parse_test_cases(tc_acc_paths)
+    evidence_functions = {fn for fn, facet in applicable if facet == "OE-EVIDENCE"}
+    tc_acc, tc_errors = parse_test_cases(tc_acc_paths, evidence_functions)
     errors.extend(tc_errors)
     tc_refs = set().union(*(test.oe_refs for test in tc_acc)) if tc_acc else set()
     tc_refs &= resolved_acceptance
@@ -1351,7 +1360,7 @@ def _run(root: Path, scope: str) -> int:
         tc_int_paths = paths_of_type(
             root, "02-specifications/08-test-cases", "test-integration"
         )
-        tc_int, tc_int_errors = parse_test_cases(tc_int_paths)
+        tc_int, tc_int_errors = parse_test_cases(tc_int_paths, evidence_functions)
         errors.extend(tc_int_errors)
         for test in tc_int:
             for function in sorted(test.function_refs):
@@ -1407,6 +1416,27 @@ def _run(root: Path, scope: str) -> int:
         untraced = applicable - trace_refs
         for ref in sorted(untraced):
             errors.append(f"untraced in code: {ref[0]}/{ref[1]}")
+
+    # Keep the 3.0 linkage counters comparable. The new profile is gated once
+    # adopted. The separate inventory also shows legacy cases and missing steps.
+    scripts = str(Path(__file__).resolve().parent)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from case_index import CaseIndex, case_paths, read_snapshot
+    try:
+        index = CaseIndex(read_snapshot(root, scope))
+        legacy = 0
+        for path in case_paths(index.data):
+            case = index.case(path)
+            if not case.active:
+                continue
+            if case.legacy:
+                legacy += 1
+            else:
+                errors.extend(f"{path}: {msg}" for msg in case.errors)
+        print(f"Case inventory: legacy={legacy} (OE metrics count links only; see /mspx-cases for steps)")
+    except (ValueError, OSError) as exc:
+        errors.append(f"case inventory: {exc}")
 
     print(
         "OE metrics: "
