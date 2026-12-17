@@ -22,8 +22,11 @@ from zipfile import ZipFile
 
 
 FN = "01-requirements/02-functions/fn-credits.md"
+TC = "01-requirements/08-test-cases/tc-acc-credits.md"
 OLD = "AC-01. Return the supplied balance."
 NEW = "AC-01. Return zero for a negative balance and preserve a non-negative balance."
+OLD_EXPECTED = "   **Ожидаемый результат:** Отображается баланс -2."
+NEW_EXPECTED = "   **Ожидаемый результат:** Отображается баланс 0."
 BASIS = "Smoke fixture owner approves this change and its declared AC-01."
 PY = sys.executable
 
@@ -124,6 +127,7 @@ Credit balances shown to the caller must be non-negative.
 | # | Тип | Slug | Путь | Описание |
 |---|---|---|---|---|
 | 1 | function | fn-credits | `{FN}` | Update AC-01 |
+| 2 | test-acceptance | tc-acc-credits | `{TC}` | Check the lower bound |
 
 ### 2.2. ADDED
 Нет изменений.
@@ -148,6 +152,19 @@ Credit balances shown to the caller must be non-negative.
 {NEW}
 ```
 
+### 4.2. Negative balance
+**Файл**: `{TC}`
+**Раздел**: `## Шаги выполнения`
+**Тип правки**: modify-bullet
+ДО:
+```
+{OLD_EXPECTED}
+```
+ПОСЛЕ:
+```
+{NEW_EXPECTED}
+```
+
 ## 5. ADDED
 Нет изменений.
 
@@ -166,7 +183,7 @@ def make_corpus(project, route, passport):
     root = project / "openspec/specs"
     if route == "implementation":
         write(project / ".gitignore", "/openspec/changes/**/.work/\n")
-    write(root / "00-masterspec-index.md", f"# Billing\n\n[fn-credits]({FN})\n")
+    write(root / "00-masterspec-index.md", f"# Billing\n\n[fn-credits]({FN})\n[tc-acc-credits]({TC})\n")
     passport_type = "passport-as" if route == "spec-only" else "automated-system"
     write(root / passport, f"---\ntype: {passport_type}\nslug: as-billing\n---\n# Billing\n")
     write(root / FN, "---\ntype: function\nslug: fn-credits\n"
@@ -174,6 +191,15 @@ def make_corpus(project, route, passport):
           "- docs:openspec/specs/00-masterspec-index.md#billing\ncriticality: low\n---\n"
           "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
           f"\n## Acceptance\n{OLD}\n")
+    write(root / TC, "---\ntype: test-acceptance\nslug: tc-acc-credits\ncriticality: low\n---\n"
+          "# Отображение баланса\n\n## Проверяет\n- Функция: -> fn-credits\n- AC: AC-01\n"
+          "\n## Шаги выполнения\n"
+          "1. **Действие:** Запросите баланс. <!-- step:zero -->\n"
+          "   **Тестовые данные:** Баланс -2.\n"
+          f"{OLD_EXPECTED}\n\n"
+          "2. **Действие:** Запросите баланс для каждого значения.\n"
+          "   **Тестовые данные:** Баланс 0 и 2.\n"
+          "   **Ожидаемый результат:** Отображаются 0 и 2 соответственно.\n")
     if route == "implementation":
         write(project / "credits.py", "def balance(value):\n    return value\n")
         write(project / "test_credits.py", """import unittest
@@ -238,7 +264,7 @@ def publish(project, change, scripts, action, baseline, route):
     action("gate", "sync")
     started = now()
     index = root / "00-masterspec-index.md"
-    targets = [root / FN, index]
+    targets = [root / FN, root / TC, index]
     rows = [{"path": p.relative_to(root).as_posix(), "before_sha256": sha(p)}
             for p in targets]
     manifest = {"baseline_sha": baseline, "specs_root": "openspec/specs",
@@ -246,7 +272,8 @@ def publish(project, change, scripts, action, baseline, route):
     transaction = change / "apply-transaction.json"
     write(transaction, json.dumps(manifest, indent=2))
     replace(root / FN, OLD, NEW)
-    write(index, f"# Billing\n\n[fn-credits]({FN}) — AC-01 lower bound\n")
+    replace(root / TC, OLD_EXPECTED, NEW_EXPECTED)
+    replace(index, f"[fn-credits]({FN})", f"[fn-credits]({FN}) — AC-01 lower bound")
     oe = run(project, PY, scripts / "check-operational-envelope.py", root, "--layer", "req")
     layout = run(project, PY, scripts / "check-layout.py", project, "--check")
     expect("functions=1" in oe.stdout and "misplaced: 0" in layout.stdout, oe.stdout + layout.stdout)
@@ -317,16 +344,38 @@ def exercise(installed, project, route, openspec):
           "## Impact\nDisplay balance for negative credit inputs.\n")
     action("status", next_step="change")
     write(change / "change.md", change_doc(name))
-    action("status", next_step="review")
+    route_input = action("status", next_step="review")["route_run"]["input"]
+    write(change / "route-run-20261217T1020Z.md", f"""---
+type: route-run
+flow: change
+ts: 20261217T1020Z
+route_input: "{route_input}"
+---
+## По элементам
+| Элемент (slug) | Узел | Дозапросы | Оси с дефектами | Итераций |
+|---|---|---|---|---|
+| fn-credits | решение | 0 | — | 1 |
+| tc-acc-credits | исполнение | 0 | — | 1 |
+
+## Покрытие норм
+| Пункт | Шаг | Вход и ожидаемый результат или обоснование |
+|---|---|---|
+| fn-credits#AC-01 | tc-acc-credits#zero | Баланс -2 → отображается 0 |
+""")
+    coverage = action("coverage")
+    expect(coverage["clauses"] == ["fn-credits#AC-01"] and not coverage["errors"], str(coverage))
     action("gate", "sync", blocked=True)
     checked_input = action("begin", "review")["report_inputs"]["review"]
     started = now()
     run(project, PY, scripts / "check-change-scope.py", change, "--factory", project / "openspec/specs")
     preview = json.loads(run(project, PY, scripts / "change_projection.py", change).stdout)
-    expect(preview["production_apply"] is False and FN in preview["changed_files"], str(preview))
+    expect(preview["production_apply"] is False and set(preview["changed_files"]) == {FN, TC}, str(preview))
     expect(OLD in (Path(preview["baseline"]) / FN).read_text(encoding="utf-8")
            and NEW in (Path(preview["after"]) / FN).read_text(encoding="utf-8"),
            "Review copies must show the original and the proposed acceptance criterion")
+    expect(OLD_EXPECTED in (Path(preview["baseline"]) / TC).read_text(encoding="utf-8")
+           and NEW_EXPECTED in (Path(preview["after"]) / TC).read_text(encoding="utf-8"),
+           "Review copies must show the updated result of the corresponding test step")
     write(change / "verify-report.md", review_report(started, now(), baseline, checked_input))
     action("record", "review", "--verdict", "pass", next_step="approval")
     action("gate", "sync", blocked=True)

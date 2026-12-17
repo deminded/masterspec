@@ -118,6 +118,18 @@ class WorkflowTest(unittest.TestCase):
 """)
         self.assertEqual(self.cli("status")["next"], "review")
 
+    def write_route(self, *slugs):
+        route_input = self.cli("status")["route_run"]["input"]
+        ts = "20261217T1020Z"
+        count = len(list(self.change.glob(f"route-run-{ts}*.md")))
+        suffix = f"-{count + 1}" if count else ""
+        path = self.change / f"route-run-{ts}{suffix}.md"
+        rows = "".join(f"| {slug} | исполнение | 0 | — | 1 |\n" for slug in slugs or ("fn-send",))
+        self.write(path, f'---\ntype: route-run\nflow: change\nts: {ts}\nroute_input: "{route_input}"\n---\n'
+                   "## По элементам\n| Элемент (slug) | Узел | Дозапросы | Оси с дефектами | Итераций |\n"
+                   "|---|---|---|---|---|\n" + rows)
+        return path
+
     def write_review(self, ready="yes"):
         checked_input = self.cli("status")["report_inputs"]["review"]
         table = ("## Находки изменения\n"
@@ -130,7 +142,8 @@ class WorkflowTest(unittest.TestCase):
                    + f"\n- cascade_ready: {ready}\n- by_severity: blocker={int(ready == 'no')}; major=0; minor=0\n"
                    + table)
 
-    def approved(self):
+    def approved(self, *slugs):
+        self.write_route(*slugs)
         self.cli("begin", "review")
         self.write_review()
         self.assertEqual(self.cli("record", "review")["next"], "approval")
@@ -143,8 +156,8 @@ class WorkflowTest(unittest.TestCase):
         lines[1] = "> **Статус**: " + status
         self.write(path, "\n".join(lines) + "\n")
 
-    def planned(self, route="spec-only"):
-        state = self.approved()
+    def planned(self, route="spec-only", *, slugs=()):
+        state = self.approved(*slugs)
         if route == "implementation":
             self.assertEqual(state["next"], "design")
             self.write(self.change / "design.md", "Design")
@@ -230,7 +243,7 @@ class WorkflowTest(unittest.TestCase):
                       "## 4. MODIFIED", "Нет изменений.", "## 5. ADDED"])
         lines.extend(f"- `new/{p.name}` — new" for p in (self.change / "new").iterdir())
         self.write(self.change / "change.md", "\n".join(lines) + "\n")
-        self.planned()
+        self.planned(slugs=("fn-new", "dr-local", "api-news", "00-glossary", "fn-send"))
         self.integrate()
         self.cli("gate", "sync")
 
@@ -434,7 +447,7 @@ class WorkflowTest(unittest.TestCase):
         canon = self.change / "change.md"
         content = canon.read_text(encoding="utf-8").replace(TARGET, name)
         self.write(canon, content.replace("| function | fn-send |", f"| passport-as | {target.stem} |"))
-        self.planned()
+        self.planned(slugs=(target.stem,))
         self.integrate()
         self.cli("gate", "sync")
         old = flow.file_hash(target)
@@ -629,6 +642,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(last["report_sha256"], flow.file_hash(self.change / "verify-report.md"))
         self.assertIn(f"> **Блокеры**: {failed['blockers'][0]}\r\n".encode(), change.read_bytes())
 
+        self.write_route()
         started = self.cli("begin", "review")
         self.assertEqual(started["status"], "Заблокировано")
         self.assertEqual(started["review"]["last_completed"], last)
@@ -686,6 +700,7 @@ class WorkflowTest(unittest.TestCase):
         stale = self.cli("status")
         self.assertEqual(stale["review"]["attempt"]["state"], "stale")
         self.cli("record", "review", ok=False)
+        self.write_route()
         self.cli("begin", "review")
         self.write_review()
         self.assertEqual(self.cli("record", "review")["next"], "approval")

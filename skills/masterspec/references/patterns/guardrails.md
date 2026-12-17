@@ -33,7 +33,7 @@ guardrail_packs:
 - intake: чек-листы достаточности входящих (`patterns/intake-gate.md`).
 
 ## Аудит-след (обязательный)
-В route-run секция:
+Запиши следующую секцию в route-run. Для `review layer=change` запиши её в `verify-report.md`, поскольку вычитка привязана к неизменному маршруту.
 ```
 ## Guardrails applied
 - <pack>/<rule-id> (source, criticality) — где применён

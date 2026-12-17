@@ -103,6 +103,7 @@ class FreshCloneTests(unittest.TestCase):
         c.change = c.root / "openspec/changes/send"
         specs = c.root / "openspec/specs"
         self.assertFalse(specs.exists())
+        c.write_route("00-glossary")
         c.cli("begin", "review")
         scope = fixtures.SCRIPT.with_name("check-change-scope.py")
         for args in ([], ["--factory", specs]):
