@@ -496,18 +496,7 @@ class PlanWorkflowTests(unittest.TestCase):
     def test_old_fully_planned_package_can_finish_but_new_planning_requires_test_plan(self):
         c = self.c
         c.staged()
-        c.planned()
-        self.doc.unlink()
-        engine = flow.Workflow(c.root, c.change.name)
-        engine.load()
-        old = engine.state
-        old.pop("test-plan")
-        old["review_format"] = 3
-        engine.inputs()
-        rr = flow.key(engine.review_input, engine.report_hash("review"))
-        old["approve"]["inputs"] = old["review"]["inputs"] = rr
-        old["tasks"]["inputs"] = flow.key(rr, engine.plan_roots(), None, engine.tasks_hash)
-        flow.write_json(engine.state_file, old)
+        c.legacy_planned(review_format=3)
         state = c.cli("status")
         self.assertEqual((state["next"], state["checks"]["test_plan"]), ("feature-pr", "legacy"))
         c.cli("gate", "plan", ok=False)

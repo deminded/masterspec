@@ -149,10 +149,13 @@ class ReportBindingTests(unittest.TestCase):
         c.write_review()
         self.assertEqual(c.cli("record", "review")["next"], "approval")
 
-    def test_completed_legacy_verify_is_readable_and_new_attempt_requires_bound_report(self):
+    def completed_unbound_verification(self, *, legacy):
         c = self.case
         c.staged()
-        c.planned()
+        if legacy:
+            c.legacy_planned(review_format=2)
+        else:
+            c.planned()
         c.integrate()
         c.publish()
         c.verified()
@@ -165,11 +168,26 @@ class ReportBindingTests(unittest.TestCase):
         del stamp["report_sha256"]
         stamp["inputs"] = flow.key(checked_input, flow.file_hash(report))
         flow.write_json(state_file, journal)
-        self.assertEqual(c.cli("status")["checks"]["verify"], "na")
+        return c.cli("status")
+
+    def test_completed_legacy_verify_is_readable_and_new_attempt_requires_bound_report(self):
+        c = self.case
+        state = self.completed_unbound_verification(legacy=True)
+        self.assertEqual(state["checks"]["test_plan"], "legacy")
+        self.assertEqual(state["checks"]["verify"], "na")
+        self.assertEqual(state["next"], "certify")
         c.cli("begin", "verify")
         error = c.cli("record", "verify", "--verdict", "na", ok=False)["error"]
         self.assertIn("frontmatter with checked_input", error)
         self.assertEqual(c.verified()["next"], "certify")
+
+    def test_unbound_legacy_report_cannot_certify_a_change_with_a_test_plan(self):
+        state = self.completed_unbound_verification(legacy=False)
+        self.assertEqual(state["checks"]["test_plan"], "pass")
+        self.assertEqual(state["checks"]["verify"], "stale")
+        self.assertEqual(state["next"], "verify")
+        self.case.cli("gate", "certify", ok=False)
+        self.assertEqual(self.case.verified()["next"], "certify")
 
     def test_review_inputs_are_still_current_after_the_report_validator_runs(self):
         c = self.case

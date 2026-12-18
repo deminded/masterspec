@@ -185,6 +185,28 @@ class WorkflowTest(unittest.TestCase):
         self.write(self.change / "tasks.md", "## 1. Plan\n- [ ] Delivery TP:D1\n")
         self.assertEqual(self.cli("record", "tasks")["next"], "feature-pr")
 
+    def legacy_planned(self, review_format):
+        """Recreate a planned spec-only change from before test-plan.md."""
+        self.planned()
+        (self.change / "test-plan.md").unlink()
+        self.write(self.change / "tasks.md", "## 1. Plan\n- [ ] Delivery\n")
+        engine = flow.Workflow(self.root, self.change.name)
+        engine.load()
+        old = engine.state
+        old.pop("test-plan")
+        old["review_format"] = review_format
+        if review_format == 2:
+            # Test baselines were introduced with routed reviews (format 3).
+            old.pop("test_bases")
+            meta = engine.read_meta()
+            meta.pop("mspx_test_bases", None)
+            self.write(engine.meta, flow.yaml.safe_dump(meta))
+        engine.inputs()
+        rr = flow.key(engine.review_input, engine.report_hash("review"))
+        old["approve"]["inputs"] = old["review"]["inputs"] = rr
+        old["tasks"]["inputs"] = flow.key(rr, engine.plan_roots(), None, engine.tasks_hash)
+        flow.write_json(engine.state_file, old)
+
     def integrate(self):
         self.commit("feature plan")
         self.git("switch", "release/one")
