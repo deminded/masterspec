@@ -51,9 +51,9 @@ Read-only по отношению к артефактам: я нахожу ды�
 
 Перед детерминированными Python-проверками при недостающей зависимости используй
 `python -m pip install -r <masterspec-kernel-skill-dir>/scripts/requirements.txt`.
-OE pre-gate проверяет PyYAML до чтения артефактов; для `spec|code` также проверяет
-jsonschema и его зависимости. Отсутствующая зависимость даёт один BLOCKER с командой
-установки и ненулевой exit code; это сбой окружения, а не F2 каждого сайдкара.
+До чтения артефактов OE проверяет PyYAML и markdown-it-py. Для `spec|code` также нужны
+jsonschema и его зависимости. При сбое окружения выдай один BLOCKER с командой
+установки и ненулевым кодом выхода. Оценку F2 для отдельных файлов отложи до повторного запуска.
 
 1. preset=core (дефолт) — дешёвое ядро на каждом элементе: структполнота (+ раскладка: `python "<kernel>/scripts/check-layout.py" "<factory-root>" --check --scope spec-only` — каждый артефакт ↔ канонический подкаталог по `type:` из `artifact-routing.md`; вал в корень слоя = блокер структуры) → обязательный OE set-diff
    (для требований — `python "<kernel>/scripts/check-operational-envelope.py" "<factory-root>" --layer req`,
