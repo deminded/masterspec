@@ -20,6 +20,48 @@ STEP = """1. **Действие:** Запросите список. <!-- step:ba
 
 
 class MigrationReviewTests(unittest.TestCase):
+    def test_repairing_one_step_cannot_hide_loss_of_another_steps_last_nfr(self):
+        from change_projection import section_range
+
+        c = fixtures.WorkflowTest()
+        self.addCleanup(c.doCleanups)
+        c.fixture(open_release=False)
+        example = Path(__file__).resolve().parents[2] / "examples/operational-envelope-factory"
+        for layer in ("01-requirements", "02-specifications"):
+            shutil.copytree(example / layer, c.specs / layer, dirs_exist_ok=True)
+        slug = "tc-int-notification-load"
+        target = f"02-specifications/08-test-cases/{slug}.md"
+        source = c.specs / target
+        text = source.read_text(encoding="utf-8")
+        nfr = "nfr-notification#NFR-PERF-01"
+        start, end, _ = section_range(text, "## Шаги выполнения")
+        body = "\n".join(text.splitlines()[start:end]).strip("\n")
+        self.assertIn(" -> " + nfr, body)
+        damaged = text.replace("20 000 заданий CRM", "После tc-flt-send-notification/FLT-001: 20 000 заданий CRM")
+        self.assertNotEqual(damaged, text)
+        c.write(source, damaged)
+        c.commit("Existing invalid backlog and valid drain")
+        fixtures.flow.release.start(c.root, "one")
+        c.commit("Open first release")
+        fixtures.flow.release.feature(c.root, "send")
+        c.staged()
+        draft = c.change / "change.md"
+        template = (draft.read_text(encoding="utf-8").replace(fixtures.TARGET, target)
+                    .replace("function | fn-send", "test-integration | " + slug)
+                    .replace("## Delivery", "## Шаги выполнения"))
+        c.write(draft, template.replace("\nSent\n", "\n" + body.replace(" -> " + nfr, "") + "\n"))
+        c.write_route(slug)
+        c.start_review()
+        c.write_review()
+        for args in (("coverage", "--test-plan"), ("record", "review")):
+            with self.subTest(args=args):
+                result = c.cli(*args, ok=False)
+                self.assertIn(nfr + ": lost the last test step", str(result))
+        c.write(draft, template.replace("\nSent\n", "\n" + body + "\n"))
+        c.write_route(slug)
+        self.assertEqual(c.cli("coverage", "--test-plan")["errors"], [])
+        self.assertEqual(source.read_text(encoding="utf-8"), damaged)
+
     def test_only_changing_a_case_cannot_drop_its_last_evidence_or_hide_a_bad_step(self):
         from change_projection import section_range
 

@@ -42,6 +42,11 @@ if yaml is not None:
 def dependency_error(scope: str) -> str | None:
     """Check the selected layer's runtime before reading factory artifacts."""
     error = _YAML_IMPORT_ERROR
+    if error is None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError as exc:
+            error = str(exc)
     if error is None and scope in ("spec", "code"):
         try:
             from jsonschema import validators

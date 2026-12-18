@@ -301,6 +301,29 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                     for facet in ("OE-SOURCES", "OE-SECURITY"):
                         self.assertIn(f"{facet} unresolved AC AC-03", out.getvalue())
 
+    def test_acceptance_link_behavior_is_distinct_from_a_list_of_pointers(self) -> None:
+        original = (self.EXAMPLE / self.FUNCTION).read_text(encoding="utf-8")
+        actual = next(line for line in original.splitlines() if line.startswith("- AC-03:"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fn-send-notification.md"
+            for marker in ("", "- ", "* ", "+ ", "1. ", "2) ", "- [ ] "):
+                for statement, accepted in (
+                    ("Ссылка на AC-03 в протоколе встречи.", False),
+                    ("См. **AC-03** в протоколе встречи.", False),
+                    ("[AC-03](./minutes.md)", False),
+                    ("[AC-03][minutes]", False),
+                    ("Ссылка на [AC-03][minutes] в протоколе встречи.", False),
+                    ("Ссылка на AC-03 выше.", False),
+                    ("Ссылка на AC-03 открывает карточку критерия в новой вкладке.", True),
+                    ("Ссылка на [AC-03](./check) открывает карточку критерия.", True),
+                    ("Ссылка на AC-03 в карточке открывает выписку.", True),
+                    ("Ссылка на выписку открывает PDF.", True),
+                ):
+                    with self.subTest(marker=marker, statement=statement):
+                        path.write_text(original.replace(actual, "### AC-03\n" + marker + statement), encoding="utf-8")
+                        _, _, errors = CHECKER.parse_function(path)
+                        self.assertEqual(not errors, accepted, errors)
+
     def test_acceptance_definition_in_another_function_does_not_resolve(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "factory"

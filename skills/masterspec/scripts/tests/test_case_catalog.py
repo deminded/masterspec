@@ -470,6 +470,20 @@ class CaseCatalogTests(unittest.TestCase):
         self.assertEqual(self.query("АТ", "blocked", plan=plan)["cases"][0]["variants"][0]["blockers"],
                          [row["reason"]])
 
+    def test_a_valid_step_in_a_broken_case_still_protects_its_evidence(self):
+        lost = self.edited(LOAD, " -> " + PERFORMANCE, "")
+        elsewhere = self.edited(CONTRACT, "-> " + KEY, "-> " + KEY + " -> " + PERFORMANCE)
+        for old, new in (("20 000 заданий CRM", "После tc-flt-send-notification/FLT-001: 20 000 заданий CRM"),
+                         ("step:backlog", "step:peak"), ("1. **Действие:**", "1. **Проверка:**")):
+            with self.subTest(old=old):
+                before = self.edited(LOAD, old, new)
+                self.assertTrue(CaseIndex(before).case(LOAD).errors)
+                self.assertIn(PERFORMANCE + ": lost the last test step", check_changes(before, lost, ""))
+                self.assertFalse(check_changes(before, self.data, ""))
+                self.assertFalse(check_changes(before, {**lost, CONTRACT: elsewhere[CONTRACT]}, ""))
+        ambiguous = self.edited(LOAD, "step:backlog", "step:drain")
+        self.assertFalse(check_changes(ambiguous, lost, ""))
+
     def test_lost_last_evidence_is_distinct_from_existing_gaps_and_removed_norms(self):
         lost = self.edited(LOAD, " -> " + PERFORMANCE, "")
         self.assertIn(PERFORMANCE, self.query(plan=None, data=lost)["inventory"]["without_step"])

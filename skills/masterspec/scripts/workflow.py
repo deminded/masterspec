@@ -206,7 +206,7 @@ def task_snapshot(text):
 
 
 def published_task_hash(root, change, journal, current, matches):
-    """Some plan receipts kept literal checkbox marks below H3–H6.
+    """Some receipts normalized checkboxes in code or kept literal marks below H3–H6.
 
     Recover that hash only from the committed sync baseline, only for the same
     normalized tasks and only when it exactly matches the existing receipt.
@@ -222,9 +222,11 @@ def published_task_hash(root, change, journal, current, matches):
         path = (change / "tasks.md").relative_to(root).as_posix()
         text = git_output(root, "cat-file", "blob", f"{sha}:./{path}").decode("utf-8-sig")
         if task_snapshot(text)[0] == current:
-            previous = key(change_test_plan.task_document(text, raw_subgroup_marks=True).lines)
-            if matches(previous):
-                return previous
+            for raw in (False, True):
+                old = change_test_plan.task_document(text, raw_subgroup_marks=raw, legacy_blocks=True)
+                previous = key(old.lines)
+                if matches(previous):
+                    return previous
     except ValueError:
         pass  # An unavailable or malformed baseline cannot validate a different hash.
     return current
@@ -1216,6 +1218,12 @@ class Workflow:
             step = "feature-pr"
         elif prior and checks["sync"] == "stale":
             step, reason = "inspect-sync", "Modified package or journal after sync"
+            if self.uses_test_plan and self.tasks:
+                try:
+                    change_test_plan.check_tasks(self.tasks, self.state.get("test-plan", {}).get("checks", {}))
+                except ValueError as exc:
+                    checks["tasks"] = "stale"
+                    reason = str(exc)
         elif not self.branch["plan_ready"] or self.name not in self.branch["order"]:
             step = "release-plan"
         else:
@@ -1230,7 +1238,7 @@ class Workflow:
                 step = "wait-release-sync"
             elif not all(self.committed_receipt(n, receipt) for n, receipt in receipts.items()):
                 step = "commit-sync"
-            elif self.route == "implementation" and not all(self.checkboxes):
+            elif self.route == "implementation" and (not self.checkboxes or not all(self.checkboxes)):
                 step = "apply"
             else:
                 vi = self.verify_input(receipts)

@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from case_yaml import mapping, operations
 from change_projection import SCOPE, declared_review_sidecar, h2_title, header_text, visible_body_lines
+from evidence_markdown import Document, inline_text
 
 
 Snapshot = dict[str, bytes]
@@ -139,12 +140,26 @@ def definition_error(key: str, statement: str) -> str | None:
     first = _plain(statement.partition("\n")[0])
     if not substantive(first):
         return message
-    # A link can itself be the observable result. Treat "Ссылка на …" as
-    # a cross-reference only when its target is a criterion identifier.
-    if key.startswith("fn-") and re.match(
-            rf"^(?:(?:ссылк[аи]\s+на\s+)?[\[*_]*(?:AC-{IDENTIFIER}|A[0-9]+)(?![a-z0-9-])"
-            r"|(?:см\.?|смотри(?:те)?|see|refer to)\s+)", first, re.I):
-        return message
+    if key.startswith("fn-"):
+        # A list marker or link label cannot turn a pointer into an outcome.
+        # A sentence describing what the link does is still a valid criterion.
+        first = re.sub(r"^(?:(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)+", "", first)
+        first = inline_text(first).strip()
+        # A definition can be checked in isolation, without the document's
+        # reference-link destinations. Keep the ID of [AC-03][minutes] visible.
+        code = rf"(?:AC-{IDENTIFIER}|A[0-9]+)"
+        pointer = re.match(rf"^(?:ссылк[аи]\s+на\s+)?(?:\[{code}\](?:\[[^\]]*\])?|{code}(?![a-z0-9-]))",
+                           first, re.I)
+        if not substantive(first) or re.match(r"^(?:см\.?|смотри(?:те)?|see|refer to)\s+", first, re.I):
+            return message
+        if pointer:
+            tail = first[pointer.end():].strip()
+            location = re.fullmatch(r"выше|ниже|здесь|там же|(?:в|из|на)\s+"
+                                    r"(?:протокол|документ|описани|раздел|журнал|карточк|отч[её]т)\w*(?:\s+\S+)?",
+                                    tail.strip(DECORATION), re.I)
+            if not substantive(tail) or location or re.match(
+                    r"^(?:\.\d|(?:см\.?|смотри(?:те)?|see|refer to|ещ[её] предстоит|предстоит)\s+)", tail, re.I):
+                return message
     for line in map(_plain, statement.splitlines()):
         if (match := BDD.match(line)) and not substantive(line[match.end():]):
             return message
@@ -252,18 +267,22 @@ def _resolved_result(matches: list[Action]) -> str:
     return step_fields(matches[0].block)[2]
 
 
-def resolvable_steps(text: str) -> set[str]:
-    """Find live addresses even if a different numbered item breaks the case grammar."""
-    result = set()
+def resolvable_evidence(text: str) -> dict[str, list[str]]:
+    """Keep the address and outcome links of each independently usable old step."""
+    result = {}
     for anchor, matches in _anchored_actions(text).items():
         if not re.fullmatch(STEP_ID, anchor):
             continue
         try:
-            _resolved_result(matches)
+            outcome = _resolved_result(matches)
         except ValueError:
             continue
-        result.add(anchor)
+        result[anchor] = sorted(set(EVIDENCE.findall(outcome)))
     return result
+
+
+def resolvable_steps(text: str) -> set[str]:
+    return set(resolvable_evidence(text))
 
 
 def _step_result(after: Snapshot, link: str) -> str:
@@ -298,23 +317,26 @@ def table_cells(line: str) -> list[str]:
 def rows(text: str, section: str):
     active = False
     in_table = False
-    for line in visible_body_lines(text):
+    document = Document(text)
+    for i, line in enumerate(document.lines):
         if title := h2_title(line):
             active = title.casefold() == section.casefold()
             in_table = False
             continue
+        if active and i in document.nested_tables:
+            raise ValueError(f"Nested table in ## {section} at line {i + 1}")
         line = line.strip()
         if not active or not line or re.match(r"^(?:(?:#{1,6}|[-*+]|\d+[.)])\s|>)", line):
             in_table = False
             continue
         cells = table_cells(line)
         if not cells:
-            if in_table and re.fullmatch(r"FLT-[A-Z0-9-]+", _plain(line)):
-                yield [_plain(line)]  # Truncated rows still participate in duplicate checks.
+            if in_table and re.fullmatch(r"FLT-[A-Z0-9-]+", fault := inline_text(line, document.env).strip()):
+                yield [fault]  # Truncated rows still participate in duplicate checks.
             in_table = False
             continue
         if section == "Матрица отказов":
-            cells[0] = _plain(cells[0]).strip("*_")
+            cells[0] = inline_text(cells[0], document.env).strip()
         if cells[0] in ("Пункт", "Сосед", "fault-id") or re.fullmatch(r":?-+:?", cells[0]):
             in_table = True
             continue
@@ -356,6 +378,7 @@ class SourceIndex:
         self._clauses = {}
         self._operations = {}
         self._metadata = {}
+        self._headers = {}
         self._types = None
 
     def source(self, slug: str) -> str:
@@ -363,12 +386,18 @@ class SourceIndex:
             raise ValueError(f"missing or ambiguous owner: {slug}")
         return self.paths[slug]
 
+    def _header(self, slug: str) -> dict:
+        if slug not in self._headers:
+            data = self.data[self.source(slug)]
+            header = header_text(data.decode("utf-8-sig"))
+            self._headers[slug] = mapping(header) if header else {}
+        return self._headers[slug]
+
     def metadata(self, slug: str) -> dict:
         if slug not in self._metadata:
             if self._types is None:
                 self._types, _ = SCOPE.routing_types()
-            data = self.data[self.source(slug)]
-            meta = mapping(header_text(data.decode("utf-8-sig")))
+            meta = self._header(slug)
             prefix = next((name for name in self._types if slug.startswith(name + "-")), "")
             kind = meta.get("type")
             if (not prefix or not isinstance(kind, str) or self._types.get(kind) != self._types[prefix]
@@ -382,8 +411,17 @@ class SourceIndex:
             self._clauses[slug] = clauses(slug, self.data[self.source(slug)], reject_duplicates=True)
         return self._clauses[slug]
 
-    def check_clause(self, key: str) -> None:
+    def active_source(self, ref: str, factory: str | None = None) -> dict:
+        """A readable address is not evidence if the owner has been retired."""
+        slug = re.split("[#/]", ref)[0]
+        meta = self._header(slug)
+        if meta.get("status") == "deprecated" or (factory and meta.get("factory", factory) != factory):
+            raise ValueError(f"retired or foreign source: {ref}")
+        return meta
+
+    def check_clause(self, key: str, factory: str | None = None) -> None:
         slug = key.split("#")[0]
+        self.active_source(key, factory)
         definition = self.norms(slug).get(key)
         if definition is None:
             raise ValueError(f"unresolved clause: {key}")
@@ -422,19 +460,18 @@ class SourceIndex:
                 raise ValueError(f"unresolved surface point: {target}")
 
     def check_fault(self, ref: str, tc: str, factory: str | None = None) -> None:
-        if factory is None and (header := header_text(_test_case(self.data, tc))):
-            factory = mapping(header).get("factory")
+        if factory is None:
+            factory = self.active_source(tc).get("factory")
+        self.active_source(ref, factory)
         for target in fault_sources(self.data, ref, tc):
             owner = re.split("[#/]", target)[0]
             if owner not in self.paths:
                 raise ValueError(f"{ref}: missing fault outcome source: {target}")
             try:
-                path = self.source(owner)
+                meta = self.active_source(target, factory)
                 # Older standalone coverage snapshots may have no frontmatter.
-                if factory is not None or header_text(self.data[path].decode("utf-8-sig")):
-                    meta = self.metadata(owner)
-                    if meta.get("status") == "deprecated" or (factory and meta.get("factory", factory) != factory):
-                        raise ValueError(f"retired or foreign fault outcome source: {target}")
+                if factory is not None or meta:
+                    self.metadata(owner)
                 if "#" in target:
                     self.check_clause(target)
                 elif "/" in target:
@@ -446,12 +483,13 @@ class SourceIndex:
 def step_faults(index: SourceIndex, link: str) -> set[str]:
     """Resolve the evidence in the selected result and return its fault IDs."""
     result = _step_result(index.data, link)
+    factory = index.active_source(link).get("factory")
     refs = set(EVIDENCE.findall(result))
     faults = {ref for ref in refs if ref.startswith("tc-flt-")}
     for ref in sorted(faults):
-        index.check_fault(ref, link.split("#")[0])
+        index.check_fault(ref, link.split("#")[0], factory)
     for ref in sorted(refs - faults):
-        index.check_clause(ref)
+        index.check_clause(ref, factory)
     return faults
 
 

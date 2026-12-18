@@ -5,6 +5,7 @@ import re
 from typing import NamedTuple
 
 from change_projection import SCOPE, h2_title, require, visible_body_lines
+from evidence_markdown import Document, inline_text
 from norm_coverage import (CLAUSE, END, FAULT, SLUG, STEP, SourceIndex, clause_changes, rows,
                            step_faults, substantive, table_cells)
 
@@ -23,7 +24,7 @@ BOUND = re.compile(
 ADDRESS = re.compile(rf"(?:{CLAUSE}|{FAULT}|{STEP.pattern})")
 OWNER = re.compile(rf"(?:[a-z]+-{SLUG}|00-glossary)")
 CRITERION = re.compile(r"^\s*(?:\|\s*|(?:[-*+]|\d+[.)]|#{3,6})\s+(?P<box>\[[ xX]\]\s+)?)?"
-                       r"[*_`]{0,2}(?P<code>A[0-9]+)(?![A-Za-z0-9])[*_`]{0,2}")
+                       r"(?P<code>A[0-9]+)(?![A-Za-z0-9])")
 ISSUE = r"(?:[A-Z][A-Z0-9_]*-[0-9]+|#[0-9]+)"
 ISSUE_URL = r"https?://[^\s/()<>\[\]]+/(?:[^\s()<>]|\([^\s()<>]*\))+"
 DEFECT = re.compile(r"(?i:\b(?:дефект|defect)\b)\s*[:=]?\s*"
@@ -35,27 +36,32 @@ TASK_LINK = re.compile(rf"\bTP:([\w-]+){END}")
 class Check(NamedTuple):
     basis: tuple[str, ...]
     level: str
+    action: str
+    expected: str
 
 
-def sections(text, *titles):
+def sections(document: Document, *titles):
     result = {}
     section = None
-    for line in visible_body_lines(text):
-        if title := h2_title(line):
+    for i, line in enumerate(document.lines):
+        if i in document.headings and (title := h2_title(line)):
             section = title.casefold() if title.casefold() in titles else None
             if not section:
                 continue
             require(section not in result, f"Duplicate section: {title}")
             result[section] = []
         elif section:
-            result[section].append(line.strip())
+            if section in ("проверки", "результаты тест-плана"):
+                require(i not in document.nested_tables,
+                        f"Nested table in ## {section} at line {i + 1}. Move it outside the quote or list.")
+            result[section].append((i, line.strip()))
     return result
 
 
-def table(lines, header):
+def table(document, lines, header):
     """Keep IDs visible and unambiguous across multiple groups of checks."""
     state = "header"
-    for line in lines:
+    for i, line in lines:
         if not line or re.match(r"^(?:(?:#{1,6}|[-*+]|\d+[.)])\s|>|(?:---+|\*\*\*+)$)", line):
             require(state != "divider", "Missing table divider")
             state = "header"
@@ -78,6 +84,9 @@ def table(lines, header):
             state = "row"
         else:
             require(state == "row", f"Expected columns: {' | '.join(header)}")
+            # Markdown may also render a pipe-delimited paragraph, or pad a
+            # short row. Require both a rendered row and the exact source width.
+            require(i in document.table_rows, f"Expected a Markdown table at line {i + 1}: {line}")
             yield cells
     require(state != "divider", "Missing table divider")
 
@@ -86,12 +95,13 @@ def parse(text: str) -> dict[str, Check]:
     require(text.strip(), "Missing test-plan.md. Run /mspx-test-plan")
     if binding := BOUND.search(text):
         raise ValueError(f"test-plan.md: execution binding {binding[0]!r}")
-    body = sections(text, "условия и данные", "проверки", "восстановление")
+    document = Document(text)
+    body = sections(document, "условия и данные", "проверки", "восстановление")
     for title in ("Условия и данные", "Восстановление"):
-        require(any(substantive(line) for line in body.get(title.casefold(), [])),
+        require(any(substantive(line) for _, line in body.get(title.casefold(), [])),
                 f"test-plan.md: fill in ## {title}")
     checks = {}
-    for name, basis, action, expected, level in table(body.get("проверки", []), HEADERS):
+    for name, basis, action, expected, level in table(document, body.get("проверки", []), HEADERS):
         require(re.fullmatch(ID, name) and name not in checks, f"Invalid or duplicate test-plan ID: {name}")
         require(level.casefold() in LEVELS, f"{name}: expected one of {', '.join(LEVELS)}")
         require(substantive(action) and substantive(expected, outcome=True),
@@ -99,7 +109,7 @@ def parse(text: str) -> dict[str, Check]:
         refs = tuple(v.strip().strip("`") for v in re.split(r"[,;]", basis))
         require(all(v == "§8" or re.fullmatch(r"A[0-9]+", v) or ADDRESS.fullmatch(v)
                     or OWNER.fullmatch(v) for v in refs), f"{name}: invalid basis: {basis}")
-        checks[name] = Check(refs, level.casefold())
+        checks[name] = Check(refs, level.casefold(), action, expected)
     require(checks, "test-plan.md: missing rows in ## Проверки")
     require(any(c.level != "наблюдение" for c in checks.values()), "test-plan.md: only observations")
     return checks
@@ -123,15 +133,17 @@ def route_errors(checks, route):
 
 def acceptance_criteria(change):
     """Keep the original line numbers for ambiguous or malformed local IDs."""
-    lines = visible_body_lines(change)
+    document = Document(change)
+    lines = document.lines
     start = next((i for i, line in enumerate(lines) if re.match(r"^##\s+8(?:\.|\s|$)", line)), None)
     criteria = SCOPE.section(lines, "8", 2) if start is not None else []
     named, errors = {}, []
     for number, line in enumerate(criteria, (start or 0) + 2):
+        line = inline_text(line, document.env)
         if not (match := CRITERION.match(line)):
             continue
         code = match["code"]
-        if not re.match(r"\s*(?:[):|—–]|\.(?=[*_`]{0,2}(?:\s|$))|-(?=\s))", line[match.end():]):
+        if not re.match(r"\s*(?:[):|—–]|\.(?=\s|$)|-(?=\s))", line[match.end():]):
             if match["box"]:
                 continue  # Free-form legacy checklist, e.g. a paper size.
             errors.append(f"change.md §8 line {number}: expected {code}. <criterion>")
@@ -151,11 +163,15 @@ def reference_errors(checks, change, before, after, route, *, published=None):
     # retirement. Live references always resolve in the final tree.
     own_after = after if published is None else published
     changes = clause_changes(before, own_after)
-    removed = {row[0] for row in rows(route, "Покрытие норм") if changes.get(row[0]) == "removed"}
+    mappings = list(rows(route, "Покрытие норм"))
+    removed = {row[0] for row in mappings if changes.get(row[0]) == "removed"}
     deleted = {p.rsplit("/", 1)[-1][:-3] for p in before.keys() - own_after.keys() if p.endswith(".md")}
     # Older changes have free-form §8 checklists. Only explicitly labelled
     # acceptance outcomes can be compared mechanically, not housekeeping items.
     has_criteria, named, errors = acceptance_criteria(change)
+    for row in mappings:
+        if len(row) >= 2 and row[1] == "removed" and row[0] not in removed:
+            errors.append(f"{row[0]}: expected removed in this package, found {changes.get(row[0], 'unchanged')}")
     covered = {ref for check in checks.values() if check.level != "наблюдение" for ref in check.basis}
     for missing in sorted(named - covered):
         errors.append(f"missing check for change.md §8 {missing}")
@@ -170,7 +186,7 @@ def reference_errors(checks, change, before, after, route, *, published=None):
             elif re.fullmatch(CLAUSE, ref):
                 (previous if ref in removed else index).check_clause(ref)
             elif not re.fullmatch(FAULT, ref):
-                (previous if ref in deleted else index).source(ref)
+                (previous if ref in deleted else index).active_source(ref)
         except ValueError as exc:
             errors.append(f"{ref}: {exc}" if STEP.fullmatch(ref) else str(exc))
     for name, check in checks.items():
@@ -188,14 +204,17 @@ class TaskDocument(NamedTuple):
     error: str | None = None
 
 
-def task_document(text: str, *, raw_subgroup_marks=False) -> TaskDocument:
+def task_document(text: str, *, raw_subgroup_marks=False, legacy_blocks=False) -> TaskDocument:
     """Derive the stable plan, progress and TP links from the same task boundaries."""
     doc = TaskDocument([], [], set())
     numbered = progress = subgroup = False
     examples = description = None
     interrupted = False
     checkbox = re.compile(r"^(\s*)[-*]\s+\[([ xX])\]\s+\S")
-    for raw, line in zip(text.splitlines(), visible_body_lines(text)):
+    # Legacy visibility is only used to reproduce a receipt from its Git baseline.
+    document = None if legacy_blocks else Document(text)
+    lines = document.lines if document else visible_body_lines(text)
+    for i, (raw, line) in enumerate(zip(text.splitlines(), lines)):
         if title := h2_title(line):
             numbered = bool(re.match(r"\d+\.(?:\s|$)", title))
             progress = title in ("Статус выполнения", "Лог изменений")
@@ -216,7 +235,8 @@ def task_document(text: str, *, raw_subgroup_marks=False) -> TaskDocument:
         if raw.startswith("> **Статус**:"):
             interrupted = True
             continue
-        if numbered and examples is None and (marker := checkbox.match(line)) and checkbox.match(raw):
+        if (numbered and examples is None and (marker := checkbox.match(line)) and checkbox.match(raw)
+                and (not document or i in document.list_items)):
             doc.checked.append(marker[2].lower() == "x")
             if not (subgroup and raw_subgroup_marks):
                 raw = raw[:marker.start(2)] + " " + raw[marker.end(2):]
@@ -233,7 +253,7 @@ def task_document(text: str, *, raw_subgroup_marks=False) -> TaskDocument:
                 description = None
         interrupted = False
         if description is not None:
-            doc.links.update(TASK_LINK.findall(line))
+            doc.links.update(TASK_LINK.findall(inline_text(line, document.env) if document else line))
         doc.lines.append(raw)
     return doc
 
@@ -255,7 +275,8 @@ def check_results(body, checks, change=None):
         required.update(named)
     seen, confirmed, failures, defects = set(), set(), {}, []
     results = "результаты тест-плана"
-    for name, result, evidence in table(sections(body, results).get(results, []), RESULTS):
+    document = Document(body)
+    for name, result, evidence in table(document, sections(document, results).get(results, []), RESULTS):
         require(name in checks and name not in seen, f"Unknown or duplicate test-plan result: {name}")
         seen.add(name)
         allowed = {"блокер": ("PASS",), "важное": ("PASS", "FAIL"), "наблюдение": ("OBSERVED",)}
@@ -267,7 +288,9 @@ def check_results(body, checks, change=None):
             if criteria := required.intersection(checks[name].basis):
                 failures[name] = sorted(criteria)
             fact, references = DEFECT.subn("", evidence)
-            if not references or not substantive(re.sub(ISSUE_URL, "", fact), outcome=True):
+            fact = inline_text(fact, document.env, omit_links=True)
+            fact = re.sub(rf"{ISSUE_URL}|(?<!\w){ISSUE}(?!\w)", "", fact)
+            if not references or not substantive(fact, outcome=True):
                 defects.append(name)
     require(seen == checks.keys(), f"Missing test-plan results: {sorted(checks.keys() - seen)}")
     missing = (required - confirmed).union(*failures.values())

@@ -20,6 +20,90 @@ REPORT = (fixtures.RESULTS + "| R1 | FAIL | Статус сброшен, деф�
 
 
 class PlanDocumentTests(unittest.TestCase):
+    def test_only_top_level_tables_can_register_checks_or_confirm_results(self):
+        checks = plan.parse(fixtures.PLAN)
+        planned = fixtures.PLAN.split("## Проверки\n")[1].split("## Восстановление")[0]
+        results = fixtures.RESULTS.split("\n", 1)[1]
+        for prefix in ("> ", "  > ", ">> ", "> > ", ">"):
+            with self.subTest(prefix=prefix):
+                second = "\n".join(prefix + s for s in results.replace("PASS", "FAIL").splitlines())
+                with self.assertRaisesRegex(ValueError, "table|D1"):
+                    plan.check_results(fixtures.RESULTS + "\n" + second, checks)
+                nested = "\n".join(prefix + s for s in planned.replace("D1", "B2").splitlines())
+                with self.assertRaisesRegex(ValueError, "table|B2"):
+                    plan.parse(fixtures.PLAN.replace(planned, planned + "\n" + nested + "\n"))
+        for indent in ("    ", "\t", "     "):
+            with self.subTest(indent=indent):
+                def example(body):
+                    return "\n" + "".join(indent + line + "\n" for line in body.splitlines())
+                with self.assertRaisesRegex(ValueError, "D1|table"):
+                    plan.check_results(fixtures.RESULTS.replace(results, example(results)), checks)
+                with self.assertRaises(ValueError):
+                    plan.parse(fixtures.PLAN.replace(planned, example(planned)))
+                plan.check_results(fixtures.RESULTS + example(results.replace("PASS", "FAIL")), checks)
+        plan.check_results(fixtures.RESULTS + "\n> Сохранить отчёт.\n", checks)
+
+    def test_table_like_text_in_a_paragraph_list_or_pre_is_not_a_result(self):
+        table = fixtures.RESULTS.split("\n", 1)[1]
+        checks = plan.parse(fixtures.PLAN)
+        for prefix, indent, end in (("Пояснение\n", "    ", ""), ("> Цитата\n", "", ""),
+                                    ("<pre>\n", "", "</pre>\n"), ("- Список\n\n", "  ", "")):
+            with self.subTest(prefix=prefix):
+                text = prefix + "".join(indent + line + "\n" for line in table.splitlines()) + end
+                with self.assertRaisesRegex(ValueError, "table|D1"):
+                    plan.check_results(fixtures.RESULTS.replace(table, text), checks)
+                plan.check_results(fixtures.RESULTS.replace(table, prefix + end + "\n" + table), checks)
+
+    def test_task_code_in_list_context_never_contributes_progress_or_tp_links(self):
+        head = "## 1. Доставка\n### Тестирование\n- [ ] 1.1 Проверить доставку\n\n"
+        checks = plan.parse(fixtures.PLAN)
+        for fence in ("```", "~~~~"):
+            for indent in ("  ", "   ", "    ", "     ", "\t", "      "):
+                with self.subTest(indent=indent, marker=fence):
+                    body = "".join(indent + line + "\n" for line in
+                                   (fence + "md", "- [x] Образец TP:D1", "  TP:D1", fence))
+                    doc = plan.task_document(head + body)
+                    self.assertEqual(doc.checked, [False])
+                    self.assertFalse(doc.links)
+                    with self.assertRaisesRegex(ValueError, "D1"):
+                        plan.check_tasks(doc, checks)
+                    plan.check_tasks(head.replace("доставку", "доставку TP:D1") + body, checks)
+        doc = plan.task_document(head + "      - [x] Пример TP:X\n\n  - [x] Подзадача TP:D1")
+        self.assertEqual((doc.checked, doc.links), ([False, True], {"D1"}))
+        for sample in ("<pre>\n- [x] Пример TP:D1\n</pre>", "Пояснение\n    - [x] Пример TP:D1"):
+            with self.subTest(sample=sample):
+                doc = plan.task_document(head + sample)
+                self.assertEqual((doc.checked, doc.links), ([False], set()))
+        doc = plan.task_document(head.rstrip() + "\n  <pre>\n  - [x] Пример TP:D1\n"
+                                 "  ## Лог изменений\n  </pre>\n- [ ] Повтор TP:R1")
+        self.assertEqual((doc.checked, doc.links), ([False, False], {"R1"}))
+
+    def test_compound_emphasis_preserves_criterion_ids_separators_and_duplicates(self):
+        one = plan.parse(fixtures.PLAN.replace("fn-send", "A1"))
+        both = plan.parse(fixtures.PLAN.replace("fn-send", "A1, A2"))
+        base = "## 8. Приёмка\n- [ ] A1. Принять документ.\n- [ ] A4 используется как формат листа.\n"
+        for text in ("**`A2`**.", "***A2***.", "___A2___.", "``A2``.", "*`A2`*:", "**_A2._**",
+                     "**[A2](./criteria.md)**.", "[`A2`](./check).", "***A2.***"):
+            with self.subTest(code=text):
+                change = base + "- [ ] " + text + " Не доставлять повторно."
+                self.assertIn("A2", " ".join(plan.reference_errors(one, change, {}, {}, "")))
+                self.assertFalse(plan.reference_errors(both, change, {}, {}, ""))
+                self.assertIn("duplicate A1", " ".join(plan.acceptance_criteria(change.replace("A2", "A1"))[2]))
+
+    def test_defect_id_and_additional_links_do_not_make_an_observation(self):
+        checks = plan.parse(fixtures.PLAN.replace(ROW, MORE))
+        for link in ("([карточка](https://tracker.example/42))", "[BUG-42](https://tracker.example/(42))",
+                     "([**карточка**](https://tracker.example/42))", "(https://tracker.example/42)",
+                     "[подробнее](./details.md)", "<https://tracker.example/42>",
+                     "[задача][ticket]", "![карточка](details.png)", "([BUG-42](./issue) и #42)"):
+            with self.subTest(link=link):
+                report = REPORT.replace("дефект ABC-4", "дефект BUG-42 " + link)
+                report += "\n[ticket]: https://tracker.example/42\n"
+                with self.assertRaisesRegex(ValueError, "R1"):
+                    plan.check_results(report.replace("Статус сброшен, ", ""), checks)
+                plan.check_results(report, checks)
+        plan.check_results(REPORT.replace("Подтверждение доставки получено", "https://results.example/123"), checks)
+
     def test_one_success_cannot_cover_a_failed_second_variant_of_a_named_criterion(self):
         doc = fixtures.PLAN.replace(ROW, MORE).replace("fn-send", "A1")
         for basis in ("A1", "fn-send, A1", "A1, A2"):
@@ -162,6 +246,39 @@ class PlanDocumentTests(unittest.TestCase):
         self.assertEqual(flow.task_snapshot(base), flow.task_snapshot(base + "> **Статус**: TP:D1"))
         self.assertNotEqual(flow.task_snapshot(base)[0], flow.task_snapshot(base + "  TP:D1")[0])
 
+    def test_live_steps_matrices_and_direct_references_require_applicable_owners(self):
+        example = SAMPLE.parents[2] / "masterspec/examples/operational-envelope-factory"
+        data = {p.relative_to(example).as_posix(): p.read_bytes() for p in example.rglob("*") if p.is_file()}
+        key = "nfr-notification#NFR-PERF-01"
+        direct = "tc-int-notification-load#drain"
+        via_fault = "tc-int-channel-unavailable#pending"
+        for owner, ref in (("nfr-notification", key), ("nfr-notification", "nfr-notification"),
+                           ("nfr-notification", direct), ("tc-int-notification-load", direct),
+                           ("tc-flt-send-notification", via_fault), ("tc-int-channel-unavailable", via_fault)):
+            path = next(p for p in data if p.endswith("/" + owner + ".md"))
+            checks = plan.parse(fixtures.PLAN.replace("fn-send", ref))
+            self.assertFalse(plan.reference_errors(checks, "", {}, data, ""))
+            with self.subTest(owner=owner, ref=ref):
+                retired = data[path].replace(b"status: draft", b"status: deprecated")
+                self.assertNotEqual(data[path], retired)
+                errors = plan.reference_errors(checks, "", {}, {**data, path: retired}, "")
+                self.assertIn(owner, " ".join(errors))
+                self.assertIn("retired", " ".join(errors))
+
+    def test_a_removed_route_is_checked_against_the_owners_own_publication(self):
+        key = "alg-page#rule-9"
+        before = {"alg-page.md": "## Правила\n9. Вернуть ответ.\n".encode()}
+        removed = {"alg-page.md": "## Правила\n7. Выдать страницу.\n".encode()}
+        kept = {"alg-page.md": "## Правила\n9. Вернуть ответ и время.\n".encode()}
+        route = f"## Покрытие норм\n| {key} | removed | Снято по решению владельца. |\n"
+        checks = plan.parse(fixtures.PLAN.replace("fn-send", key))
+        for published in (before, kept):
+            for final in (removed, kept):
+                with self.subTest(published=published, final=final):
+                    errors = plan.reference_errors(checks, "", before, final, route, published=published)
+                    self.assertIn("removed", " ".join(errors))
+        self.assertFalse(plan.reference_errors(checks, "", before, kept, route, published=removed))
+
     def test_removal_with_a_post_removal_step_uses_opposite_sides_of_the_delta(self):
         key, link = "alg-temperature#rule-9", "tc-int-card#zero"
         alg, case = "alg-temperature.md", "02-specifications/08-test-cases/tc-int-card.md"
@@ -302,6 +419,74 @@ class PlanWorkflowTests(unittest.TestCase):
         self.c.setUp()
         self.doc = self.c.change / "test-plan.md"
 
+    def test_quoted_failure_and_code_only_pass_both_block_positive_verification(self):
+        c = self.c
+        c.staged()
+        c.planned()
+        c.integrate()
+        c.publish()
+        report = c.change / "implementation-verification.md"
+        table = fixtures.RESULTS.split("\n", 1)[1]
+        failure = "\n".join("> " + line for line in table.replace("PASS", "FAIL").splitlines())
+        indented = "\n".join("    " + line for line in table.splitlines())
+        for result in (fixtures.RESULTS + "\n" + failure, fixtures.RESULTS.replace(table, "\n" + indented)):
+            with self.subTest(result=result):
+                token = c.cli("begin", "verify")["report_inputs"]["verify"]
+                c.write_verification(token, "PASS", "Delivery evidence")
+                c.write(report, report.read_text(encoding="utf-8").replace(fixtures.RESULTS, result))
+                error = c.cli("record", "verify", "--verdict", "pass", ok=False)["error"]
+                self.assertRegex(error, "D1|table")
+                c.cli("gate", "certify", ok=False)
+        self.assertEqual(c.verified()["next"], "certify")
+
+    def test_indented_fenced_example_cannot_be_the_only_link_in_a_task_group(self):
+        c = self.c
+        c.staged("implementation")
+        c.planned("implementation")
+        tasks = c.change / "tasks.md"
+        text = ("## 1. Доставка\n### Тестирование\n- [ ] 1.1 Проверить доставку\n\n"
+                "    ```md\n    - [x] Образец TP:D1\n    ```\n")
+        c.write(tasks, text)
+        self.assertIn("D1", c.cli("record", "tasks", ok=False)["error"])
+        c.write(tasks, text.replace("доставку", "доставку TP:D1"))
+        self.assertEqual(c.cli("record", "tasks")["next"], "feature-pr")
+        self.assertEqual(flow.task_snapshot(tasks.read_text(encoding="utf-8"))[1].checked, [False])
+
+    def test_published_example_preserves_the_receipt_but_cannot_supply_a_missing_task_link(self):
+        for real_link in ("", " TP:D1"):
+            with self.subTest(real_link=real_link):
+                c = fixtures.WorkflowTest()
+                self.addCleanup(c.doCleanups)
+                c.setUp()
+                c.staged("implementation")
+                c.planned("implementation")
+                path = c.change / "tasks.md"
+                tasks = ("## 1. Доставка\n### Тестирование\n- [ ] 1.1 Передать" + real_link +
+                         "\n\n    ```md\n    - [x] Образец TP:D1\n    ```\n")
+                c.write(path, tasks)
+                parse = plan.task_document
+                with patch.object(plan, "task_document", lambda text, **kw: parse(text, legacy_blocks=True)):
+                    c.cli("record", "tasks")
+                    c.integrate()
+                    c.publish()
+                    c.write(path, tasks.replace("[ ]", "[x]"))
+                    self.assertEqual(c.verified("pass")["tasks_total"], 2)
+                    c.commit("Both checkboxes marked")
+                    self.assertEqual(c.certified()["next"], "release-complete")
+                status = c.cli("status")
+                self.assertEqual((status["tasks_total"], status["tasks_complete"]), (1, 1))
+                c.cli("gate", "certify", ok=False)
+                if not real_link:
+                    self.assertEqual(status["next"], "inspect-sync")
+                    self.assertIn("D1", status["reason"])
+                    continue
+                self.assertEqual((status["checks"]["sync"], status["next"]), ("pass", "verify"))
+                c.write(path, tasks.replace("Образец", "Другой текст"))
+                self.assertEqual(c.cli("status")["next"], "inspect-sync")
+                c.write(path, tasks.replace("[ ]", "[x]"))
+                self.assertEqual(c.verified("pass")["next"], "certify")
+                self.assertEqual(c.certified()["next"], "release-complete")
+
     def test_threshold_after_an_ac_mention_blocks_review_without_a_route(self):
         c = self.c
         prefix = ("### AC-01\nОплата отклоняется при превышении лимита.\n"
@@ -318,6 +503,22 @@ class PlanWorkflowTests(unittest.TestCase):
         self.assertIn("no test step", " ".join(coverage["errors"]))
         c.write_review()
         self.assertIn("fn-send#AC-01", c.cli("record", "review", ok=False)["error"])
+
+    def test_missing_emphasized_criterion_blocks_review_until_the_plan_covers_it(self):
+        c = self.c
+        c.staged()
+        change = c.change / "change.md"
+        c.write(change, change.read_text(encoding="utf-8") +
+                "## 8. Приёмка\n- [ ] A1. Адресат получил сообщение.\n- [ ] **`A2`**. Повтор не доставляется.\n")
+        c.write_route()
+        c.start_review("A1")
+        c.write_review()
+        for args in (("coverage", "--test-plan"), ("record", "review")):
+            with self.subTest(args=args):
+                self.assertIn("missing check for change.md §8 A2", str(c.cli(*args, ok=False)))
+        c.start_review("A1, A2")
+        c.write_review()
+        self.assertEqual(c.cli("record", "review")["next"], "approval")
 
     def test_literal_markers_preserve_a_second_blocker_through_registration_and_verify(self):
         c = self.c
@@ -433,7 +634,7 @@ class PlanWorkflowTests(unittest.TestCase):
         c.staged()
         c.write_route()
 
-    def prepare_page(self):
+    def prepare_page(self, *, direct=False, extra_fault=""):
         c = self.c
         c.fixture(open_release=False)
         alg = "02-specifications/03-algorithms/alg-page.md"
@@ -441,15 +642,29 @@ class PlanWorkflowTests(unittest.TestCase):
         rule = "alg-page#rule-9"
         remaining = "7. Размер от 1 до 100."
         original = "---\ntype: algorithm\nslug: alg-page\nform: procedural\n---\n## Правила\n" + remaining + "\n"
+        if direct:
+            original = original.replace("form:", "status: draft\nform:")
+        evidence = rule if direct else "tc-flt-page/FLT-003"
         c.write(c.specs / alg, original + "9. При превышении выдать отказ 403.\n")
         c.write(cases / "tc-int-page.md", "## Шаги выполнения\n1. **Действие:** Запросить. <!-- step:limit -->\n"
-                "   **Тестовые данные:** 150\n   **Ожидаемый результат:** Отказ 403. -> tc-flt-page/FLT-003\n")
+                f"   **Тестовые данные:** 150\n   **Ожидаемый результат:** Отказ 403. -> {evidence}\n")
         c.write(cases / "tc-flt-page.md", "## Матрица отказов\n"
-                f"| FLT-003 | шаг 3 | business-reject | — | отказ 403 | -> {rule} | feasible | -> tc-int-page |\n")
+                f"| FLT-003 | шаг 3 | business-reject | — | отказ 403 | -> {rule} | feasible | -> tc-int-page |\n"
+                + extra_fault)
         self.start_release()
         return alg, rule, original, remaining
 
-    def publish_pair(self, order):
+    def test_legacy_matrix_cannot_silently_select_the_unlinked_spelling_of_a_duplicate(self):
+        c = self.c
+        self.prepare_page(extra_fault="| [FLT-003](./log.md) | шаг 3 | business-reject | — | отказ 409 | "
+                                      "-> alg-absent#rule-5 | feasible | -> tc-int-page |\n")
+        c.start_review("fn-send, tc-int-page#limit, tc-flt-page/FLT-003")
+        c.write_review()
+        for args in (("coverage", "--test-plan"), ("record", "review")):
+            with self.subTest(args=args):
+                self.assertIn("expected one feasible fault row", str(c.cli(*args, ok=False)))
+
+    def publish_pair(self, order, *, extra_rule=""):
         c = self.c
         alg, rule, original, remaining = self.prepare_page()
 
@@ -487,13 +702,52 @@ class PlanWorkflowTests(unittest.TestCase):
             c.change = c.changes / "retire"
         c.cli("gate", "sync")
         old = flow.file_hash(c.specs / alg)
-        c.write(c.specs / alg, original)
+        c.write(c.specs / alg, original + extra_rule)
         c.write(c.change / "apply-report.md", "certification: pending")
         c.write(c.change / "apply-transaction.json", json.dumps({"baseline_sha": baseline, "targets": [
             {"path": alg, "before_sha256": old, "after_sha256": flow.file_hash(c.specs / alg)}]}))
         c.cli("record", "sync")
         c.commit("Rule 9 retired")
         return rule
+
+    def test_declared_retirement_must_have_happened_in_this_publication(self):
+        c = self.c
+        rule = self.publish_pair(["send", "retire"], extra_rule="9. Вернуть результат и время ответа.\n")
+        status = c.cli("status")
+        self.assertIn(rule, status["reason"])
+        self.assertIn("removed", status["reason"])
+        token = c.cli("begin", "verify")["report_inputs"]["verify"]
+        c.write_verification(token, "N/A", "Check publication")
+        self.assertIn(rule, c.cli("record", "verify", "--verdict", "na", ok=False)["error"])
+        c.cli("gate", "certify", ok=False)
+
+    def test_deprecated_direct_step_owner_cannot_receive_even_fresh_positive_evidence(self):
+        c = self.c
+        alg, rule, _, _ = self.prepare_page(direct=True)
+        owner = c.specs / alg
+        original = owner.read_text(encoding="utf-8")
+        c.start_review("fn-send, tc-int-page#limit")
+        c.write_review()
+        c.cli("record", "review")
+        c.cli("record", "approve", "--basis", "Delivery confirmed")
+        c.write(c.change / "tasks.md", "## 1. Доставка\n- [ ] Передать TP:D1\n")
+        c.cli("record", "tasks")
+        c.integrate()
+        c.publish()
+        c.write(owner, original.replace("status: draft", "status: deprecated"))
+        c.commit("Retire the external algorithm, preserving rule 9")
+        for verdict, label in (("pass", "PASS"), ("na", "N/A")):
+            with self.subTest(verdict=verdict):
+                token = c.cli("begin", "verify")["report_inputs"]["verify"]
+                c.write_verification(token, label, "Delivery evidence")
+                error = c.cli("record", "verify", "--verdict", verdict, ok=False)["error"]
+                self.assertIn(rule, error)
+                self.assertIn("retired", error)
+                c.cli("gate", "certify", ok=False)
+        c.write(owner, original)
+        c.commit("Restore the applicable algorithm")
+        self.assertEqual(c.verified()["next"], "certify")
+        self.assertEqual(c.certified()["next"], "release-complete")
 
     def test_later_publication_cannot_retire_a_live_fault_source_for_a_verified_plan(self):
         c = self.c

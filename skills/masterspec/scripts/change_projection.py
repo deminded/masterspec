@@ -142,13 +142,19 @@ def spec_slice(factory: Path, *, review: bool = False, targets: tuple = (), targ
     return result
 
 
+def body_start(lines: list[str]) -> int:
+    if not lines or lines[0].lstrip("\ufeff") != "---":
+        return 0
+    end = next((i for i in range(1, len(lines)) if lines[i] == "---"), None)
+    require(end is not None, "unterminated target frontmatter")
+    return end + 1
+
+
 def visible_body_lines(text: str) -> list[str]:
     original, visible = visible_lines(text)
     # Frontmatter is metadata, never the body of a normal diff operation.
-    if original and original[0].lstrip("\ufeff") == "---":
-        end = next((i for i in range(1, len(original)) if original[i] == "---"), None)
-        require(end is not None, "unterminated target frontmatter")
-        visible[:end + 1] = [""] * (end + 1)
+    start = body_start(original)
+    visible[:start] = [""] * start
     return visible
 
 

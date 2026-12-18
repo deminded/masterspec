@@ -138,6 +138,21 @@ class CoverageTests(unittest.TestCase):
                     self.assertIn(FAULT, errors)
                     self.assertIn("result", errors)
 
+    def test_a_linked_fault_id_cannot_disguise_a_duplicate_in_a_legacy_catalog(self):
+        first = BASE[CATALOG].decode().splitlines()[1]
+        second = first.replace("403", "409").replace("-> alg-request-validation", "-> alg-absent#rule-5")
+        header = ("## Матрица отказов\n| fault-id | этап | класс | вход | исход | основание | статус | кейс |\n"
+                  "|---|---|---|---|---|---|---|---|\n")
+        for label in ("[FLT-003](./log.md)", "**[FLT-003](./log.md)**", "[`FLT-003`](#log)",
+                      "[FLT-003](./log(1).md)", "FLT&#45;003"):
+            for row in (second, second.strip("|")):
+                with self.subTest(label=label, row=row):
+                    matrix = (header + first + "\n" + row.replace("FLT-003", label) + "\n").encode()
+                    before = {**BASE, TC: (CASE + STEP).encode(), CATALOG: matrix}
+                    after = {**before, ALG: AFTER[ALG]}
+                    errors = check_coverage(before, after, ROUTE)
+                    self.assertIn("one feasible fault row", " ".join(errors))
+
     def test_duplicate_fault_without_outer_pipes_is_still_ambiguous(self):
         first = BASE[CATALOG].decode().splitlines()[1]
         second = first.replace("403", "409").replace("-> alg-request-validation", "-> alg-absent#rule-5")

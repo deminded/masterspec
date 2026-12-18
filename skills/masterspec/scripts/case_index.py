@@ -11,7 +11,7 @@ from case_model import CRITICALITY, Case, parse_case
 from case_yaml import operations as operations
 from change_projection import declared_review_sidecar, require, safe_path
 from norm_coverage import (
-    ARROW, END, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, clause_changes, definition_error, resolvable_steps,
+    ARROW, END, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, clause_changes, definition_error, resolvable_evidence,
     rows, substantive,
 )
 
@@ -121,7 +121,7 @@ class CaseIndex(SourceIndex):
                 if key.startswith("tc-flt-"):
                     self.check_fault(key, case.slug, case.factory)
                 else:
-                    self.check_clause(key)
+                    self.check_clause(key, case.factory)
             except ValueError as exc:
                 case.errors.append(str(exc))
         for surface in case.surfaces:
@@ -199,17 +199,18 @@ def check_continuity(previous: CaseIndex, index: CaseIndex, route: str) -> list[
         if not old.active:
             continue
         new = index.case(path) if path in index.data else None
-        if not old.errors:
-            retained = new.references if new and new.active and not new.errors else set()
-            removed = old.references - retained
-            dropped.update(removed)
-            if old.acceptance:
-                acceptance.update(removed)
         if new and new.active and new.errors:
             continue  # The changed case already has a blocking diagnostic.
+        # A broken sibling must not erase the old step's coverage. Resolve
+        # individual actions again when the case parser could only read part of it.
+        prior = resolvable_evidence(previous.data[path].decode("utf-8-sig")) if old.errors else old.steps
         remaining = new.steps if new and new.active else {}
-        addresses = resolvable_steps(previous.data[path].decode("utf-8-sig")) if old.errors else old.steps.keys()
-        lost.update(old.slug + "#" + step for step in addresses - remaining.keys())
+        retained = new.references if new and new.active else set()
+        removed = {key for refs in prior.values() for key in refs} - retained
+        dropped.update(removed)
+        if old.acceptance:
+            acceptance.update(removed)
+        lost.update(old.slug + "#" + step for step in prior.keys() - remaining.keys())
 
     if dropped:
         # The matrix only contains active source clauses. Old gaps and retired
