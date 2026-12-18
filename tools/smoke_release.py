@@ -28,8 +28,13 @@ OLD = "AC-01. Return the supplied balance."
 NEW = "AC-01. Return zero for a negative balance and preserve a non-negative balance."
 OLD_EXPECTED = "   **Ожидаемый результат:** Отображается баланс -2. -> fn-credits#AC-01"
 NEW_EXPECTED = "   **Ожидаемый результат:** Отображается баланс 0. -> fn-credits#AC-01"
-PLAN_ROWS = """| B1 | A1, fn-credits#AC-01, tc-acc-credits#zero | Запросить баланс -2 | Отображён 0 | Блокер |
-| R1 | A2, fn-credits#AC-01, tc-acc-credits#nonnegative | Запросить балансы 0 и 2 | Отображены соответственно 0 и 2 | Блокер |"""
+PLAN_CHECKS = {
+    "B1": ["A1, fn-credits#AC-01, tc-acc-credits#zero", "Запросить баланс -2", "Отображён 0", "блокер"],
+    "R1": ["A2, fn-credits#AC-01, tc-acc-credits#nonnegative", "Запросить балансы 0 и 2",
+           "Отображены соответственно 0 и 2", "блокер"],
+}
+PLAN_ROWS = "\n".join(f"| {name} | {basis} | {action} | {expected} | {level.capitalize()} |"
+                      for name, (basis, action, expected, level) in PLAN_CHECKS.items())
 BASIS = "Smoke fixture owner approves this change and its declared AC-01."
 PY = sys.executable
 
@@ -251,6 +256,23 @@ def fixture_plan(installed):
     return text
 
 
+def check_fixture_plan(scripts, path, *examples):
+    """Compare only checks registered by the installed parser, including every field."""
+    result = run(scripts, PY, "-B", "-c", """
+import json, sys
+from pathlib import Path
+from change_test_plan import parse
+checks = parse(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
+for example in sys.argv[2:]:
+    parse(Path(example).read_text(encoding="utf-8-sig"))
+print(json.dumps({key: [", ".join(c.basis), c.action, c.expected, c.level] for key, c in checks.items()}))
+""", path, *examples)
+    registered = json.loads(result.stdout)
+    expect(registered.keys() == PLAN_CHECKS.keys(), f"Expected checks B1 and R1, got {list(registered)}")
+    for name, fields in PLAN_CHECKS.items():
+        expect(registered[name] == fields, f"{name}: registered check differs from smoke scenario: {registered[name]}")
+
+
 def spec_evidence(project, change, scripts):
     """Compare the published example with the reviewed checks before writing any PASS."""
     root = project / "openspec/specs"
@@ -265,8 +287,7 @@ print(json.dumps([clauses("fn-credits", fn.read_bytes(), reject_duplicates=True)
 """, root / FN, root / TC)
     norms, steps = json.loads(result.stdout)
     expect(norms.get("fn-credits#AC-01") == NEW.partition(". ")[2], "Published AC-01 differs from the plan")
-    plan = (change / "test-plan.md").read_text(encoding="utf-8-sig")
-    expect(PLAN_ROWS in plan, "Reviewed checks B1 and R1 differ from the smoke scenario")
+    check_fixture_plan(scripts, change / "test-plan.md")
     evidence = []
     for name, anchor, inputs, action in (
         ("B1", "zero", [-2], "Запросите баланс."),
@@ -524,13 +545,13 @@ route_input: "{route_input}"
     release("plan", "--order", name)
     baseline = commit(project, "Record sync plan")
     publish(project, change, scripts, action, baseline, route)
+    evidence = spec_evidence(project, change, scripts)
     if route == "implementation":
         implementation(project, change, action)
         commit(project, "Implement AC-01 and commit its passing acceptance evidence")
     else:
         action("gate", "apply", blocked=True)
         checked_input = action("begin", "verify")["report_inputs"]["verify"]
-        evidence = spec_evidence(project, change, scripts)
         write(change / "implementation-verification.md",
               f'---\nchecked_input: "{checked_input}"\n---\n'
               "VERDICT: N/A\nEVIDENCE: Tracked tree contains only the OpenSpec model.\n"
@@ -600,10 +621,8 @@ def main():
         examples = installed / "skills/test-plan/examples"
         filled = temp / "test-plan.md"
         write(filled, fixture_plan(installed))
-        run(installed / "skills/masterspec/scripts", PY, "-B", "-c",
-            "import sys, pathlib, change_test_plan as plan\n"
-            "for name in sys.argv[1:]: plan.parse(pathlib.Path(name).read_text(encoding='utf-8-sig'))",
-            filled, examples / "pagination.md", examples / "spec-only.md")
+        check_fixture_plan(installed / "skills/masterspec/scripts", filled,
+                           examples / "pagination.md", examples / "spec-only.md")
         exercise_cases(installed, temp / "migration")
         print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):
