@@ -139,9 +139,11 @@ def definition_error(key: str, statement: str) -> str | None:
     first = _plain(statement.partition("\n")[0])
     if not substantive(first):
         return message
+    # A link can itself be the observable result. Treat "Ссылка на …" as
+    # a cross-reference only when its target is a criterion identifier.
     if key.startswith("fn-") and re.match(
-            rf"^(?:(?:AC-{IDENTIFIER}|A[0-9]+)\b|(?:см\.?|смотри(?:те)?|ссылк[аи] на|see|refer to)\s+)",
-            first, re.I):
+            rf"^(?:(?:ссылк[аи]\s+на\s+)?[\[*_]*(?:AC-{IDENTIFIER}|A[0-9]+)(?![a-z0-9-])"
+            r"|(?:см\.?|смотри(?:те)?|see|refer to)\s+)", first, re.I):
         return message
     for line in map(_plain, statement.splitlines()):
         if (match := BDD.match(line)) and not substantive(line[match.end():]):
