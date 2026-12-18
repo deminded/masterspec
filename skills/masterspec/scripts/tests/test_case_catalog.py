@@ -13,7 +13,7 @@ sys.path.insert(0, str(SCRIPTS))
 from case_catalog import catalogue, main, markdown
 from case_index import CaseIndex, check_changes, operations, read_snapshot
 from case_model import mapping, parse_case
-from norm_coverage import TC_DIRS, coverage_keys
+from norm_coverage import TC_DIRS, check_coverage, check_step, coverage_keys
 sys.path.pop(0)
 
 
@@ -23,6 +23,9 @@ ACCEPTANCE = TC_DIRS[0] + "tc-acc-send-notification.md"
 MANUAL = "tc-int-channel-unavailable"
 FAULT = TC_DIRS[1] + MANUAL + ".md"
 CONTRACT = TC_DIRS[1] + "tc-int-notification-contract.md"
+LOAD = TC_DIRS[1] + "tc-int-notification-load.md"
+CHECKSUM = TC_DIRS[0] + "tc-acc-checksum.md"
+PERFORMANCE = "nfr-notification#NFR-PERF-01"
 CATALOG = TC_DIRS[1] + "tc-flt-send-notification.md"
 FUNCTION = "01-requirements/02-functions/fn-send-notification.md"
 NFR = "01-requirements/03-nfr/nfr-notification.md"
@@ -167,6 +170,125 @@ class CaseCatalogTests(unittest.TestCase):
         data[component] = data[component].replace(b"### cap-schedule", b"mention cap-schedule")
         self.assertIn("unresolved surface point", " ".join(CaseIndex(data).case(FAULT).errors))
 
+    def test_incomplete_norms_do_not_turn_into_evidence(self):
+        body = self.data[NFR].decode().split("- NFR-OBS-01.")[0]
+        obs = "nfr-notification#NFR-OBS-01"
+        for value in ("OPEN", "TODO", "...", "\x60DEFERRED\x60", "<заполнить>\n  Комментарий."):
+            with self.subTest(value=value):
+                data = {**self.data, NFR: (body + "- NFR-OBS-01. " + value + "\n").encode()}
+                report = self.query(data=data, plan=None)
+                self.assertEqual(report["inventory"]["by_source"][obs], [])
+                self.assertIn(obs, " ".join(check_changes(self.data, data, "")))
+        for folder, slug, kind, section, label, point in (
+            ("02-specifications/03-algorithms", "alg-sample", "algorithm", "Правила", "7.", "rule-7"),
+            ("02-specifications/02-scenarios", "scn-sample", "scenario", "Ветвления", "- В3.", "branch-3"),
+            ("01-requirements/04-rules", "rules-sample", "rules", "Правила", "- R-01:", "R-01"),
+        ):
+            with self.subTest(kind=kind):
+                path = f"{folder}/{slug}.md"
+                key = slug + "#" + point
+                data = self.edited(LOAD, "-> " + PERFORMANCE, "-> " + PERFORMANCE + " -> " + key)
+                route = ("## Покрытие норм\n| " + key + " | tc-int-notification-load#drain | Ответ за 30 минут |\n")
+                doc = f"---\ntype: {kind}\nslug: {slug}\n---\n## {section}\n{label} "
+                data[path] = (doc + "OPEN\n").encode()
+                self.assertIn(key, " ".join(check_coverage(self.data, data, route) +
+                                            check_changes(self.data, data, route)))
+                self.assertIn(key, self.query(data=data, plan=None)["inventory"]["without_step"])
+                data[path] = (doc + "Проверить срок разбора очереди.\n").encode()
+                self.assertFalse(check_changes(self.data, data, route))
+                self.assertNotIn(key, self.query(data=data, plan=None)["inventory"]["without_step"])
+
+    def test_ac_must_have_its_own_text(self):
+        fn = "01-requirements/02-functions/fn-calculate-checksum.md"
+        key = "fn-calculate-checksum#AC-01"
+        header = self.data[fn].decode().split("- AC-01:")[0]
+        for tail in ("\n- Примечание для редактора.", "\nПосторонний абзац.", "<заполнить>\n  Пояснение.",
+                     "\n\n- См. описание расчёта.", "\n### Комментарий\nЧто-то ещё.",
+                     "\n- Дано: один вход.\n- Тогда: OPEN"):
+            with self.subTest(tail=tail):
+                data = {**self.data, fn: (header + "- AC-01:" + tail).encode()}
+                self.assertIn(key, self.query(data=data, plan=None)["inventory"]["without_acceptance"])
+                self.assertIn(key, " ".join(check_changes(self.data, data, "")))
+        for item in ("- AC-01:\n  Результат неизменен.", "### AC-01\nРезультат неизменен.",
+                     "- AC-01:\n  - Дано: один вход.\n  - Тогда: одно значение."):
+            self.assertFalse(check_changes(self.data, {**self.data, fn: (header + item).encode()}, ""))
+
+    def test_feasible_fault_needs_an_outcome_and_source(self):
+        key = "tc-flt-send-notification/FLT-001"
+        result = "История показывает «ожидает повтора» и причину недоступности"
+        source = "-> scn-send-notification"
+        for outcome, basis in (("<!-- TC-TODO -->", "—"), ("...", source), (result, "—"),
+                               (result, "-> scn-missing"), (result, "-> api-notification-channel/missing"),
+                               (result, source + "#branch-99"), ("TODO", source), ("-> scn-send-notification", source)):
+            with self.subTest(outcome=outcome, basis=basis):
+                data = self.edited(CATALOG, result + " | " + source, outcome + " | " + basis)
+                report = self.query(data=data, plan=None)
+                self.assertEqual(report["inventory"]["by_source"][key], [])
+                self.assertIn(key, " ".join(report["issues"]))
+                self.assertIn(key, " ".join(check_changes(self.data, data, "")))
+        for basis in ("-> api-notification-channel/publishNotification.", "→ scn-send-notification."):
+            with self.subTest(basis=basis):
+                data = self.edited(CATALOG, result + " | " + source, result + " | " + basis)
+                self.assertFalse(check_changes(self.data, data, ""))
+                self.assertEqual(self.query(data=data, plan=None)["inventory"]["by_source"][key],
+                                 [MANUAL + "#pending"])
+
+    def test_step_rejects_marker_or_punctuation_after_removing_all_references(self):
+        key = "fn-calculate-checksum#AC-01"
+        address = "tc-acc-checksum#equal"
+        for old, new in (("контрольные суммы равны.", "DEFERRED"), ("контрольные суммы равны.", "..."),
+                         ("контрольные суммы равны.", "-> " + key + ","), ("контрольные суммы равны.", "…"),
+                         ("Сравните результаты двух расчётов.", "\x60TODO\x60"),
+                         ("последовательность байтов 1, 2, 3 в обоих расчётах.", "**OPEN**")):
+            with self.subTest(old=old, new=new):
+                data = self.edited(CHECKSUM, old, new)
+                self.assertTrue(check_step(data, address))
+                self.assertTrue(check_changes(self.data, data, ""))
+                self.assertIn(key, self.query(data=data, plan=None)["inventory"]["without_step"])
+
+    def test_reference_tokens_are_checked_in_full_even_when_optional(self):
+        for key in (KEY + ".1", KEY + "_extra", KEY + "/extra", KEY + "#extra", "Fn-send-notification#AC-02",
+                    "fn-send-notification#", KEY + "-"):
+            with self.subTest(key=key):
+                data = self.edited(CONTRACT, KEY, key)
+                case = CaseIndex(data).case(CONTRACT)
+                self.assertIn("reference", " ".join(case.errors))
+                self.assertNotIn(KEY, case.references)
+                self.assertTrue(check_changes(self.data, data, ""))
+        for suffix in (".", ",", ")", "!", "…"):
+            self.assertFalse(check_changes(self.data, self.edited(CONTRACT, KEY, KEY + suffix), ""))
+        self.assertFalse(check_changes(self.data, self.edited(CONTRACT, KEY, "\x60" + KEY + "\x60."), ""))
+
+    def test_surface_point_requires_a_definition_and_explicit_conditions(self):
+        data = self.edited(CONTRACT, "-> scn-send-notification |", "-> scn-send-notification/NFR-OBS-01 |")
+        self.assertIn("unresolved surface point", " ".join(check_changes(self.data, data, "")))
+        for path, old, new in ((FAULT, "Исходный режим группы G", "..."),
+                               (FAULT, "Исходный режим группы G", "\x60TODO\x60"),
+                               (CONTRACT, "-> scn-send-notification |", "-> scn-send-notification/NFR-OBS-01 |")):
+            with self.subTest(new=new):
+                data = self.edited(path, old, new)
+                plan = deepcopy(self.plan)
+                case = CaseIndex(data).case(path)
+                for row in plan["variants"]:
+                    if row["case"] == case.slug:
+                        row["revision"] = case.revision
+                self.assertNotIn(case.slug, [c["slug"] for c in self.query("ready", plan=plan, data=data)["cases"]])
+                self.assertTrue(check_changes(self.data, data, ""))
+
+    def test_surface_points_resolve_at_the_owner_once(self):
+        source = "02-specifications/02-scenarios/scn-send-notification.md"
+        target = "scn-send-notification/submission"
+        data = self.edited(CONTRACT, "-> scn-send-notification |", "-> " + target + " |")
+        for heading in ("### submission", "### **submission** — приём", "### `submission`. Приём"):
+            explicit = {**data, source: data[source] + ("\n" + heading + "\nВход принят.\n").encode()}
+            self.assertFalse(check_changes(self.data, explicit, ""))
+            explicit[source] += b"\n### submission\n"
+            self.assertIn("unresolved surface point", " ".join(check_changes(self.data, explicit, "")))
+        for text in ("Описание submission", "### submission.extra", "~~~\n### submission\n~~~",
+                     "<!--\n### submission\n-->"):
+            missing = {**data, source: data[source] + ("\n" + text + "\n").encode()}
+            self.assertIn("unresolved surface point", " ".join(check_changes(self.data, missing, "")))
+
     def test_invalid_claims_and_malformed_steps_cannot_be_hidden_by_another_valid_step(self):
         for path, old, new, error in (
             (ACCEPTANCE, "2. **Действие:**", "2. Другой шаг:", "unrecognized numbered step"),
@@ -276,6 +398,86 @@ class CaseCatalogTests(unittest.TestCase):
         self.assertEqual(self.query("АТ", "ready", data=changed, plan=plan)["matched"], 1)
         row["confirmed_steps"].append("obsolete")
         self.assertEqual(self.query("АТ", "ready", data=changed, plan=plan)["matched"], 0)
+
+    def test_invalid_criticality_cannot_impersonate_a_plan_tag(self):
+        edited = self.edited(FAULT, "criticality: high", "criticality: manual")
+        self.assertEqual(self.query("ручной", "АТ", data=edited)["matched"], 0)
+        for value in ("manual", "automated", "ready", "blocked", "applicable", "smoke", "regression",
+                      "suite:extra", "DEV", "ИФТ", "destructive", "critical"):
+            with self.subTest(value=value):
+                data = self.edited(FAULT, "criticality: high", "criticality: " + value)
+                case = self.query("invalid", plan=None, data=data)["cases"][0]
+                self.assertIn("missing or invalid criticality", case["errors"])
+                self.assertNotIn(value, case["tags"])
+                self.assertNotIn(MANUAL, [c["slug"] for c in self.query(value, plan=None, data=data)["cases"]])
+
+    def test_surface_confirmation_and_reason_are_independent_blockers(self):
+        changed = self.edited(FAULT, "Исходный режим группы G", "Режим группы G до пробы")
+        report = self.query(data=changed)
+        records = report["inventory"]["by_surface"]["api-notification-channel/publishNotification"]
+        statuses = [v["confirmation"] for item in records if item["step"] == MANUAL + "#isolate"
+                    for v in item["variants"] if v["stand"] == "АТ"]
+        self.assertEqual(statuses, ["unverified"])
+        plan = deepcopy(self.plan)
+        row = next(item for item in plan["variants"] if item["stand"] == "АТ")
+        self.assertEqual(self.query("АТ", "ready", plan=plan)["matched"], 1)
+        row["reason"] = "Закрыто окно испытаний"
+        self.assertEqual(self.query("АТ", "ready", plan=plan)["matched"], 0)
+        self.assertEqual(self.query("АТ", "blocked", plan=plan)["cases"][0]["variants"][0]["blockers"],
+                         [row["reason"]])
+
+    def test_lost_last_evidence_is_distinct_from_existing_gaps_and_removed_norms(self):
+        lost = self.edited(LOAD, " -> " + PERFORMANCE, "")
+        self.assertIn(PERFORMANCE, self.query(plan=None, data=lost)["inventory"]["without_step"])
+        self.assertIn(PERFORMANCE, " ".join(check_changes(self.data, lost, "")))
+        # A long-standing gap elsewhere must not turn a new change into a full migration.
+        self.assertFalse(check_changes(lost, {**lost, CHECKSUM: lost[CHECKSUM] + b"\n"}, ""))
+        elsewhere = self.edited(CONTRACT, "-> " + KEY, "-> " + KEY + " -> " + PERFORMANCE)
+        self.assertFalse(check_changes(self.data, {**lost, CONTRACT: elsewhere[CONTRACT]}, ""))
+        without_norm = dict(lost)
+        body = self.data[NFR].decode()
+        without_norm[NFR] = (body[:body.index("## Производительность")] +
+                             body[body.index("## Трассируемость"):]).encode()
+        self.assertFalse(check_changes(self.data, without_norm, ""))
+        # Two acceptance cases cover AC-02. Withdrawing the first leaves
+        # acceptance intact. Withdrawing the second only leaves integrations.
+        single = dict(self.data)
+        del single[TC_DIRS[0] + "tc-acc-notification-retry.md"]
+        self.assertNotIn(KEY, self.query(data=single, plan=None)["inventory"]["without_acceptance"])
+        self.assertNotIn(KEY, " ".join(check_changes(self.data, single, "")))
+        for retired in (False, True):
+            with self.subTest(retired=retired):
+                after = dict(single)
+                if retired:
+                    after[ACCEPTANCE] = after[ACCEPTANCE].replace(b"status: draft", b"status: deprecated")
+                else:
+                    del after[ACCEPTANCE]
+                self.assertNotIn(KEY, self.query(data=after, plan=None)["inventory"]["without_step"])
+                self.assertIn(KEY, self.query(data=after, plan=None)["inventory"]["without_acceptance"])
+                error = " ".join(check_changes(single, after, ""))
+                self.assertIn(KEY, error)
+                self.assertIn("acceptance", error)
+
+    def test_address_change_requires_an_explicit_consumer_decision(self):
+        old = "tc-acc-checksum#equal"
+        new = "tc-acc-checksum#same"
+        renamed = self.edited(CHECKSUM, "step:equal", "step:same")
+        route = ("## Перенос шагов\n| Старый шаг | Новый шаг | Сверка потребителей |\n|---|---|---|\n"
+                 f"| {old} | {new} | Внешних ссылок нет, план обновлён. |\n")
+        self.assertIn(old, " ".join(check_changes(self.data, renamed, "")))
+        self.assertFalse(check_changes(self.data, renamed, route))
+        self.assertFalse(check_changes(self.data, renamed, route.replace(new, "removed")))
+        for bad in (route.replace(new, old), route.replace(new, "tc-int-missing#id"),
+                    route.replace("#same", "#unknown"), route.replace("Внешних ссылок нет, план обновлён.", "OPEN"),
+                    route + route, route.replace("Перенос шагов", "Примечания")):
+            with self.subTest(bad=bad):
+                self.assertIn(old, " ".join(check_changes(self.data, renamed, bad)))
+        self.assertIn(old, " ".join(check_changes(self.data, self.data, route)))
+        # A disposition is not an exemption from coverage requirements.
+        gone = dict(self.data)
+        del gone[CHECKSUM]
+        self.assertIn("fn-calculate-checksum#AC-01", " ".join(
+            check_changes(self.data, gone, route.replace(new, "removed"))))
 
     def test_malformed_plans_never_become_ready(self):
         for patch in ({"case": "tc-int-absent"}, {"stand": "PROD"}, {"permit": "false"},

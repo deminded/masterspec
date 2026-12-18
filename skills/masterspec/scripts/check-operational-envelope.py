@@ -24,6 +24,13 @@ else:
 
 _CONTRACT_VALIDATION = None
 if yaml is not None:
+    scripts = str(Path(__file__).resolve().parent)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from case_index import CaseIndex, case_paths, read_snapshot
+    from case_model import classification, sections
+    from norm_coverage import clauses, definition_error
+
     _CONTRACT_SPEC = importlib.util.spec_from_file_location(
         "masterspec_contract_validation", Path(__file__).with_name("contract_validation.py")
     )
@@ -404,48 +411,6 @@ def section_lines(lines: list[str], heading: Heading, headings: list[Heading]) -
     return lines[heading.line + 1 : end]
 
 
-def acceptance_definitions(lines: list[str], headings: list[Heading]) -> set[str]:
-    """Read criterion definitions in the owning function, never incidental references."""
-    result: set[str] = set()
-    for heading in headings:
-        title = heading.title.replace("**", "").replace("__", "").strip(" `")
-        title = re.sub(r"^\d+[.)]\s+", "", title)
-        if not re.fullmatch(r"(?:Критерии при[её]мки|Acceptance criteria)(?:\s+\(AC\))?", title, re.I):
-            continue
-        body = section_lines(lines, heading, headings)
-        body_headings = headings_in(body)
-        for number, line in enumerate(body):
-            definition_heading = heading_of(line, number)
-            if definition_heading:
-                candidate = definition_heading.title
-            else:
-                candidate = bullet_body(line)
-                if candidate is None:
-                    candidate = re.sub(r"^\s*\d+[.)]\s+", "", line).strip()
-            candidate = candidate.replace("**", "").replace("__", "").replace("`", "")
-            match = re.match(rf"^({AC_ID})(?![\w-])(?:\s*[:.\u2014\u2013-]\s*|\s*$)(.*)$", candidate)
-            if not match:
-                continue
-            content = match.group(2)
-            # A blank first line permits a wrapped definition. An explicit placeholder
-            # cannot be completed by incidental text that follows it.
-            if content.strip() and not clean(content):
-                continue
-            if definition_heading:
-                content += "\n" + "\n".join(section_lines(body, definition_heading, body_headings))
-            elif not content.strip():
-                # A criterion may wrap onto indented continuation lines.
-                for following in body[number + 1 :]:
-                    if not following.strip():
-                        continue
-                    if not following[:1].isspace() or bullet_body(following) is not None:
-                        break
-                    content += "\n" + following.strip()
-            if clean(content) and not re.match(r"\s*(?:TODO|TBD|MIGRATE-TODO|OPEN|placeholder)\b", content, re.I):
-                result.add(match.group(1))
-    return result
-
-
 def scenario_section_apis(text: str, title: str) -> set[str]:
     """api-ссылки из конкретной секции сценария (по заголовку)."""
     return set(API_REF.findall("\n".join(scenario_section_lines(text, title))))
@@ -560,7 +525,13 @@ def parse_function(path: Path) -> tuple[str, list[Facet], list[str]]:
     io_kind, errors = classify_function(lines, path)
     criticality = criticality_of(text, path, errors)
     oe_headings = [heading for heading in headings if heading.level == 3 and oe_id(heading.title)]
-    defined_ac = acceptance_definitions(lines, headings)
+    defined_ac = set()
+    try:
+        for key, statement in clauses(slug, text.encode(), reject_duplicates=True).items():
+            if not definition_error(key, statement):
+                defined_ac.add(key.split("#")[1])
+    except ValueError as exc:
+        errors.append(f"{path}: {exc}")
     present = [oe_id(heading.title) for heading in oe_headings]
     internal_markers = sum(INTERNAL_ONLY in line for line in lines)
 
@@ -773,8 +744,15 @@ def parse_test_cases(paths: list[Path], evidence_functions: set[str] | None = No
         )
         # A structured path supersedes legacy prose. Diagnostics belong to explicit
         # requirements, not to every negative test or every word "failure" in a title.
-        branch = re.search(r"(?m)^\s*- path:\s*(\S+)\s*$", visible)
-        negative = (branch[1] in ("fault", "rejection", "recovery") if branch else
+        try:
+            labels = sections(text).get("Классификация", [])
+        except ValueError as exc:
+            errors.append(f"{path}: {exc}")
+            labels = []
+        # The inventory reports classification errors. Legacy cases still
+        # describe the path in their heading or in the Путь field.
+        branch = classification(labels, path.stem.startswith("tc-acc-"), []).get("path") if labels else None
+        negative = (branch in ("fault", "rejection", "recovery") if branch else
                     any(describes_failure(value) for value in descriptions))
         error_case = negative or any(
             fault != "FLT-000" for _, fault in result[-1].fault_refs
@@ -1423,10 +1401,6 @@ def _run(root: Path, scope: str) -> int:
 
     # Keep the 3.0 linkage counters comparable. The new profile is gated once
     # adopted. The separate inventory also shows legacy cases and missing steps.
-    scripts = str(Path(__file__).resolve().parent)
-    if scripts not in sys.path:
-        sys.path.insert(0, scripts)
-    from case_index import CaseIndex, case_paths, read_snapshot
     try:
         index = CaseIndex(read_snapshot(root, scope))
         legacy = 0

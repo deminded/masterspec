@@ -9,10 +9,13 @@ import re
 import yaml
 
 from change_projection import header_text, visible_body_lines, h2_title
-from norm_coverage import ARROW, FAULT, SLUG, STEP_ID, TC_DIRS, Action, actions, step_fields
+from norm_coverage import (
+    ARROW, EVIDENCE, SLUG, STEP_ID, TC_DIRS, Action, actions, bad_references, step_fields, substantive,
+)
 
 
 KINDS = {"tc-acc": "test-acceptance", "tc-int": "test-integration"}
+CRITICALITY = ("low", "medium", "high")
 TAXONOMY = {
     "scope": {"function", "integration", "e2e"},
     "objectives": {"functional", "compatibility", "performance", "resilience", "observability",
@@ -25,8 +28,6 @@ TAXONOMY = {
 ROLES = {"prepare", "control", "stimulate", "observe", "restore"}
 TARGET = re.compile(rf"{ARROW}((?:api|cmp|data|scn|ui-view|lp|fn|nfr|rules|alg)-{SLUG}"
                     r"(?:/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?)\x60?")
-CLAUSE = rf"(?:fn|nfr|rules|alg|scn)-{SLUG}#[a-zA-Z0-9-]+"
-EVIDENCE = re.compile(rf"{ARROW}({CLAUSE}|{FAULT})(?![\w-])")
 DIAGNOSTIC = re.compile(r"\b(?:(?:внутренн|диагностическ)\w* (?:журнал|лог)\w*|лог(?:и|ах|ов|ам|е)?|"
                         r"traces?|logs?|stacktrace|метрик[аиу]|трассировк[аиу])\b", re.I)
 FIXTURE = re.compile(r"\b(?:(?:correlation[-_]?id|expected-event|time-window|fixture)\s*[:=]|"
@@ -39,9 +40,6 @@ IMPLEMENTATION = re.compile(
     r"SELECT\s+.+?\s+FROM|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b|https?://", re.I)
 LOWER_LAYER = re.compile(rf"\b(?:cmp|scn|alg|api|data|lp|ui-view|tc-int|tc-flt|trace|cmap|dmap|cd)-{SLUG}\b")
 OWNER = re.compile(rf"{ARROW}((?:fn|nfr|rules|cmp|scn|alg|api|data|lp|ui-view|tc-flt)-{SLUG})(?![\w-])")
-UNRESOLVED = re.compile(r"^(?:[-—…]+|<.*>|(?:N/A|TODO|TBD|OPEN|MIGRATE-TODO)\b.*)$", re.I)
-GENERIC_RESULT = re.compile(r"(?:(?:всё|все|система) )?(?:(?:работает|обработано) )?"
-                            r"(?:успешно|корректно|как ожидается|как ожидалось|корректный результат)", re.I)
 
 
 def mapping(text: str, *, contract: bool = False) -> dict:
@@ -165,7 +163,7 @@ class Case:
     @property
     def tags(self):
         tags = {"tc-acc" if self.acceptance else "tc-int"}
-        if self.criticality:
+        if self.criticality in CRITICALITY:
             tags.add(self.criticality)
         if self.criticality == "high":
             tags.add("critical")
@@ -201,7 +199,7 @@ def check_surfaces(case: Case, groups: dict) -> None:
         if (role, target, condition) == ("OPEN", "OPEN", "OPEN"):
             unresolved.append(step)
             continue
-        if role not in ROLES or not owner or not condition or UNRESOLVED.fullmatch(condition):
+        if role not in ROLES or not owner or not substantive(condition):
             case.errors.append(f"{step}: expected role, -> owner[/point] and observable condition")
             continue
         case.surfaces.append(dict(step=step, role=role, target=owner[1], condition=condition))
@@ -247,7 +245,7 @@ def check_surfaces(case: Case, groups: dict) -> None:
         limits = groups.get("Ограничения воздействия", [])
         for name in ("Область", "Остановка", "Восстановление"):
             values = [line.split(":", 1)[1].strip() for line in limits if line.startswith(f"- {name}:")]
-            if len(values) != 1 or not values[0] or UNRESOLVED.fullmatch(values[0]):
+            if len(values) != 1 or not substantive(values[0]):
                 case.errors.append(f"missing explicit Ограничения воздействия / {name}")
 
 
@@ -299,9 +297,12 @@ def parse_case(path: str, data: bytes) -> Case:
             setattr(case, name, meta[name])
     if case.status not in ("actual", "draft", "deprecated") or not case.factory:
         case.errors.append("expected status and factory")
-    if case.criticality not in ("low", "medium", "high"):
+    if case.criticality not in CRITICALITY:
         case.errors.append("missing or invalid criticality")
     case.sources = sorted(set(OWNER.findall(body)))
+    for title, lines in groups.items():
+        if title != "Шаги выполнения":
+            case.errors.extend(f"invalid reference: {token}" for token in bad_references("\n".join(lines)))
     if heading := re.search(r"(?m)^#\s+(.+)$", body):
         case.title = heading[1].strip()
     if case.legacy:
@@ -335,9 +336,6 @@ def parse_case(path: str, data: bytes) -> Case:
             case.errors.append(f"{step}: {exc}")
             continue
         refs = sorted(set(EVIDENCE.findall(expected)))
-        outcome = EVIDENCE.sub("", expected).strip(" .-—*\n\t" + chr(96))
-        if not outcome or UNRESOLVED.fullmatch(outcome) or GENERIC_RESULT.fullmatch(outcome):
-            case.errors.append(f"{step}: missing, generic or reference-only text is not an observable result")
         if not acceptance and DIAGNOSTIC.search(verb + " " + expected) and not any(
                 ref.startswith(("nfr-", "rules-")) for ref in refs):
             case.errors.append(f"{step}: diagnostic assertion needs -> nfr-…#NFR-… or -> rules-…#R-…")
@@ -359,7 +357,7 @@ def parse_case(path: str, data: bytes) -> Case:
             case.errors.append("contract needs a surface linked to an API operation")
         if not case.references and "contract" not in techniques:
             case.errors.append("expected a result linked to a clause or fault row")
-        faults = set(re.findall(rf"{ARROW}({FAULT})(?![\w-])", body))
+        faults = {key for key in EVIDENCE.findall(body) if key.startswith("tc-flt-")}
         if faults - case.references:
             case.errors.append(f"fault reference missing on expected result: {sorted(faults - case.references)}")
         negative = {f for f in faults if not f.endswith("/FLT-000")}

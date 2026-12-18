@@ -74,6 +74,34 @@ class CoverageTests(unittest.TestCase):
         for broken in (LINK.split("#")[0], FAULT, LINK.replace("validation", "other")):
             self.assertTrue(check_step({TC: (CASE + STEP).encode()}, broken))
 
+    def test_only_real_data_exemptions_and_observable_results_are_valid_steps(self):
+        test = CASE + STEP
+        valid = test.replace("page_size=150", "N/A — проверяются настройки по умолчанию")
+        self.assertFalse(check_step({TC: valid.encode()}, LINK))
+        for value in ("N/A — ...", "N/A — <причина>", "**TODO**"):
+            with self.subTest(data=value):
+                self.assertTrue(check_step({TC: test.replace("page_size=150", value).encode()}, LINK))
+        for outcome in ("...", "«…»", "`DEFERRED`", f"-> {KEY} /", f"-> {KEY} и", f"-> {KEY},", "**успешно**"):
+            with self.subTest(outcome=outcome):
+                data = {TC: test.replace("Обработчик вернул 403.", outcome).encode()}
+                self.assertIn("not an observable result", " ".join(check_step(data, LINK)))
+
+    def test_editorial_and_legacy_links_cannot_complete_unfinished_rules(self):
+        cases = {**AFTER, TC: (CASE + STEP).encode(), ALG: "## Правила\n7. OPEN\n9. Вернуть результат.\n".encode()}
+        for route in (ROUTE, f"## Покрытие норм\n| {KEY} | editorial | Поправлен падеж |\n"):
+            with self.subTest(route=route):
+                self.assertIn("incomplete clause: " + KEY, " ".join(check_coverage(BASE, cases, route)))
+        self.assertEqual(check_coverage(cases, cases, ""), [])
+
+    def test_fault_matrix_requires_an_observable_outcome_and_resolvable_source(self):
+        after = {**AFTER, TC: (CASE + STEP).encode()}
+        for part, replacement in (("отказ 403", "—"), ("отказ 403", "-> alg-request-validation"),
+                                  ("-> alg-request-validation", "-> alg-absent"), ("-> alg-request-validation", "—")):
+            with self.subTest(replacement=replacement):
+                matrix = BASE[CATALOG].decode().replace(part, replacement).encode()
+                errors = check_coverage(BASE, {**after, CATALOG: matrix}, ROUTE)
+                self.assertIn(FAULT, " ".join(errors))
+
     def test_scope_and_explicit_editorial_rationale(self):
         route = f"""## Покрытие норм
 | {KEY} | editorial | Исправлена опечатка в пояснении без изменения условий. |
@@ -121,6 +149,13 @@ class CoverageTests(unittest.TestCase):
                           "### AC-02\nРезультат второго вызова.\n").encode()
                 after = source.replace("отказ".encode(), "ошибка 403".encode())
                 self.assertEqual(coverage_keys({fn: source}, {fn: after}), ["fn-card#AC-01"])
+
+    def test_wrapped_paragraph_changes_count_but_unrelated_siblings_do_not(self):
+        fn = "01-requirements/02-functions/fn-card.md"
+        original = "## Критерии приёмки\n- AC-01: Сумма\nи остаток равны 10.\n- Примечание 20.\n"
+        baseline = {fn: original.encode()}
+        self.assertEqual(coverage_keys(baseline, {fn: original.replace("10", "50").encode()}), ["fn-card#AC-01"])
+        self.assertEqual(coverage_keys(baseline, {fn: original.replace("20", "25").encode()}), [])
 
     def test_compact_table_cells_do_not_hide_rule_deltas(self):
         rules = "01-requirements/04-rules/rules-business.md"

@@ -7,9 +7,11 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 
-from case_model import Case, UNRESOLVED, mapping, parse_case
+from case_model import CRITICALITY, Case, mapping, parse_case
 from change_projection import SCOPE, declared_review_sidecar, header_text, require, safe_path, visible_body_lines
-from norm_coverage import ARROW, SLUG, TC_DIRS, Snapshot, clauses, fault_owner, rows
+from norm_coverage import (
+    ARROW, END, SLUG, STEP, TC_DIRS, Snapshot, clauses, definition_error, fault_sources, rows, substantive,
+)
 
 
 def _entry(path: Path):
@@ -107,7 +109,7 @@ def fault_rows(path: str, data: bytes):
             raise ValueError(f"{slug}: duplicate or malformed fault row {row[0]}")
         seen.add(row[0])
         if row[6] == "feasible":
-            yield slug + "/" + row[0], re.findall(rf"{ARROW}(tc-int-{SLUG})(?![\w-])", row[-1])
+            yield slug + "/" + row[0], re.findall(rf"{ARROW}(tc-int-{SLUG}){END}", row[-1])
         elif not re.match(r"^infeasible\s*[—:-]\s*\S", row[6], re.I):
             raise ValueError(f"{slug}/{row[0]}: expected feasible or infeasible with a reason")
     if not seen:
@@ -154,15 +156,12 @@ class CaseIndex:
         return self._clauses[slug]
 
     def check_clause(self, key: str) -> None:
-        slug, point = key.split("#")
+        slug = key.split("#")[0]
         definition = self.norms(slug).get(key)
         if definition is None:
             raise ValueError(f"unresolved clause: {key}")
-        if slug.startswith("fn-"):
-            # Keep unfinished ACs in the inventory as gaps, never as resolved evidence.
-            statement = definition.partition(point)[2].strip(" .:|-—–*_\x60")
-            if not statement or UNRESOLVED.fullmatch(statement) or re.match(r"placeholder\b", statement, re.I):
-                raise ValueError(f"incomplete acceptance criterion: {key}")
+        if error := definition_error(key, definition):
+            raise ValueError(error)
 
     def check_target(self, target: str) -> None:
         slug, _, point = target.partition("/")
@@ -182,13 +181,17 @@ class CaseIndex:
                 self._operations[slug] = set(ids)
             if point not in self._operations[slug]:
                 raise ValueError(f"unresolved API operation: {target}")
-        elif slug.startswith(("nfr-", "rules-")) or point.startswith(("rule-", "branch-")):
-            if slug + "#" + point not in self.norms(slug):
-                raise ValueError(f"unresolved surface point: {target}")
+        elif (slug.startswith(("nfr-", "rules-")) or (slug.startswith("alg-") and point.startswith("rule-"))
+              or (slug.startswith("scn-") and point.startswith("branch-"))
+              or (slug.startswith("fn-") and re.match(r"AC-|A\d", point))):
+            try:
+                self.check_clause(slug + "#" + point)
+            except ValueError as exc:
+                raise ValueError(f"unresolved surface point: {target} ({exc})") from exc
         else:
             body = "\n".join(visible_body_lines(self.data[path].decode("utf-8-sig")))
-            anchor = r"^ {0,3}#{2,6}\s+\x60?" if slug.startswith("cmp-") or point.startswith("OE-") else r"(?<![\w-])"
-            if not re.search(rf"{anchor}{re.escape(point)}(?![\w-])", body, re.M):
+            anchor = r"^ {0,3}#{2,6}[ \t]+(?:\x60|\*\*)?"
+            if len(re.findall(rf"{anchor}{re.escape(point)}(?:\x60|\*\*)?(?=[ \t:—–]|\.(?:\s|$)|$)", body, re.M)) != 1:
                 raise ValueError(f"unresolved surface point: {target}")
 
     def case(self, name: str) -> Case:
@@ -204,7 +207,7 @@ class CaseIndex:
                     case.errors.append(f"retired source: {slug}")
                 if meta.get("factory", case.factory) != case.factory:
                     case.errors.append(f"foreign source: {slug}")
-                rank = ("low", "medium", "high")
+                rank = CRITICALITY
                 if (slug.startswith("fn-") and meta.get("criticality") in rank and case.criticality in rank
                         and rank.index(meta["criticality"]) > rank.index(case.criticality)):
                     case.errors.append(f"criticality below {slug}")
@@ -213,7 +216,15 @@ class CaseIndex:
         for key in sorted(case.references):
             try:
                 if key.startswith("tc-flt-"):
-                    fault_owner(self.data, key, case.slug)
+                    for target in fault_sources(self.data, key, case.slug):
+                        owner = re.split("[#/]", target)[0]
+                        meta = self.metadata(owner)
+                        if meta.get("status") == "deprecated" or meta.get("factory", case.factory) != case.factory:
+                            raise ValueError(f"{key}: retired or foreign fault outcome source: {target}")
+                        if "#" in target:
+                            self.check_clause(target)
+                        elif "/" in target:
+                            self.check_target(target)
                 else:
                     self.check_clause(key)
             except ValueError as exc:
@@ -242,8 +253,10 @@ class CaseIndex:
                         matrix[key] = []
                         issues.extend(self.fault_errors(key, slugs))
                 else:
-                    for key in self.norms(slug):
+                    for key, statement in self.norms(slug).items():
                         matrix[key] = []
+                        if error := definition_error(key, statement):
+                            issues.append(error)
             except ValueError as exc:
                 issues.append(f"{path}: {exc}")
         for path in case_paths(self.data):
@@ -280,11 +293,63 @@ class CaseIndex:
         return errors
 
 
+def check_continuity(previous: CaseIndex, index: CaseIndex, route: str) -> list[str]:
+    """Keep live evidence and stable addresses when a case changes or disappears."""
+    dropped, acceptance, lost = set(), set(), set()
+    errors = []
+    for path in case_paths(previous.data):
+        if previous.data[path] == index.data.get(path):
+            continue
+        old = previous.case(path)
+        if not old.active:
+            continue
+        new = index.case(path) if path in index.data else None
+        if not old.errors:
+            retained = new.references if new and new.active and not new.errors else set()
+            removed = old.references - retained
+            dropped.update(removed)
+            if old.acceptance:
+                acceptance.update(removed)
+        if new and new.active and new.errors:
+            continue  # The changed case already has a blocking diagnostic.
+        remaining = new.steps if new and new.active else {}
+        lost.update(old.slug + "#" + step for step in old.steps.keys() - remaining.keys())
+
+    if dropped:
+        # The matrix only contains active source clauses. Old gaps and retired
+        # requirements do not turn an unrelated change into a full migration.
+        current = index.trace()
+        missing_acceptance = acceptance.intersection(current["without_acceptance"])
+        for key in sorted(missing_acceptance):
+            errors.append(f"{key}: lost the last acceptance step")
+        for key in sorted(dropped.intersection(current["without_step"]) - missing_acceptance):
+            errors.append(f"{key}: lost the last test step")
+
+    for row in rows(route, "Перенос шагов"):
+        if row == ["Старый шаг", "Новый шаг", "Сверка потребителей"]:
+            continue
+        if len(row) != 3 or row[0] not in lost or not substantive(row[2]):
+            errors.append(f"Перенос шагов: invalid, unexplained or stale mapping: {row}")
+            continue
+        source, target, _ = row
+        lost.remove(source)
+        if target == "removed":
+            continue
+        match = STEP.fullmatch(target)
+        if match and match[1] in index.paths:
+            replacement = index.case(index.paths[match[1]])
+            if replacement.active and not replacement.errors and match[2] in replacement.steps:
+                continue
+        errors.append(f"{source}: invalid replacement step: {target}")
+    errors.extend(f"{link}: missing consumer decision in route-run / Перенос шагов" for link in sorted(lost))
+    return errors
+
+
 def check_changes(before: Snapshot, after: Snapshot, route: str) -> list[str]:
     """Gate authored cases. Existing debt elsewhere does not prevent an unrelated review."""
     index = CaseIndex(after)
     previous = CaseIndex(before)
-    errors = []
+    errors = check_continuity(previous, index, route)
     for path in case_paths(after):
         case = index.case(path)
         if case.active:

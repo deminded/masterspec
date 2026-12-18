@@ -22,6 +22,21 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
     EXAMPLE = SCRIPT.parents[1] / "examples" / "operational-envelope-factory"
     FUNCTION = Path("01-requirements/02-functions/fn-send-notification.md")
 
+    def test_only_the_classification_path_can_select_the_failure_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "factory"
+            shutil.copytree(self.EXAMPLE, root)
+            path = root / "01-requirements/08-test-cases/tc-acc-notification-source.md"
+            original = path.read_text(encoding="utf-8").replace(", -> fn-send-notification/OE-EVIDENCE", "")
+            for content in (original, original.replace("## Проверяет", "## Проверяет\n- path: happy")):
+                with self.subTest(content=content[:262]):
+                    path.write_text(content, encoding="utf-8")
+                    with redirect_stdout(io.StringIO()) as out:
+                        code = CHECKER.run(root, "req")
+                    self.assertEqual(code, 1, out.getvalue())
+                    self.assertIn("error/failure tc has no OE-EVIDENCE reference for fn-send-notification",
+                                  out.getvalue())
+
     def test_decision_record_beside_function_is_reported_and_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "factory"
@@ -248,6 +263,9 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             "> AC-04: цитата не определяет критерий функции.",
             "- AC-04: TODO",
             "- AC-04: OPEN",
+            "- AC-04: ...",
+            "- AC-04:\n- Соседний пункт",
+            "- AC-04: <заполнить>\n  Комментарий.",
             "- AC-04:\n  TBD",
             "### AC-04: TODO\nПояснение к будущему критерию.",
             "### AC-04\n\n## Связи\n- Контракт функции.",
