@@ -220,11 +220,7 @@ def migrate_sidecar(work, root, name, approval=None):
                   sidecar_sha256=machine_hash, fingerprint=ticket, before=original[start:end], after=replacement)
     if approval is None:
         return result
-    prefix = os.fsdecode(work.release.git(root, "rev-parse", "--show-prefix").stdout).strip()
-    registry_in_head = work.release.git(root, "cat-file", "-e", "HEAD:" + prefix + work.release.REGISTRY,
-                                       allow_failure=True).returncode == 0
-    if registry_in_head or work.release.registry(root):
-        raise ValueError("Migrate the baseline before release start; a registered release requires a planned change")
+    work.release.require_pre_release(root)
     if approval != ticket:
         raise ValueError("Migration preview changed; inspect the new fingerprint")
     if path.stat().st_nlink != 1:

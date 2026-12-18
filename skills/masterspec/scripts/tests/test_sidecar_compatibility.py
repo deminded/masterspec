@@ -119,9 +119,16 @@ class CompatibilityTest(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "baseline")
         plan = release(self.root, "migrate-sidecar", doc)
-        release(self.root, "start", "r2")
+        source = self.git("branch", "--show-current")
+        release(self.root, "start", "r2", "--branch", "release-r2")
         self.assertIn("before release start", release(self.root, "migrate-sidecar", doc, "--apply", plan["fingerprint"], ok=False)["error"])
         self.assertFalse(release(self.root, "preflight")["compatible"])
+        self.git("add", "openspec/.mspx-release.json")
+        self.git("commit", "-qm", "register release")
+        self.git("switch", "-q", source)
+        error = release(self.root, "migrate-sidecar", doc, "--apply", plan["fingerprint"], ok=False)["error"]
+        self.assertIn("refs/heads/release-r2", error)
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_migration_infers_openapi_from_content_and_checks_structure(self):
         p = self.folder / "api-probe.md"

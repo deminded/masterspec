@@ -1,10 +1,12 @@
 """Migrate real historical cases without mutating a release or guessing missing facts."""
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -178,6 +180,41 @@ class CaseMigrationTests(unittest.TestCase):
         self.assertEqual(candidate.count(b"step:existing"), 1)
         self.assertNotIn("manual", parse_case(CASE, candidate).tags)
 
+    def test_preview_is_bound_to_the_factory_root_and_its_index(self):
+        self.init()
+        ticket = self.migrate()["fingerprint"]
+        second = self.root / "other-project"
+        shutil.copytree(self.specs, second / "openspec/specs")
+        self.assertNotEqual(ticket, migrate_cases(workflow, second)["fingerprint"])
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            migrate_cases(workflow, second, approval=ticket)
+        index = self.specs / "00-masterspec-index.md"
+        index.write_bytes(index.read_bytes() + b"\nChanged index\n")
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            self.migrate(approval=ticket)
+        self.assertEqual(self.original, self.case.read_bytes())
+        self.assertEqual(self.original, (second / "openspec/specs" / CASE).read_bytes())
+        index.unlink()
+        missing = self.migrate()["fingerprint"]
+        index.touch()
+        self.assertNotEqual(missing, self.migrate()["fingerprint"])
+
+    def test_read_only_file_does_not_leave_temporary_copies_or_lose_its_mode(self):
+        self.init()
+        self.case.chmod(0o444)
+        self.addCleanup(self.case.chmod, 0o644)
+        ticket = self.migrate()["fingerprint"]
+        if os.name == "nt":
+            with (patch.object(case_migration.os, "replace", wraps=os.replace) as publish,
+                  self.assertRaisesRegex(PermissionError, "read-only migration target")):
+                self.migrate(approval=ticket)
+            publish.assert_not_called()
+            self.assertEqual(self.case.read_bytes(), self.original)
+        else:
+            self.assertEqual(self.migrate(approval=ticket)["status"], "migrated")
+        self.assertEqual(stat.S_IMODE(self.case.stat().st_mode), 0o444)
+        self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
+
     def test_duplicate_actions_are_distinct_and_renumbering_keeps_ids(self):
         text = self.original.decode()
         first = list(step_ids(text).values())
@@ -229,6 +266,101 @@ class CaseMigrationTests(unittest.TestCase):
         self.assertTrue(diff_blocks(self.cli("--format", "change")))
         self.assertIn("preview only", self.cli("--format", "change", "--apply", plan["fingerprint"], expected=1))
 
+    def test_registered_nested_project_blocks_writes_on_release_source_and_fetched_refs(self):
+        # A leading space belongs to the project path. The sibling project has no release.
+        nested = self.root / " tenant"
+        shutil.copytree(self.specs, nested / "openspec/specs")
+        (nested / "openspec/changes").mkdir()
+        self.init()
+        self.git("add", "--all")
+        self.git("-c", "user.name=Migration", "-c", "user.email=migration@localhost", "commit", "-qm", "tenant")
+        source = release_flow.branch_name(self.root)
+        release_flow.start(nested, "one")
+        self.git("add", "--all")
+        self.git("-c", "user.name=Migration", "-c", "user.email=migration@localhost", "commit", "-qm", "release")
+        registry = nested / release_flow.REGISTRY
+        registry.unlink()
+        original = read_snapshot(nested / "openspec/specs")
+
+        def guarded():
+            preview = migrate_cases(workflow, nested)
+            self.assertTrue(diff_blocks(change_section(preview)))
+            with self.assertRaisesRegex(ValueError, "registered release"):
+                migrate_cases(workflow, nested, approval=preview["fingerprint"])
+            self.assertEqual(read_snapshot(nested / "openspec/specs"), original)
+
+        with self.subTest("registry missing from worktree"):
+            guarded()
+        self.git("restore", "--", " tenant/openspec")
+        self.git("switch", "-q", source)
+        with self.subTest("back on source branch"):
+            guarded()
+        self.git("restore", "--", " tenant/openspec/specs")
+        self.git("remote", "add", "origin", str(self.root))
+        self.git("update-ref", "refs/remotes/origin/release/one", "refs/heads/release/one")
+        self.git("branch", "-D", "release/one")
+        with self.subTest("fetched release only"):
+            guarded()
+        # The same repository can contain a different, unregistered project.
+        self.assertEqual(self.migrate(approval=self.migrate()["fingerprint"])["status"], "migrated")
+
+    def test_persistent_disk_full_never_publishes_an_incomplete_batch(self):
+        self.init()
+        preview = self.migrate()
+        before = read_snapshot(self.specs)
+        allocate = tempfile.NamedTemporaryFile
+        attempts = 0
+
+        def full(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts >= 2:
+                raise OSError(errno.ENOSPC, "disk full")
+            return allocate(*args, **kwargs)
+
+        with (patch.object(case_migration.tempfile, "NamedTemporaryFile", side_effect=full),
+              patch.object(case_migration.os, "replace", wraps=os.replace) as publish,
+              self.assertRaisesRegex(OSError, "disk full")):
+            self.migrate(approval=preview["fingerprint"])
+        publish.assert_not_called()
+        self.assertEqual(read_snapshot(self.specs), before)
+        self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
+
+    def test_preserve_file_mode_after_apply_and_rollback_without_further_allocation(self):
+        self.init()
+        target = self.specs / OTHER
+        target.chmod(0o640)
+        original = target.read_bytes()
+        mode = stat.S_IMODE(target.stat().st_mode)
+        ticket = self.migrate()["fingerprint"]
+        replace, create, chmod = os.replace, tempfile.NamedTemporaryFile, Path.chmod
+        published = []
+
+        def track(source, dest):
+            if dest == self.case:
+                raise OSError(errno.ENOSPC, "publish failed")
+            published.append(stat.S_IMODE(Path(source).stat().st_mode))
+            return replace(source, dest)
+
+        def allocate(*args, **kwargs):
+            if published:
+                raise OSError(errno.ENOSPC, "cannot allocate during rollback")
+            return create(*args, **kwargs)
+
+        with (patch.object(case_migration.os, "replace", side_effect=track),
+              patch.object(case_migration.tempfile, "NamedTemporaryFile", side_effect=allocate),
+              self.assertRaisesRegex(OSError, "publish failed")):
+            self.migrate(approval=ticket)
+        self.assertEqual(published, [mode, mode])
+        self.assertEqual((target.read_bytes(), stat.S_IMODE(target.stat().st_mode)), (original, mode))
+        self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
+        # Windows regular files often share a mode, even if chmod was omitted.
+        with patch.object(Path, "chmod", autospec=True, side_effect=chmod) as permissions:
+            self.migrate(approval=ticket)
+            self.assertTrue(any(stat.S_IMODE(call.args[1]) == mode for call in permissions.call_args_list))
+        self.assertNotEqual(target.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
+
     def test_failed_second_write_rolls_back_first_file(self):
         self.init()
         plan = self.migrate()
@@ -244,6 +376,45 @@ class CaseMigrationTests(unittest.TestCase):
             self.migrate(approval=plan["fingerprint"])
         self.assertEqual(self.git("status", "--porcelain"), b"")
         self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
+
+    def test_intervening_edit_is_preserved_with_the_original_on_failed_rollback(self):
+        self.init()
+        ticket = self.migrate()["fingerprint"]
+        first = self.specs / OTHER
+        before, replace = first.read_bytes(), os.replace
+
+        def intervene(source, dest):
+            if dest == self.case:
+                first.write_bytes(b"edited concurrently")
+                raise OSError("second publish failed")
+            return replace(source, dest)
+
+        with (patch.object(case_migration.os, "replace", side_effect=intervene),
+              self.assertRaisesRegex(ValueError, "second publish failed.*rollback failed.*changed during migration")
+              as caught):
+            self.migrate(approval=ticket)
+        backup, = self.specs.rglob(".mspx-cases-*")
+        self.assertIn(str(backup), str(caught.exception))
+        self.assertEqual(backup.read_bytes(), before)
+        self.assertEqual(first.read_bytes(), b"edited concurrently")
+        self.assertEqual(self.case.read_bytes(), self.original)
+
+    def test_index_edit_during_preparation_cancels_the_batch(self):
+        self.init()
+        ticket = self.migrate()["fingerprint"]
+        index, stage = self.specs / "00-masterspec-index.md", case_migration.stage
+
+        def edit(*args):
+            index.write_bytes(b"new index")
+            return stage(*args)
+
+        with (patch.object(case_migration, "stage", side_effect=edit),
+              patch.object(case_migration.os, "replace", wraps=os.replace) as publish,
+              self.assertRaisesRegex(ValueError, "specifications changed")):
+            self.migrate(approval=ticket)
+        publish.assert_not_called()
+        self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
+        self.assertEqual(index.read_bytes(), b"new index")
 
     def test_refuse_hard_links_without_touching_original(self):
         linked = self.root / "copy.md"

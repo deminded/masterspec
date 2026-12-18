@@ -67,6 +67,27 @@ def release_refs(root):
             if (match := re.search(r"/(release[/-][a-z0-9][a-z0-9._-]{0,99})$", ref))}
 
 
+def registered_ref(root, refs):
+    """Look up the exact project-relative registry, including in nested projects."""
+    for ref in refs:
+        # ls-tree resolves the literal path relative to -C. Do not decode, trim
+        # or re-interpret a project directory as part of a ref:path expression.
+        if git(root, "--literal-pathspecs", "ls-tree", "-z", ref, "--", REGISTRY).stdout:
+            return ref
+    return None
+
+
+def require_pre_release(root):
+    """Direct baseline writes must respect the same release history as start."""
+    reason = "Migrate the baseline before release start; a registered release requires a planned change"
+    require(not registry(root), reason)
+    refs = release_refs(root)
+    if git(root, "rev-parse", "--verify", "--quiet", "HEAD", allow_failure=True).returncode == 0:
+        refs = ["HEAD", *refs]
+    ref = registered_ref(root, refs)
+    require(ref is None, f"{reason} ({ref})")
+
+
 def first_release_branch(release, current, refs):
     options = release_branches(release)
     if current in options:
@@ -333,11 +354,9 @@ def start(root, release, source=None, branch=None):
                     "apply-report.md", "implementation-verification.md", "certification-report.md")))
         else:
             require(not members, "Resolve pre-release v4 packages before selecting an initial release")
-            prefix = os.fsdecode(git(root, "rev-parse", "--show-prefix").stdout).rstrip("\r\n")
-            for ref in refs:
-                recorded = git(root, "cat-file", "-e", ref + ":" + prefix + REGISTRY, allow_failure=True)
-                require(recorded.returncode != 0, f"An existing release is registered at {ref}. "
-                        "Switch to it to start its successor")
+            ref = registered_ref(root, refs)
+            require(ref is None, f"An existing release is registered at {ref}. "
+                    "Switch to it to start its successor")
             dest = branch or first_release_branch(release, current, refs)
         occupied = sorted(ref for ref, name in refs.items() if name in options)
         require(current == dest or not occupied, f"Release branch already exists: {', '.join(occupied)}. "

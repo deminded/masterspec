@@ -1,17 +1,19 @@
 """Preview case migrations. Direct writes only on the source tree before release start."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from difflib import unified_diff
 from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import tempfile
 
 from case_index import CaseIndex, case_paths, read_snapshot
-from case_model import EVIDENCE, KINDS, ROLES, TARGET, TAXONOMY, case_actions, fields, mapping, sections
+from case_model import KINDS, ROLES, TARGET, TAXONOMY, case_actions, fields, mapping, sections
 from change_projection import apply_block, diff_blocks, header_text, regular, require, section_range, visible_body_lines
-from norm_coverage import SLUG, STEP_ID, actions, step_fields
+from norm_coverage import EVIDENCE, SLUG, STEP_ID, actions, step_fields
 
 
 def step_ids(text: str) -> dict[int, str]:
@@ -209,22 +211,41 @@ def change_section(report: dict) -> str:
     return document
 
 
-def replace_file(path: Path, expected: bytes, data: bytes):
-    """Replace from the same directory, retaining permissions and comparing before write."""
-    path = regular(path)
+@dataclass(frozen=True)
+class Prepared:
+    path: Path
+    data: bytes
+    mode: int
+
+
+def stage(path: Path, data: bytes, mode: int, temporary: set[Path]) -> Prepared:
+    """Finish writing both versions before the first destination can change."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mspx-cases-", delete=False) as f:
         temp = Path(f.name)
-    try:
-        temp.write_bytes(data)
-        temp.chmod(path.stat().st_mode)
-        require(regular(path).read_bytes() == expected, f"{path}: changed during migration")
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
+        temporary.add(temp)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    temp.chmod(mode)
+    return Prepared(temp, data, mode)
+
+
+def replace_file(path: Path, expected: bytes, prepared: Prepared):
+    """Never overwrite a concurrent edit or allocate a new file during rollback."""
+    for candidate, content in ((prepared.path, prepared.data), (path, expected)):
+        require(regular(candidate).read_bytes() == content and stat.S_IMODE(candidate.stat().st_mode) == prepared.mode,
+                f"{candidate}: changed during migration")
+    os.replace(prepared.path, path)
+
+
+def index_digest(work, specs):
+    path = work.child(specs, "00-masterspec-index.md")
+    return work.digest(regular(path).read_bytes()) if path.exists() else None
 
 
 def migrate_cases(work, root: Path, selected=(), decisions=None, approval=None) -> dict:
     specs = work.project_directory(root, "specs")
+    index_hash = index_digest(work, specs)
     source = read_snapshot(specs)
     index = CaseIndex(source)
     chosen = set(selected)
@@ -261,7 +282,7 @@ def migrate_cases(work, root: Path, selected=(), decisions=None, approval=None) 
         if entry["action"] == "draft":
             entry["issues"] = proposed.case(entry["path"]).errors
     snapshot_key = {name: work.digest(data) for name, data in source.items()}
-    ticket = work.key("cases-v1", sorted(chosen), snapshot_key,
+    ticket = work.key("cases-v2", os.path.normcase(str(specs)), index_hash, sorted(chosen), snapshot_key,
                       {name: work.digest(data) for name, data in replacements.items()})
     status = "blocked" if blockers else "planned" if replacements else "unchanged"
     report = dict(status=status, files=files, fingerprint=ticket, blocked=blockers, changed=len(replacements),
@@ -273,25 +294,40 @@ def migrate_cases(work, root: Path, selected=(), decisions=None, approval=None) 
     require(not blockers, "resolve blocked cases or select an unambiguous subset with --case")
     if not replacements:
         return report
-    prefix = os.fsdecode(work.release.git(root, "rev-parse", "--show-prefix").stdout).strip()
-    in_head = work.release.git(root, "cat-file", "-e", "HEAD:" + prefix + work.release.REGISTRY,
-                               allow_failure=True).returncode == 0
-    require(not in_head and not work.release.registry(root),
-            "registered release: use the preview blocks in a migration change")
-    require(read_snapshot(specs) == source, "specifications changed during migration")
-    written = []
+    work.release.require_pre_release(root)
+    temporary, updates, backups, written = set(), {}, {}, []
     try:
         for path, data in replacements.items():
-            replace_file(specs / path, source[path], data)
+            dest = regular(specs / path)
+            mode = stat.S_IMODE(dest.stat().st_mode)
+            # Windows cannot replace a read-only destination or unlink a
+            # read-only temporary copy. Leave the user's file attributes alone.
+            if os.name == "nt" and not mode & stat.S_IWRITE:
+                raise PermissionError(f"{dest}: read-only migration target")
+            updates[path] = stage(dest, data, mode, temporary)
+            backups[path] = stage(dest, source[path], mode, temporary)
+        work.release.require_pre_release(root)
+        require(read_snapshot(specs) == source and index_digest(work, specs) == index_hash,
+                "specifications changed during migration")
+        for path, update in updates.items():
+            replace_file(specs / path, source[path], update)
             written.append(path)
+            temporary.discard(update.path)
     except BaseException as exc:
         failed = []
         for path in reversed(written):
             try:
-                replace_file(specs / path, replacements[path], source[path])
-            except (OSError, ValueError):
-                failed.append(path)
+                replace_file(specs / path, replacements[path], backups[path])
+                temporary.discard(backups[path].path)
+            except (OSError, ValueError) as error:
+                # Preserve the original for manual recovery if the directory
+                # became unwritable or the user edited an already published file.
+                temporary.discard(backups[path].path)
+                failed.append(f"{path}: {error} (backup: {backups[path].path})")
         if failed:
-            raise ValueError(f"migration interrupted; inspect files with concurrent changes: {failed}") from exc
+            raise ValueError(f"migration interrupted: {exc}; rollback failed: " + "; ".join(failed)) from exc
         raise
+    finally:
+        for temp in temporary:
+            temp.unlink(missing_ok=True)
     return dict(report, status="migrated")
