@@ -6,8 +6,7 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 import re
 
-import yaml
-
+from case_yaml import mapping
 from change_projection import header_text, visible_body_lines, h2_title
 from norm_coverage import (
     ARROW, EVIDENCE, SLUG, STEP_ID, TC_DIRS, Action, actions, bad_references, step_fields, substantive,
@@ -40,26 +39,6 @@ IMPLEMENTATION = re.compile(
     r"SELECT\s+.+?\s+FROM|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b|https?://", re.I)
 LOWER_LAYER = re.compile(rf"\b(?:cmp|scn|alg|api|data|lp|ui-view|tc-int|tc-flt|trace|cmap|dmap|cd)-{SLUG}\b")
 OWNER = re.compile(rf"{ARROW}((?:fn|nfr|rules|cmp|scn|alg|api|data|lp|ui-view|tc-flt)-{SLUG})(?![\w-])")
-
-
-def mapping(text: str, *, contract: bool = False) -> dict:
-    """Reject duplicate keys instead of silently choosing a classification or a plan."""
-    # Machine APIs use integer HTTP response keys and identifiers such as "on".
-    # For operation lookup only the exact strings matter.
-    class UniqueLoader(yaml.BaseLoader if contract else yaml.SafeLoader):
-        def construct_mapping(self, node, deep=False):
-            values = super().construct_mapping(node, deep)
-            if len(values) != len(node.value) or any(not isinstance(k, str) for k in values):
-                raise ValueError("expected unique string keys in YAML")
-            return values
-
-    try:
-        value = yaml.load(text, Loader=UniqueLoader)
-    except (yaml.YAMLError, RecursionError) as exc:
-        raise ValueError(f"invalid YAML: {exc}") from exc
-    if not isinstance(value, dict):
-        raise ValueError("expected a YAML mapping")
-    return value
 
 
 def sections(text: str) -> dict[str, list[str]]:

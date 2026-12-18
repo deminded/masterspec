@@ -138,6 +138,31 @@ class CoverageGateTests(unittest.TestCase):
         fixtures.flow.release.feature(self.c.root, "send")
         self.c.staged()
 
+    def test_sign_change_and_empty_duplicate_block_both_review_gates(self):
+        c = self.c
+        draft = c.change / "change.md"
+        template = draft.read_text(encoding="utf-8")
+        ac = "- AC-01: Баланс карты равен 10."
+        for target, kind, section, before, after, key, reason in (
+            (ALG, "algorithm", "Правила", "7. -5 °C — нижняя граница.", "7. 5 °C — нижняя граница.",
+             "alg-request-validation#rule-7", "changed clause"),
+            (fixtures.TARGET, "function", "Критерии приёмки", ac, ac + "\n- AC-01:",
+             "fn-send#AC-01", "ambiguous clause"),
+        ):
+            with self.subTest(key=key):
+                slug = Path(target).stem
+                c.write(c.specs / target, f"---\ntype: {kind}\nslug: {slug}\n---\n## {section}\n{before}\n")
+                c.write(draft, template.replace(fixtures.TARGET, target)
+                        .replace("function | fn-send", kind + " | " + slug)
+                        .replace("## Delivery", "## " + section).replace("\nSent\n", "\n" + after + "\n"))
+                c.write_route(slug)
+                result = c.cli("coverage", ok=False)
+                self.assertEqual(result["clauses"], [key])
+                self.assertIn(reason, " ".join(result["errors"]))
+                c.cli("begin", "review")
+                c.write_review()
+                self.assertIn(reason, c.cli("record", "review", ok=False)["error"])
+
     def test_missing_audit_blocks_pass_not_failure(self):
         c = self.c
         self.assertEqual(c.cli("coverage", ok=False)["route_run"]["state"], "missing")

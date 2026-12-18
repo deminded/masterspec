@@ -278,6 +278,21 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                     _, _, errors = CHECKER.parse_function(path)
                     self.assertTrue(any("unresolved AC AC-04" in error for error in errors), errors)
 
+    def test_prose_starting_with_an_ac_id_cannot_support_either_facet(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "factory"
+            shutil.copytree(self.EXAMPLE, root)
+            path = root / self.FUNCTION
+            text = path.read_text(encoding="utf-8")
+            actual = next(line for line in text.splitlines() if line.startswith("- AC-03:"))
+            for mention in ("AC-03 см. в протоколе встречи.", "AC-03 ещё предстоит определить.",
+                            "- **AC-03** см. выше.", "AC-03.1: другой критерий.", ""):
+                with self.subTest(mention=mention), redirect_stdout(io.StringIO()) as out:
+                    path.write_text(text.replace(actual, mention), encoding="utf-8")
+                    self.assertEqual(CHECKER.run(root, "req"), 1, out.getvalue())
+                    for facet in ("OE-SOURCES", "OE-SECURITY"):
+                        self.assertIn(f"{facet} unresolved AC AC-03", out.getvalue())
+
     def test_acceptance_definition_in_another_function_does_not_resolve(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "factory"
@@ -302,6 +317,8 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             ("## Критерии приёмки (AC)", "- AC-01:\n  проверяемый результат."),
             ("## Acceptance criteria", "### AC-01\nПроверяемый результат."),
             ("## Критерии приёмки", "### AC-01 — Проверяемый результат"),
+            ("## Критерии приёмки", "- AC-01 - Проверяемый результат."),
+            ("## Критерии приёмки", "|AC-01|Проверяемый результат.|"),
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "fn-send-notification.md"

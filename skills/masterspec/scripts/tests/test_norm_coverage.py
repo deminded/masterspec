@@ -44,6 +44,56 @@ AFTER = {**BASE, ALG: BASE[ALG].replace(b"1.", "1\n   и не больше 100."
 
 
 class CoverageTests(unittest.TestCase):
+    def test_numeric_thresholds_keep_their_sign_and_decimal_point(self):
+        for path, section, label, key in (
+            (ALG, "Правила", "7.", KEY),
+            ("scn-list.md", "Ветвления", "3.", "scn-list#branch-3"),
+            ("scn-list.md", "Ветвления", "В3.", "scn-list#branch-3"),
+            ("scn-list.md", "Ветвления", "В3)", "scn-list#branch-3"),
+            ("scn-list.md", "Ветвления", "B3", "scn-list#branch-3"),
+            ("fn-card.md", "Критерии приёмки", "- AC-01:", "fn-card#AC-01"),
+        ):
+            for value in ("-5", "−5", "+5", ".5", "-0.5"):
+                with self.subTest(label=label, value=value):
+                    template = f"## {section}\n{label} {{}} °C — нижняя граница диапазона.\n"
+                    old = {path: template.format(value).encode()}
+                    new = {path: template.format(value[1:]).encode()}
+                    self.assertEqual(coverage_keys(old, new), [key])
+                    self.assertEqual(coverage_keys(new, old), [key])
+                    self.assertIn(key, check_coverage(old, new, "")[0])
+
+    def test_changed_duplicate_definitions_cannot_be_waived_by_a_mapping(self):
+        path = "fn-card.md"
+        key = "fn-card#AC-01"
+        text = "## Критерии приёмки\n- AC-01: Баланс карты равен 10.\n"
+        original = {path: text.encode()}
+        route = f"## Покрытие норм\n| {key} | editorial | Исправлена опечатка. |\n"
+        for duplicate in ("- AC-01:", "### AC-01", "- AC-01: Баланс карты равен 10."):
+            with self.subTest(duplicate=duplicate):
+                after = {path: (text + duplicate + "\n").encode()}
+                self.assertEqual(coverage_keys(original, after), [key])
+                self.assertIn("ambiguous clause: " + key, check_coverage(original, after, route))
+                self.assertIn("ambiguous clause: " + key, check_coverage({}, after, ""))
+                self.assertEqual(check_coverage(after, original, route), [])
+                unrelated = {path: after[path] + b"## Notes\nA new paragraph.\n"}
+                self.assertEqual(check_coverage(after, unrelated, ""), [])
+
+    def test_fault_sources_resolve_the_exact_projected_clause_even_for_a_legacy_step(self):
+        key9 = "alg-request-validation#rule-9"
+        route = ROUTE + f"| {key9} | removed | Исход перенесён в правило 7. | — |\n"
+        for source in (KEY, key9, "alg-request-validation/rule-9"):
+            matrix = BASE[CATALOG].replace(b"-> alg-request-validation", b"-> " + source.encode())
+            before = {**BASE, TC: (CASE + STEP).encode(), CATALOG: matrix}
+            after = {**before, ALG: "## Правила\n7. Размер от 1 до 100, иначе отказ 403.\n".encode()}
+            for mapping in (route, route.replace(FAULT, "—")):
+                with self.subTest(source=source, mapping=mapping):
+                    errors = check_coverage(before, after, mapping)
+                    if source == KEY:
+                        self.assertEqual(errors, [])
+                    else:
+                        self.assertIn(FAULT, " ".join(errors))
+                        self.assertIn(source, " ".join(errors))
+
     def test_existing_case_and_fault_references_do_not_cover_new_header_check(self):
         self.assertEqual(coverage_keys(BASE, AFTER), [KEY])
         errors = "\n".join(check_coverage(BASE, AFTER, ""))
@@ -85,6 +135,8 @@ class CoverageTests(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 data = {TC: test.replace("Обработчик вернул 403.", outcome).encode()}
                 self.assertIn("not an observable result", " ".join(check_step(data, LINK)))
+        broken = test.replace("Обработчик вернул 403.", "") + "3) Устаревший пункт.\n"
+        self.assertIn("not an observable result", " ".join(check_step({TC: broken.encode()}, LINK)))
 
     def test_editorial_and_legacy_links_cannot_complete_unfinished_rules(self):
         cases = {**AFTER, TC: (CASE + STEP).encode(), ALG: "## Правила\n7. OPEN\n9. Вернуть результат.\n".encode()}

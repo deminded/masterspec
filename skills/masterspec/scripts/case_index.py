@@ -7,10 +7,11 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 
-from case_model import CRITICALITY, Case, mapping, parse_case
-from change_projection import SCOPE, declared_review_sidecar, header_text, require, safe_path, visible_body_lines
+from case_model import CRITICALITY, Case, parse_case
+from case_yaml import operations as operations
+from change_projection import declared_review_sidecar, require, safe_path
 from norm_coverage import (
-    ARROW, END, SLUG, STEP, TC_DIRS, Snapshot, clauses, definition_error, fault_sources, rows, substantive,
+    ARROW, END, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, definition_error, resolvable_steps, rows, substantive,
 )
 
 
@@ -75,32 +76,6 @@ def case_paths(snapshot: Snapshot):
             yield name
 
 
-def operations(document: dict):
-    """Only real operation declarations count, never examples or external references."""
-    if "openapi" in document:
-        sections = ("paths", "webhooks")
-        verbs = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
-    elif str(document.get("asyncapi", "")).startswith("2."):
-        sections = ("channels",)
-        verbs = {"publish", "subscribe"}
-    elif str(document.get("asyncapi", "")).startswith("3."):
-        items = document.get("operations")
-        if isinstance(items, dict):
-            yield from (name for name, operation in items.items() if isinstance(operation, dict))
-        return
-    else:
-        return
-    for section in sections:
-        items = document.get(section, {})
-        if isinstance(items, dict):
-            for item in items.values():
-                if not isinstance(item, dict):
-                    continue
-                for verb, operation in item.items():
-                    if verb in verbs and isinstance(operation, dict) and isinstance(operation.get("operationId"), str):
-                        yield operation["operationId"]
-
-
 def fault_rows(path: str, data: bytes):
     slug = PurePosixPath(path).stem
     seen = set()
@@ -116,83 +91,10 @@ def fault_rows(path: str, data: bytes):
         raise ValueError(f"{slug}: missing fault matrix")
 
 
-class CaseIndex:
+class CaseIndex(SourceIndex):
     def __init__(self, snapshot: Snapshot):
-        self.data = snapshot
-        self.paths = {}
-        self.duplicates = set()
-        for name in snapshot:
-            if name.endswith(".md"):
-                slug = PurePosixPath(name).stem
-                if slug in self.paths:
-                    self.duplicates.add(slug)
-                self.paths[slug] = name
+        super().__init__(snapshot)
         self.cases = {}
-        self._clauses = {}
-        self._operations = {}
-        self._metadata = {}
-        self._types, _ = SCOPE.routing_types()
-
-    def source(self, slug: str) -> str:
-        if slug not in self.paths or slug in self.duplicates:
-            raise ValueError(f"missing or ambiguous owner: {slug}")
-        return self.paths[slug]
-
-    def metadata(self, slug: str) -> dict:
-        if slug not in self._metadata:
-            data = self.data[self.source(slug)]
-            meta = mapping(header_text(data.decode("utf-8-sig")))
-            prefix = next((name for name in self._types if slug.startswith(name + "-")), "")
-            kind = meta.get("type")
-            if (not prefix or not isinstance(kind, str) or self._types.get(kind) != self._types[prefix]
-                    or meta.get("slug") != slug):
-                raise ValueError(f"{slug}: source type or slug does not match path")
-            self._metadata[slug] = meta
-        return self._metadata[slug]
-
-    def norms(self, slug: str) -> dict:
-        if slug not in self._clauses:
-            self._clauses[slug] = clauses(slug, self.data[self.source(slug)], reject_duplicates=True)
-        return self._clauses[slug]
-
-    def check_clause(self, key: str) -> None:
-        slug = key.split("#")[0]
-        definition = self.norms(slug).get(key)
-        if definition is None:
-            raise ValueError(f"unresolved clause: {key}")
-        if error := definition_error(key, definition):
-            raise ValueError(error)
-
-    def check_target(self, target: str) -> None:
-        slug, _, point = target.partition("/")
-        path = self.source(slug)
-        if not point:
-            return
-        if slug.startswith("api-"):
-            if slug not in self._operations:
-                machine = declared_review_sidecar(self.data[path])
-                key = (PurePosixPath(path).parent / machine).as_posix() if machine else ""
-                if key not in self.data:
-                    raise ValueError(f"{slug}: cannot resolve operation without API contract")
-                document = mapping(self.data[key].decode("utf-8-sig"), contract=True)
-                ids = list(operations(document))
-                if len(ids) != len(set(ids)):
-                    raise ValueError(f"{slug}: ambiguous operationId")
-                self._operations[slug] = set(ids)
-            if point not in self._operations[slug]:
-                raise ValueError(f"unresolved API operation: {target}")
-        elif (slug.startswith(("nfr-", "rules-")) or (slug.startswith("alg-") and point.startswith("rule-"))
-              or (slug.startswith("scn-") and point.startswith("branch-"))
-              or (slug.startswith("fn-") and re.match(r"AC-|A\d", point))):
-            try:
-                self.check_clause(slug + "#" + point)
-            except ValueError as exc:
-                raise ValueError(f"unresolved surface point: {target} ({exc})") from exc
-        else:
-            body = "\n".join(visible_body_lines(self.data[path].decode("utf-8-sig")))
-            anchor = r"^ {0,3}#{2,6}[ \t]+(?:\x60|\*\*)?"
-            if len(re.findall(rf"{anchor}{re.escape(point)}(?:\x60|\*\*)?(?=[ \t:—–]|\.(?:\s|$)|$)", body, re.M)) != 1:
-                raise ValueError(f"unresolved surface point: {target}")
 
     def case(self, name: str) -> Case:
         if name in self.cases:
@@ -216,15 +118,7 @@ class CaseIndex:
         for key in sorted(case.references):
             try:
                 if key.startswith("tc-flt-"):
-                    for target in fault_sources(self.data, key, case.slug):
-                        owner = re.split("[#/]", target)[0]
-                        meta = self.metadata(owner)
-                        if meta.get("status") == "deprecated" or meta.get("factory", case.factory) != case.factory:
-                            raise ValueError(f"{key}: retired or foreign fault outcome source: {target}")
-                        if "#" in target:
-                            self.check_clause(target)
-                        elif "/" in target:
-                            self.check_target(target)
+                    self.check_fault(key, case.slug, case.factory)
                 else:
                     self.check_clause(key)
             except ValueError as exc:
@@ -313,7 +207,8 @@ def check_continuity(previous: CaseIndex, index: CaseIndex, route: str) -> list[
         if new and new.active and new.errors:
             continue  # The changed case already has a blocking diagnostic.
         remaining = new.steps if new and new.active else {}
-        lost.update(old.slug + "#" + step for step in old.steps.keys() - remaining.keys())
+        addresses = resolvable_steps(previous.data[path].decode("utf-8-sig")) if old.errors else old.steps.keys()
+        lost.update(old.slug + "#" + step for step in addresses - remaining.keys())
 
     if dropped:
         # The matrix only contains active source clauses. Old gaps and retired

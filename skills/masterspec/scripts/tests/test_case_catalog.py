@@ -233,6 +233,26 @@ class CaseCatalogTests(unittest.TestCase):
                 self.assertEqual(self.query(data=data, plan=None)["inventory"]["by_source"][key],
                                  [MANUAL + "#pending"])
 
+    def test_legacy_route_resolves_the_selected_api_operation_without_migrating_the_case(self):
+        owner = API.removesuffix(".asyncapi.yaml") + ".md"
+        basis = "-> api-notification-channel/publishNotification"
+        data = self.edited(CATALOG, "-> scn-send-notification | feasible | -> " + MANUAL,
+                           basis + " | feasible | -> " + MANUAL)
+        before = {path: data[path] for path in (API, owner, CATALOG, FAULT, FUNCTION)}
+        before[FAULT] = before[FAULT].replace("## Классификация".encode(), b"## Legacy")
+        self.assertTrue(CaseIndex(before).case(FAULT).legacy)
+        after = {**before, FUNCTION: before[FUNCTION].replace(b"- AC-02:", "- AC-02: Теперь".encode())}
+        route = f"## Покрытие норм\n| {KEY} | {MANUAL}#pending | История доступна. |\n"
+        self.assertEqual(check_coverage(before, after, route), [])
+        for path, old, new, reason in (
+            (API, b"operationId: publishNotification", b"operationId: other", "unresolved API operation"),
+            (owner, b"factory: oe-example", b"factory: other", "foreign fault outcome source"),
+            (owner, b"status: draft", b"status: deprecated", "retired or foreign"),
+        ):
+            with self.subTest(reason=reason):
+                projected = {**after, path: before[path].replace(old, new)}
+                self.assertIn(reason, " ".join(check_coverage(before, projected, route)))
+
     def test_step_rejects_marker_or_punctuation_after_removing_all_references(self):
         key = "fn-calculate-checksum#AC-01"
         address = "tc-acc-checksum#equal"
@@ -245,6 +265,29 @@ class CaseCatalogTests(unittest.TestCase):
                 self.assertTrue(check_step(data, address))
                 self.assertTrue(check_changes(self.data, data, ""))
                 self.assertIn(key, self.query(data=data, plan=None)["inventory"]["without_step"])
+
+    def test_step_transfer_uses_individually_resolvable_actions_in_a_damaged_case(self):
+        source = "tc-acc-checksum#equal"
+        renamed = self.edited(CHECKSUM, "step:equal", "step:same")
+        route = f"## Перенос шагов\n| {source} | tc-acc-checksum#same | Ссылки сверены. |\n"
+        for neighbour in ("2. Устаревший пункт.", "2. **Действие:** Старый шаг. <!-- step:broken -->"):
+            before = self.edited(CHECKSUM, "## Постусловия", neighbour + "\n\n## Постусловия")
+            with self.subTest(neighbour=neighbour):
+                self.assertFalse(check_step(before, source))
+                self.assertTrue(CaseIndex(before).case(CHECKSUM).errors)
+                self.assertIn(source + ": missing consumer decision", " ".join(check_changes(before, renamed, "")))
+                self.assertFalse(check_changes(before, self.data, ""))
+                self.assertFalse(check_changes(before, renamed, route))
+
+    def test_ambiguous_or_invalid_old_address_does_not_require_a_fictitious_transfer(self):
+        source = "tc-acc-checksum#equal"
+        for old, new in (("## Постусловия", "2. **Действие:** Дубль. <!-- step:equal -->\n## Постусловия"),
+                         ("<!-- step:equal -->", "<!-- step:equal --> <!-- step:other -->"),
+                         ("контрольные суммы равны.", "OPEN")):
+            with self.subTest(new=new):
+                before = self.edited(CHECKSUM, old, new)
+                self.assertTrue(check_step(before, source))
+                self.assertFalse(check_changes(before, self.edited(CHECKSUM, "step:equal", "step:same"), ""))
 
     def test_reference_tokens_are_checked_in_full_even_when_optional(self):
         for key in (KEY + ".1", KEY + "_extra", KEY + "/extra", KEY + "#extra", "Fn-send-notification#AC-02",
