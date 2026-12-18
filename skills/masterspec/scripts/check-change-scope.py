@@ -126,25 +126,63 @@ def bounded_file(root: Path, path: PurePosixPath, *, target: bool = False) -> Pa
     return candidate
 
 
-def markdown_lines(text: str) -> list[str]:
-    """Payload headings/fields inside fenced diffs do not declare write targets."""
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
-    result = []
+INLINE_MARKER = re.compile(r"\\[\\`<]|`+|<!--")
+
+
+def _strip_comments(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Keep inline code verbatim. Only a block comment may span paragraphs."""
+    if not in_comment and "<!--" not in line:
+        return line, False
+    parts = []
+    start = cursor = 0
+    while True:
+        if in_comment:
+            end = line.find("-->", cursor)
+            if end < 0:
+                require(cursor == 0 or re.fullmatch(r" {0,3}<!--", line[:cursor]),
+                        "ambiguous multiline HTML comment: put <!-- on a separate line")
+                return "".join(parts), True
+            start = cursor = end + 3
+            in_comment = False
+        token = INLINE_MARKER.search(line, cursor)
+        if not token:
+            return "".join(parts) + line[start:], False
+        cursor = token.end()
+        if token[0] == "<!--":
+            parts.append(line[start:token.start()])
+            in_comment = True
+        elif token[0][0] == "`":
+            # A code span ends on a run of exactly the opening length.
+            close = re.compile(r"(?<!`)" + token[0] + r"(?!`)").search(line, cursor)
+            if close:
+                cursor = close.end()
+
+
+def visible_lines(text: str) -> tuple[list[str], list[str]]:
+    """Keep line numbers/content while hiding headings inside examples/comments."""
+    original = text.splitlines()
+    visible = []
     fence = None
-    for line in text.splitlines():
-        marker = re.match(r"^\s{0,3}(`{3,}|~{3,})(.*)$", line)
+    comment = False
+    for line in original:
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
         if fence:
             if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
                 fence = None
-            result.append("")
-        elif marker:
+            visible.append("")
+        elif not comment and marker and (marker[1][0] == "~" or "`" not in marker[2]):
             fence = marker[1]
-            result.append("")
+            visible.append("")
         else:
-            result.append(line)
-    require(fence is None, "unterminated code fence in change.md")
-    require("<!--" not in text, "unterminated comment in change.md")
-    return result
+            line, comment = _strip_comments(line, comment)
+            visible.append(line)
+    require(not comment, "unterminated HTML comment")
+    require(fence is None, "unterminated code fence")
+    return original, visible
+
+
+def markdown_lines(text: str) -> list[str]:
+    return visible_lines(text)[1]
 
 
 def section(lines: list[str], number: str, level: int) -> list[str]:

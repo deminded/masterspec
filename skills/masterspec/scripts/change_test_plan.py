@@ -5,7 +5,8 @@ import re
 from typing import NamedTuple
 
 from change_projection import SCOPE, h2_title, require, visible_body_lines
-from norm_coverage import CLAUSE, END, FAULT, SLUG, STEP, SourceIndex, clause_changes, rows, step_faults, substantive
+from norm_coverage import (CLAUSE, END, FAULT, SLUG, STEP, SourceIndex, clause_changes, rows,
+                           step_faults, substantive, table_cells)
 
 
 LEVELS = ("блокер", "важное", "наблюдение")
@@ -21,10 +22,13 @@ BOUND = re.compile(
     r"|\b(?:рестарт\w*|перезапус\w*)\s+(?:под(?:а|ов|ы)?|pods?)\b", re.I)
 ADDRESS = re.compile(rf"(?:{CLAUSE}|{FAULT}|{STEP.pattern})")
 OWNER = re.compile(rf"(?:[a-z]+-{SLUG}|00-glossary)")
-CRITERION = re.compile(r"^\s*(?:\|\s*|(?:[-*+]|\d+[.)]|#{3,6})\s+(?:\[[ xX]\]\s+)?)?(A[0-9]+)(?![A-Za-z0-9])")
-DEFECT = re.compile(r"(?i:\b(?:дефект|defect)\b)\s*[:=]?\s*[\[`]?"
-                    r"(?:[A-Z][A-Z0-9_]*-[0-9]+|#[0-9]+|https?://[^\s/]+/[^\s)]+)"
-                    r"(?=$|\s|[\]`.,;)])")
+CRITERION = re.compile(r"^\s*(?:\|\s*|(?:[-*+]|\d+[.)]|#{3,6})\s+(?P<box>\[[ xX]\]\s+)?)?"
+                       r"[*_`]{0,2}(?P<code>A[0-9]+)(?![A-Za-z0-9])[*_`]{0,2}")
+ISSUE = r"(?:[A-Z][A-Z0-9_]*-[0-9]+|#[0-9]+)"
+ISSUE_URL = r"https?://[^\s/()<>\[\]]+/(?:[^\s()<>]|\([^\s()<>]*\))+"
+DEFECT = re.compile(r"(?i:\b(?:дефект|defect)\b)\s*[:=]?\s*"
+                    rf"(?:\[[^\]\n]+\]\((?:{ISSUE_URL}|<{ISSUE_URL}>)\)|"
+                    rf"`(?:{ISSUE}|{ISSUE_URL})`|\[{ISSUE}\]|{ISSUE}|{ISSUE_URL})(?=$|\s|[.,;)])")
 TASK_LINK = re.compile(rf"\bTP:([\w-]+){END}")
 
 
@@ -52,21 +56,19 @@ def table(lines, header):
     """Keep IDs visible and unambiguous across multiple groups of checks."""
     state = "header"
     for line in lines:
-        if not line or re.match(r"^#{1,6}\s", line):
+        if not line or re.match(r"^(?:(?:#{1,6}|[-*+]|\d+[.)])\s|>|(?:---+|\*\*\*+)$)", line):
             require(state != "divider", "Missing table divider")
             state = "header"
             continue
-        if "|" not in line:
-            require(state == "header", f"Incomplete row: {line}")
-            continue
-        # A Markdown table may omit either outer pipe on any row, including a
-        # failing result. Split first so an escaped final pipe remains data.
-        fields = re.split(r"(?<!\\)\|", line)
-        if not fields[0]:
-            fields = fields[1:]
-        if fields and not fields[-1]:
-            fields.pop()
-        cells = tuple(v.strip().strip("`") for v in fields)
+        cells = tuple(table_cells(line))
+        if state == "header" and cells != header:
+            # Prose can contain pipes. Reject an orphaned ID row, divider or
+            # malformed header instead of silently turning it into a paragraph.
+            if not cells or (not line.startswith("|") and not re.fullmatch(ID, cells[0])
+                             and not re.fullmatch(r":?-+:?", cells[0])):
+                continue
+            raise ValueError(f"Expected columns: {' | '.join(header)}")
+        require(cells, f"Incomplete row: {line}")
         require(len(cells) == len(header), f"Expected {len(header)} columns: {line}")
         if cells == header:
             require(state != "divider", "Missing table divider")
@@ -126,26 +128,31 @@ def acceptance_criteria(change):
     criteria = SCOPE.section(lines, "8", 2) if start is not None else []
     named, errors = {}, []
     for number, line in enumerate(criteria, (start or 0) + 2):
-        line = line.replace("**", "").replace("`", "")
         if not (match := CRITERION.match(line)):
             continue
-        code = match[1]
-        if not re.match(r"\s*(?:[):|—–]|\.(?=\s|$)|-(?=\s))", line[match.end():]):
+        code = match["code"]
+        if not re.match(r"\s*(?:[):|—–]|\.(?=[*_`]{0,2}(?:\s|$))|-(?=\s))", line[match.end():]):
+            if match["box"]:
+                continue  # Free-form legacy checklist, e.g. a paper size.
             errors.append(f"change.md §8 line {number}: expected {code}. <criterion>")
+            continue
         if code in named:
             errors.append(f"change.md §8: duplicate {code} at lines {named[code]} and {number}")
         named[code] = number
     return any(line.strip() for line in criteria), set(named), errors
 
 
-def reference_errors(checks, change, before, after, route):
+def reference_errors(checks, change, before, after, route, *, published=None):
     """Resolve extra regression references in the same projection as route coverage."""
     index, previous = SourceIndex(after), SourceIndex(before)
     # A retirement can be justified by 'removed' or by a surviving test step.
     # Never trust a label in the route to waive a missing clause.
-    changes = clause_changes(before, after)
+    # In a release, only this package's own publication can justify a
+    # retirement. Live references always resolve in the final tree.
+    own_after = after if published is None else published
+    changes = clause_changes(before, own_after)
     removed = {row[0] for row in rows(route, "Покрытие норм") if changes.get(row[0]) == "removed"}
-    deleted = {p.rsplit("/", 1)[-1][:-3] for p in before.keys() - after.keys() if p.endswith(".md")}
+    deleted = {p.rsplit("/", 1)[-1][:-3] for p in before.keys() - own_after.keys() if p.endswith(".md")}
     # Older changes have free-form §8 checklists. Only explicitly labelled
     # acceptance outcomes can be compared mechanically, not housekeeping items.
     has_criteria, named, errors = acceptance_criteria(change)
@@ -181,32 +188,50 @@ class TaskDocument(NamedTuple):
     error: str | None = None
 
 
-def task_document(text: str) -> TaskDocument:
+def task_document(text: str, *, raw_subgroup_marks=False) -> TaskDocument:
     """Derive the stable plan, progress and TP links from the same task boundaries."""
     doc = TaskDocument([], [], set())
-    numbered = progress = False
-    description = None
+    numbered = progress = subgroup = False
+    examples = description = None
+    interrupted = False
     checkbox = re.compile(r"^(\s*)[-*]\s+\[([ xX])\]\s+\S")
     for raw, line in zip(text.splitlines(), visible_body_lines(text)):
         if title := h2_title(line):
             numbered = bool(re.match(r"\d+\.(?:\s|$)", title))
             progress = title in ("Статус выполнения", "Лог изменений")
+            examples = description = None
+            subgroup = False
+        elif heading := re.match(r"^ {0,3}(#{1,6})(?:\s+|$)(.*)", line):
+            level = len(heading[1])
             description = None
-        elif re.match(r"^ {0,3}#{1,6}\s", line):
-            numbered = False
-            description = None
-        if progress or raw.startswith("> **Статус**:"):
-            description = None
+            subgroup = True
+            if level <= 2:
+                numbered = False
+            if examples is not None and level <= examples:
+                examples = None
+            if examples is None and re.fullmatch(r"(?:Примеры?|Examples?)(?:\s+#+)?", heading[2].strip(), re.I):
+                examples = level
+        if progress:
             continue
-        if numbered and (marker := checkbox.match(line)) and checkbox.match(raw):
+        if raw.startswith("> **Статус**:"):
+            interrupted = True
+            continue
+        if numbered and examples is None and (marker := checkbox.match(line)) and checkbox.match(raw):
             doc.checked.append(marker[2].lower() == "x")
-            raw = raw[:marker.start(2)] + " " + raw[marker.end(2):]
+            if not (subgroup and raw_subgroup_marks):
+                raw = raw[:marker.start(2)] + " " + raw[marker.end(2):]
             description = len(marker[1].expandtabs()) + 2
         elif description is not None:
             expanded = line.expandtabs()
             if (not expanded.startswith(" " * description) or not line.strip()
                     or re.match(r"^\s*(?:#{1,6}\s|>)", line)):
                 description = None
+            elif interrupted:
+                # Status text is mutable. Its boundary is significant if dropping
+                # it would attach a continuation (and its TP links) to this task.
+                doc.lines.append("")
+                description = None
+        interrupted = False
         if description is not None:
             doc.links.update(TASK_LINK.findall(line))
         doc.lines.append(raw)
@@ -228,7 +253,7 @@ def check_results(body, checks, change=None):
         _, named, errors = acceptance_criteria(change)
         require(not errors, "\n".join(errors))
         required.update(named)
-    seen, confirmed, defects = set(), set(), []
+    seen, confirmed, failures, defects = set(), set(), {}, []
     results = "результаты тест-плана"
     for name, result, evidence in table(sections(body, results).get(results, []), RESULTS):
         require(name in checks and name not in seen, f"Unknown or duplicate test-plan result: {name}")
@@ -239,9 +264,13 @@ def check_results(body, checks, change=None):
         if result == "PASS":
             confirmed.update(checks[name].basis)
         elif result == "FAIL":
+            if criteria := required.intersection(checks[name].basis):
+                failures[name] = sorted(criteria)
             fact, references = DEFECT.subn("", evidence)
-            if not references or not substantive(fact, outcome=True):
+            if not references or not substantive(re.sub(ISSUE_URL, "", fact), outcome=True):
                 defects.append(name)
     require(seen == checks.keys(), f"Missing test-plan results: {sorted(checks.keys() - seen)}")
-    require(required <= confirmed, f"Missing PASS for change.md §8: {sorted(required - confirmed)}")
+    missing = (required - confirmed).union(*failures.values())
+    require(not missing, f"Missing PASS for change.md §8: {sorted(missing)}"
+            + (f", failed variants: {failures}" if failures else ""))
     require(not defects, f"Important checks require an observation and defect reference (дефект BUG-42): {defects}")

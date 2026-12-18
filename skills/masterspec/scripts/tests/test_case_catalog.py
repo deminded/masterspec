@@ -242,7 +242,8 @@ class CaseCatalogTests(unittest.TestCase):
         before[FAULT] = before[FAULT].replace("## Классификация".encode(), b"## Legacy")
         self.assertTrue(CaseIndex(before).case(FAULT).legacy)
         after = {**before, FUNCTION: before[FUNCTION].replace(b"- AC-02:", "- AC-02: Теперь".encode())}
-        route = f"## Покрытие норм\n| {KEY} | {MANUAL}#pending | История доступна. |\n"
+        route = (f"## Покрытие норм\n| {KEY} | {MANUAL}#pending | История доступна. "
+                 "| tc-flt-send-notification/FLT-001 |\n")
         self.assertEqual(check_coverage(before, after, route), [])
         for path, old, new, reason in (
             (API, b"operationId: publishNotification", b"operationId: other", "unresolved API operation"),

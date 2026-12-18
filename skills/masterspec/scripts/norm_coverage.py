@@ -91,14 +91,14 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
             separator = DELIMITER if kind == "fn" else rf"{DELIMITER}|\s+"
             if match := re.match(rf"^({id_pattern})(?:{separator}|$)", item):
                 clause = match[1]
-            elif kind == "fn" and (bare := re.match(rf"^({id_pattern})(?![a-zA-Z0-9-])", item)):
-                # Another mention cannot supply the missing body of a heading
-                # or list item. Keep edits to old list syntax visible in a diff
-                # without turning those mentions into resolvable criteria.
-                if malformed is None or not re.match(r"^(?:[-+*]|\d+[.)]|#{1,6})\s+", _plain(line)):
+            elif (kind == "fn" and re.match(r"^(?:[-+*]|\d+[.)]|#{1,6})\s+", _plain(line))
+                  and (bare := re.match(rf"^({id_pattern})(?![a-zA-Z0-9-])", item))):
+                # Track edits to legacy list items without defining a criterion.
+                # In prose a mention belongs to the surrounding paragraph, so
+                # leave its boundaries and subsequent thresholds intact.
+                if malformed is None:
                     current = None
                     continue
-                # Track the whole malformed item, including wrapped thresholds.
                 destination, clause, match = malformed, bare[1], bare
         heading = re.match(r"^ {0,3}(#{1,6})\s", line)
         if clause:
@@ -136,7 +136,12 @@ def definition_error(key: str, statement: str) -> str | None:
     # A placeholder on the first line cannot be rescued by a later note.
     kind = "acceptance criterion" if key.startswith("fn-") else "clause"
     message = f"incomplete {kind}: {key}"
-    if not substantive(statement.partition("\n")[0]):
+    first = _plain(statement.partition("\n")[0])
+    if not substantive(first):
+        return message
+    if key.startswith("fn-") and re.match(
+            rf"^(?:(?:AC-{IDENTIFIER}|A[0-9]+)\b|(?:см\.?|смотри(?:те)?|ссылк[аи] на|see|refer to)\s+)",
+            first, re.I):
         return message
     for line in map(_plain, statement.splitlines()):
         if (match := BDD.match(line)) and not substantive(line[match.end():]):
@@ -200,7 +205,12 @@ def actions(text: str):
         if in_steps and re.match(r"^\s*\d+\.\s+\*\*Действие:\*\*", line):
             end = next((i for i in range(index + 1, len(lines))
                         if re.match(r"^\s*(?:\d+[.)]|#{1,6})\s+", lines[i])), len(lines))
-            yield Action(index, ANCHOR.findall(original[index]), "\n".join(lines[index:end]))
+            anchors = ANCHOR.findall(original[index])
+            # A marker that remains visible is an example inside a code span.
+            for literal in ANCHOR.findall(line):
+                if literal in anchors:
+                    anchors.remove(literal)
+            yield Action(index, anchors, "\n".join(lines[index:end]))
 
 
 def step_fields(block: str) -> tuple[str, str, str]:
@@ -213,6 +223,12 @@ def step_fields(block: str) -> tuple[str, str, str]:
         raise ValueError("step needs an action, test data and an expected result")
     if invalid := list(bad_references(block)):
         raise ValueError(f"invalid reference: {', '.join(invalid)}")
+    # Even an unclassified legacy case can carry a fault in its setup.
+    # Only an explicit result reference is evidence for that fault.
+    faults = set(re.findall(rf"(?<![\w-])({FAULT}){END}", block))
+    misplaced = faults.difference(EVIDENCE.findall(fields[3]))
+    if misplaced:
+        raise ValueError(f"{sorted(misplaced)}: missing fault reference on the linked step result")
     if not substantive(fields[3], outcome=True):
         raise ValueError("missing, generic or reference-only text is not an observable result")
     return fields[1].strip(), fields[2].strip(), fields[3].strip()
@@ -265,15 +281,45 @@ def check_step(after: Snapshot, link: str) -> list[str]:
     return []
 
 
+def table_cells(line: str) -> list[str]:
+    """Split unescaped pipes before removing either optional outer delimiter."""
+    fields = re.split(r"(?<!\\)\|", line.strip())
+    if len(fields) == 1:
+        return []
+    if not fields[0]:
+        fields.pop(0)
+    if fields and not fields[-1]:
+        fields.pop()
+    return [re.sub(r"^`([^`]+)`$", r"\1", cell.strip()) for cell in fields]
+
+
 def rows(text: str, section: str):
     active = False
+    in_table = False
     for line in visible_body_lines(text):
         if title := h2_title(line):
             active = title.casefold() == section.casefold()
+            in_table = False
+            continue
         line = line.strip()
-        if active and line.startswith("|") and line.endswith("|"):
-            cells = [cell.strip().strip("`") for cell in re.split(r"(?<!\\)\|", line)[1:-1]]
-            if any(cells) and cells[0] not in ("Пункт", "Сосед", "fault-id") and not re.fullmatch(r":?-+:?", cells[0]):
+        if not active or not line or re.match(r"^(?:(?:#{1,6}|[-*+]|\d+[.)])\s|>)", line):
+            in_table = False
+            continue
+        cells = table_cells(line)
+        if not cells:
+            if in_table and re.fullmatch(r"FLT-[A-Z0-9-]+", _plain(line)):
+                yield [_plain(line)]  # Truncated rows still participate in duplicate checks.
+            in_table = False
+            continue
+        if section == "Матрица отказов":
+            cells[0] = _plain(cells[0]).strip("*_")
+        if cells[0] in ("Пункт", "Сосед", "fault-id") or re.fullmatch(r":?-+:?", cells[0]):
+            in_table = True
+            continue
+        # Older routes and fault catalogs also contain headerless rows.
+        if in_table or line.startswith("|") or re.match(r"^(?:FLT-|[a-z]+-)", cells[0]):
+            in_table = True
+            if any(cells):
                 yield cells
 
 
@@ -396,28 +442,35 @@ class SourceIndex:
 
 
 def step_faults(index: SourceIndex, link: str) -> set[str]:
-    """Resolve the selected action and only the faults in its expected result."""
+    """Resolve the evidence in the selected result and return its fault IDs."""
     result = _step_result(index.data, link)
-    refs = {ref for ref in EVIDENCE.findall(result) if ref.startswith("tc-flt-")}
-    for ref in sorted(refs):
+    refs = set(EVIDENCE.findall(result))
+    faults = {ref for ref in refs if ref.startswith("tc-flt-")}
+    for ref in sorted(faults):
         index.check_fault(ref, link.split("#")[0])
-    return refs
+    for ref in sorted(refs - faults):
+        index.check_clause(ref)
+    return faults
 
 
-def fault_dependencies(text: str, cases: Snapshot) -> set[str]:
-    """Find outcome owners behind selected FLT rows, including implicit step links.
+def step_dependencies(text: str, cases: Snapshot) -> set[str]:
+    """Find direct outcome owners and those behind selected FLT rows.
 
     The route and plan may still be drafts. Pin the source documents that
     already exist. Coverage resolves the complete projected links before PASS.
     """
     selected = set(re.findall(FAULT, text))
+    owners = set()
     for link in {match[0] for match in STEP.finditer(text)}:
         try:
             result = _step_result(cases, link)
         except ValueError:
             continue
-        selected.update(ref for ref in EVIDENCE.findall(result) if ref.startswith("tc-flt-"))
-    owners = set()
+        for ref in EVIDENCE.findall(result):
+            if ref.startswith("tc-flt-"):
+                selected.add(ref)
+            else:
+                owners.add(ref.split("#")[0])
     for catalog in {ref.split("/")[0] for ref in selected}:
         try:
             for row in rows(_test_case(cases, catalog), "Матрица отказов"):
@@ -434,6 +487,7 @@ def check_coverage(baseline: Snapshot, after: Snapshot, route_text: str) -> list
     changes = clause_changes(baseline, after, errors)
     index = SourceIndex(after)
     covered, named = set(), set()
+    route_faults = {}
     for row in rows(route_text, "Покрытие норм"):
         if len(row) not in (3, 4) or row[0] not in changes or not substantive(row[2]):
             errors.append(f"Покрытие норм: invalid, unexplained or stale mapping: {row}")
@@ -451,11 +505,18 @@ def check_coverage(baseline: Snapshot, after: Snapshot, route_text: str) -> list
             refs = step_faults(index, link)
             if fault not in ("", "—", "-") and fault not in refs:
                 raise ValueError(f"{fault}: missing fault reference on the linked step result")
+            if refs:
+                if fault not in refs:
+                    raise ValueError(f"specify the integration fault in Покрытие норм: {sorted(refs)}")
+                route_faults.setdefault((key, link), refs.copy()).discard(fault)
             named.update(ref.split("/")[0] for ref in refs)
             named.add(link.split("#")[0])
             covered.add(key)
         except ValueError as exc:
             errors.append(f"{key} → {link}: {exc}")
+    for (key, link), missing in route_faults.items():
+        if missing:
+            errors.append(f"{key} → {link}: missing integration faults in Покрытие норм: {sorted(missing)}")
     for key in sorted(changes.keys() - covered):
         kind = "changed" if changes[key] == "modified" else changes[key]
         errors.append(f"{key}: {kind} clause has no test step in route-run / Покрытие норм")

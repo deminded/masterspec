@@ -20,6 +20,84 @@ REPORT = (fixtures.RESULTS + "| R1 | FAIL | Статус сброшен, деф�
 
 
 class PlanDocumentTests(unittest.TestCase):
+    def test_one_success_cannot_cover_a_failed_second_variant_of_a_named_criterion(self):
+        doc = fixtures.PLAN.replace(ROW, MORE).replace("fn-send", "A1")
+        for basis in ("A1", "fn-send, A1", "A1, A2"):
+            with self.subTest(basis=basis):
+                checks = plan.parse(doc.replace("R1 | A1", "R1 | " + basis))
+                with self.assertRaisesRegex(ValueError, "A1"):
+                    plan.check_results(REPORT, checks)
+                plan.check_results(REPORT.replace("FAIL", "PASS"), checks)
+        plan.check_results(REPORT, plan.parse(doc.replace("R1 | A1", "R1 | fn-send")))
+
+    def test_labeled_defect_link_is_one_reference_and_never_its_own_observation(self):
+        checks = plan.parse(fixtures.PLAN.replace(ROW, MORE))
+        for ref in ("дефект [BUG-42](https://tracker.example/42)", "дефект [карточка](https://tracker.example/42)",
+                    "дефект [issue 42](https://tracker.example/(42))", "дефект #42", "дефект `BUG-42`"):
+            with self.subTest(ref=ref):
+                plan.check_results(REPORT.replace("дефект ABC-4", ref), checks)
+                with self.assertRaisesRegex(ValueError, "R1"):
+                    plan.check_results(REPORT.replace("Статус сброшен, дефект ABC-4", ref), checks)
+        for ref in ("дефект [BUG-42]()", "дефект [карточка](abc)", "дефект [BUG-42](https://tracker.example/42"):
+            with self.subTest(invalid=ref), self.assertRaisesRegex(ValueError, "R1"):
+                plan.check_results(REPORT.replace("дефект ABC-4", ref), checks)
+
+    def test_explanatory_text_with_pipes_and_lists_is_not_a_row(self):
+        for text in ("Формат входа — `A|B`.", r"Формат входа — `A\|B`.", "Вход A | B."):
+            with self.subTest(text=text):
+                prefix = "## Проверки\n"
+                doc = fixtures.PLAN.replace(prefix, prefix + text + "\n\n")
+                doc = doc.replace(ROW, ROW + "\n- После проверки снять блокировку.")
+                checks = plan.parse(doc)
+                self.assertEqual(list(checks), ["D1"])
+                plan.check_results(fixtures.RESULTS + "* Сохранить отчёт.\n", checks)
+        for orphan in ("| B2 | fn-send | Повторить | Отказ | Блокер |", "B2 | fn-send | Повторить | Отказ | Блокер"):
+            with self.subTest(orphan=orphan), self.assertRaises(ValueError):
+                plan.parse(fixtures.PLAN.replace(ROW, ROW + "\n\n" + orphan))
+
+    def test_free_form_checklist_and_emphasized_identifiers_are_distinct(self):
+        change = ("## 8. Критерии\n- [ ] A1. Принять документ.\n"
+                  "- [ ] A4 используется как формат листа.\n")
+        checks = plan.parse(fixtures.PLAN.replace("fn-send", "A1"))
+        self.assertFalse(plan.reference_errors(checks, change, {}, {}, ""))
+        for code in ("_A2_.", "*A2*:", "__A2__.", "_A2._", "**A2**."):
+            with self.subTest(code=code):
+                text = change + "- [ ] " + code + " Не допускать дублей."
+                self.assertIn("A2", " ".join(plan.reference_errors(checks, text, {}, {}, "")))
+                self.assertFalse(plan.reference_errors(plan.parse(fixtures.PLAN.replace("fn-send", "A1, A2")),
+                                                       text, {}, {}, ""))
+
+    def test_literal_comment_markers_cannot_hide_a_second_table_or_contradictory_result(self):
+        extra = ROW.replace("D1", "B2")
+        plan_header = fixtures.PLAN.split("## Проверки\n")[1].split(ROW)[0]
+        result_header = fixtures.RESULTS.split("\n", 1)[1].split("| D1 |")[0]
+        for marker in ("`", "``", "```"):
+            with self.subTest(delimiter=marker):
+                def example(body):
+                    return f"\n\nВход содержит {marker}<!--{marker}\n\n{body}\n\nКонец входа — {marker}-->{marker}\n"
+                checks = plan.parse(fixtures.PLAN.replace(ROW, ROW + example(plan_header + extra)))
+                self.assertEqual(set(checks), {"D1", "B2"})
+                with self.assertRaisesRegex(ValueError, "B2"):
+                    plan.check_tasks("## 1. Доставка\n- [x] Проверить TP:D1", checks)
+                for name, registered in (("B2", checks), ("D1", plan.parse(fixtures.PLAN))):
+                    with self.assertRaisesRegex(ValueError, name):
+                        plan.check_results(fixtures.RESULTS + example(result_header + f"| {name} | FAIL | Повтор принят |"),
+                                           registered)
+        for hidden in ("\n<!--\n{}\n-->\n", "\n~~~\n<!--\n{}\n~~~\n", "\n```\n{}\n```\n"):
+            self.assertEqual(set(plan.parse(fixtures.PLAN.replace(ROW, ROW + hidden.format(plan_header + extra)))), {"D1"})
+
+    def test_task_subgroups_and_binding_changes_are_part_of_the_same_plan(self):
+        tasks = ("## 1. Доставка\n- [x] 1.1 Передать\n  TP:D1\n### Тестирование\n"
+                 "#### Дубли\n- [ ] 1.2 Проверить отсутствие дублей\n  TP:D2\n"
+                 "### Примеры\n#### Описание\n- [ ] Пример TP:X1\n### Выпуск\n- [x] Отчёт TP:D3\n")
+        fingerprint, doc = flow.task_snapshot(tasks)
+        self.assertEqual(doc.checked, [True, False, True])
+        self.assertEqual(doc.links, {"D1", "D2", "D3"})
+        self.assertEqual(flow.task_snapshot(tasks.replace("[ ] 1.2", "[x] 1.2"))[0], fingerprint)
+        interrupted = tasks.replace("  TP:D1", "> **Статус**: Приостановлено\n  TP:D1")
+        self.assertNotEqual(flow.task_snapshot(interrupted)[0], fingerprint)
+        self.assertEqual(flow.task_snapshot(interrupted)[1].links, {"D2", "D3"})
+
     def test_outer_pipes_are_optional_for_plan_and_result_rows_independently(self):
         extra = r"B2 | fn-send | Передать A\|B | Отклонить дубликат | Блокер"
         checks = plan.parse(fixtures.PLAN.replace(ROW, ROW + "\n| " + extra + " |"))
@@ -99,6 +177,19 @@ class PlanDocumentTests(unittest.TestCase):
             self.assertTrue(plan.reference_errors(checks, "", {}, after, route))
             self.assertTrue(plan.reference_errors(checks, "", before, {alg: after[alg]}, route))
             self.assertTrue(plan.reference_errors(checks, "", {alg: before[alg] * 2}, after, route))
+
+    def test_selected_step_still_needs_its_direct_criterion_when_only_the_step_is_in_the_plan(self):
+        link = "tc-acc-card#limit"
+        checks = plan.parse(fixtures.PLAN.replace("fn-send", link))
+        case = ("## Шаги выполнения\n1. **Действие:** Запросить карту. <!-- step:limit -->\n"
+                "   **Тестовые данные:** 150\n   **Ожидаемый результат:** Отказ. -> fn-card#AC-01\n")
+        live = {"01-requirements/08-test-cases/tc-acc-card.md": case.encode()}
+        self.assertIn("owner: fn-card", " ".join(plan.reference_errors(checks, "", {}, live, "")))
+        live["fn-card.md"] = "## Критерии приёмки\n- AC-02: Номер подтверждён.".encode()
+        self.assertIn("fn-card#AC-01", " ".join(plan.reference_errors(checks, "", {}, live, "")))
+        self.assertEqual(flow.step_dependencies(link, live), {"fn-card"})
+        live["fn-card.md"] = "## Критерии приёмки\n- AC-01: Сумма сверх лимита отклонена.".encode()
+        self.assertFalse(plan.reference_errors(checks, "", {}, live, ""))
 
     def test_fault_must_belong_to_result_of_named_step_in_each_row(self):
         example = SAMPLE.parents[2] / "masterspec/examples/operational-envelope-factory"
@@ -211,22 +302,156 @@ class PlanWorkflowTests(unittest.TestCase):
         self.c.setUp()
         self.doc = self.c.change / "test-plan.md"
 
-    def test_preceding_publication_invalidates_the_source_of_a_regression_fault(self):
+    def test_threshold_after_an_ac_mention_blocks_review_without_a_route(self):
+        c = self.c
+        prefix = ("### AC-01\nОплата отклоняется при превышении лимита.\n"
+                  "AC-01 применяется к дебетовым картам.\nЛимит ")
+        original = fixtures.ORIGINAL.replace("## Delivery", "## Критерии приёмки")
+        c.write(c.specs / fixtures.TARGET, original.replace("Pending", prefix + "10 рублей."))
+        c.staged(outcome=prefix + "20 рублей.")
+        draft = c.change / "change.md"
+        c.write(draft, draft.read_text(encoding="utf-8").replace("## Delivery", "## Критерии приёмки"))
+        c.write_route()
+        c.start_review()
+        coverage = c.cli("coverage", "--test-plan", ok=False)
+        self.assertEqual(coverage["clauses"], ["fn-send#AC-01"])
+        self.assertIn("no test step", " ".join(coverage["errors"]))
+        c.write_review()
+        self.assertIn("fn-send#AC-01", c.cli("record", "review", ok=False)["error"])
+
+    def test_literal_markers_preserve_a_second_blocker_through_registration_and_verify(self):
+        c = self.c
+        c.staged()
+        c.write_route()
+        example = "\nВход `<!--`\n\n{}\n\nКонец `-->`\n"
+        group = fixtures.PLAN.split("## Проверки\n")[1].split("## Восстановление")[0]
+        c.write(self.doc, fixtures.PLAN.replace("## Восстановление",
+                example.format(group.replace("D1", "B2")) + "## Восстановление"))
+        self.assertEqual(c.cli("record", "test-plan")["test_plan"], {"D1": "блокер", "B2": "блокер"})
+        c.cli("begin", "review")
+        c.write_review()
+        c.cli("record", "review")
+        c.cli("record", "approve", "--basis", "Delivery confirmed")
+        tasks = c.change / "tasks.md"
+        c.write(tasks, "## 1. Доставка\n- [ ] Проверить TP:D1\n")
+        self.assertIn("B2", c.cli("record", "tasks", ok=False)["error"])
+        c.write(tasks, "## 1. Доставка\n- [ ] Проверить TP:D1 TP:B2\n")
+        c.cli("record", "tasks")
+        c.integrate()
+        c.publish()
+        token = c.cli("begin", "verify")["report_inputs"]["verify"]
+        c.write_verification(token, "N/A", "Delivery evidence")
+        report = c.change / "implementation-verification.md"
+        extra = fixtures.RESULTS.split("\n", 1)[1].replace("D1", "B2").replace("PASS", "FAIL")
+        c.write(report, report.read_text(encoding="utf-8") + example.format(extra))
+        self.assertIn("B2", c.cli("record", "verify", "--verdict", "na", ok=False)["error"])
+        c.cli("gate", "certify", ok=False)
+
+    def test_implementation_task_under_subheading_must_be_complete_before_verify(self):
+        c = self.c
+        c.staged("implementation")
+        c.planned("implementation")
+        path = c.change / "tasks.md"
+        tasks = ("## 1. Доставка\n- [x] 1.1 Передать TP:D1\n### Тестирование\n"
+                 "- [ ] 1.2 Проверить отсутствие дублей\n")
+        c.write(path, tasks)
+        c.cli("record", "tasks")
+        c.integrate()
+        c.publish()
+        status = c.cli("status")
+        self.assertEqual((status["tasks_complete"], status["tasks_total"], status["next"]), (1, 2, "apply"))
+        c.cli("gate", "verify", ok=False)
+        c.write(path, tasks.replace("[ ]", "[x]"))
+        self.assertEqual(c.cli("gate", "verify")["next"], "verify")
+        self.assertEqual(c.verified("pass")["next"], "certify")
+        c.commit("All implementation checks complete")
+        self.assertEqual(c.certified()["next"], "release-complete")
+
+    def test_published_raw_subgroup_marks_preserve_sync_but_require_all_tasks_at_verify(self):
+        c = self.c
+        c.staged("implementation")
+        c.planned("implementation")
+        path = c.change / "tasks.md"
+        tasks = "## 1. Доставка\n- [x] Передать TP:D1\n### Тестирование\n- [x] Исключить дубли\n"
+        c.write(path, tasks)
+        parse = plan.task_document
+
+        def previous_parser(text, **kwargs):
+            doc = parse(text, raw_subgroup_marks=True)
+            return doc._replace(checked=doc.checked[:1])
+
+        with patch.object(plan, "task_document", previous_parser):
+            c.cli("record", "tasks")
+            c.integrate()
+            c.publish()
+            c.verified("pass")
+            self.assertEqual(c.certified()["next"], "release-complete")
+        status = c.cli("status")
+        self.assertEqual((status["checks"]["sync"], status["tasks_total"], status["next"]), ("pass", 2, "verify"))
+        c.cli("gate", "certify", ok=False)
+        c.write(path, tasks.replace("[x] Исключить", "[ ] Исключить"))
+        self.assertEqual(c.cli("status")["next"], "apply")
+        c.write(path, tasks.replace("Исключить", "Разрешить"))
+        self.assertEqual(c.cli("status")["next"], "inspect-sync")
+        c.write(path, tasks)
+        self.assertEqual(c.verified("pass")["next"], "certify")
+        self.assertEqual(c.certified()["next"], "release-complete")
+
+    def test_a_status_between_task_and_link_invalidates_open_and_published_sync(self):
+        c = self.c
+        c.staged()
+        c.approved()
+        tasks = c.change / "tasks.md"
+        valid = "## 1. Доставка\n- [ ] Передать\n  TP:D1\n"
+        broken = valid.replace("  TP:", "> **Статус**: Приостановлено\n  TP:")
+        c.write(tasks, valid)
+        c.cli("record", "tasks")
+        c.integrate()
+        c.cli("gate", "sync")
+        target = c.specs / fixtures.TARGET
+        old = flow.file_hash(target)
+        c.write(target, fixtures.ORIGINAL.replace("Pending", "Sent"))
+        c.write(c.change / "apply-report.md", "certification: pending")
+        c.write(c.change / "apply-transaction.json", json.dumps({"baseline_sha": c.baseline, "targets": [
+            {"path": fixtures.TARGET, "before_sha256": old, "after_sha256": flow.file_hash(target)}]}))
+        c.write(tasks, broken)
+        self.assertIn("D1", c.cli("record", "sync", ok=False)["error"])
+        self.assertEqual(c.cli("status")["next"], "recover-sync")
+        c.write(tasks, valid)
+        c.cli("record", "sync")
+        c.commit("Published")
+        c.write(tasks, broken)
+        self.assertEqual(c.cli("status")["next"], "inspect-sync")
+        c.cli("gate", "verify", ok=False)
+
+    def start_release(self):
+        c = self.c
+        c.commit("Legacy case, matrix and fault outcome source")
+        flow.release.start(c.root, "one")
+        c.commit("Release")
+        flow.release.feature(c.root, "send")
+        c.staged()
+        c.write_route()
+
+    def prepare_page(self):
         c = self.c
         c.fixture(open_release=False)
         alg = "02-specifications/03-algorithms/alg-page.md"
         cases = c.specs / "02-specifications/08-test-cases"
         rule = "alg-page#rule-9"
         remaining = "7. Размер от 1 до 100."
-        original = "---\ntype: algorithm\nslug: alg-page\n---\n## Правила\n" + remaining + "\n"
+        original = "---\ntype: algorithm\nslug: alg-page\nform: procedural\n---\n## Правила\n" + remaining + "\n"
         c.write(c.specs / alg, original + "9. При превышении выдать отказ 403.\n")
         c.write(cases / "tc-int-page.md", "## Шаги выполнения\n1. **Действие:** Запросить. <!-- step:limit -->\n"
                 "   **Тестовые данные:** 150\n   **Ожидаемый результат:** Отказ 403. -> tc-flt-page/FLT-003\n")
         c.write(cases / "tc-flt-page.md", "## Матрица отказов\n"
                 f"| FLT-003 | шаг 3 | business-reject | — | отказ 403 | -> {rule} | feasible | -> tc-int-page |\n")
-        c.commit("Legacy case, matrix and fault outcome source")
-        flow.release.start(c.root, "one")
-        c.commit("Release")
+        self.start_release()
+        return alg, rule, original, remaining
+
+    def publish_pair(self, order):
+        c = self.c
+        alg, rule, original, remaining = self.prepare_page()
 
         def finish(basis):
             c.start_review(basis)
@@ -239,9 +464,6 @@ class PlanWorkflowTests(unittest.TestCase):
             c.commit("Plan " + c.change.name)
             c.git("switch", "release/one")
 
-        flow.release.feature(c.root, "send")
-        c.staged()
-        c.write_route()
         finish("fn-send, tc-int-page#limit, tc-flt-page/FLT-003")
         flow.release.feature(c.root, "retire")
         c.change = c.changes / "retire"
@@ -253,11 +475,16 @@ class PlanWorkflowTests(unittest.TestCase):
         c.write(route, route.read_text(encoding="utf-8") + f"\n## Покрытие норм\n| {rule} | removed | Исключение снято. |\n"
                 "## Scope-fence\n| tc-flt-page | Старый отказ будет пересмотрен отдельно. |\n")
         finish(rule)
-        for name in ("retire", "send"):
+        for name in order:
             c.git("merge", "--no-ff", "feature/one/" + name, "-m", "Merge " + name)
-        flow.release.plan_release(c.root, ["retire", "send"], [], [])
-        baseline = c.commit("Publish retire first")
-        self.assertEqual(c.cli("status", name="send")["next"], "wait-sync")
+        flow.release.plan_release(c.root, order, [], [])
+        baseline = c.commit("Publish " + order[0] + " first")
+        self.assertEqual(c.cli("status", name=order[1])["next"], "wait-sync")
+        if order[0] == "send":
+            c.change = c.changes / "send"
+            c.publish(expected="wait-release-sync")
+            baseline = c.git("rev-parse", "HEAD")
+            c.change = c.changes / "retire"
         c.cli("gate", "sync")
         old = flow.file_hash(c.specs / alg)
         c.write(c.specs / alg, original)
@@ -266,6 +493,58 @@ class PlanWorkflowTests(unittest.TestCase):
             {"path": alg, "before_sha256": old, "after_sha256": flow.file_hash(c.specs / alg)}]}))
         c.cli("record", "sync")
         c.commit("Rule 9 retired")
+        return rule
+
+    def test_later_publication_cannot_retire_a_live_fault_source_for_a_verified_plan(self):
+        c = self.c
+        rule = self.publish_pair(["send", "retire"])
+        self.assertEqual(c.verified()["next"], "certify")  # the intentional retirement still resolves
+        self.assertEqual(c.certified()["next"], "release-complete")
+        c.change = c.changes / "send"
+        token = c.cli("begin", "verify")["report_inputs"]["verify"]
+        for verdict, label in (("pass", "PASS"), ("na", "N/A")):
+            c.write_verification(token, label, "Delivery evidence")
+            error = c.cli("record", "verify", "--verdict", verdict, ok=False)["error"]
+            self.assertIn(rule, error)
+            c.cli("gate", "certify", ok=False)
+        with patch.object(flow.Workflow, "check_plan_results"):
+            c.cli("record", "verify", "--verdict", "na")
+        state = c.cli("status")
+        self.assertEqual((state["next"], state["checks"]["verify"]), ("verify", "stale"))
+        self.assertIn(rule, state["reason"])
+        c.cli("gate", "certify", ok=False)
+        self.assertEqual(c.verified("fail")["next"], "verify")
+
+    def test_retirement_on_a_shared_owner_belongs_only_to_the_package_that_removed_the_rule(self):
+        c = self.c
+        path, rule = "02-specifications/03-algorithms/alg-page.md", "alg-page#rule-9"
+        original = "## Правила\n7. Выдать страницу.\n9. Отказать при превышении лимита.\n".encode()
+        intermediate = original.replace(b"7.", b"8.")
+        final = intermediate.split(b"9.")[0]
+        receipts = {}
+        (c.specs / path).parent.mkdir(parents=True, exist_ok=True)
+        for writer, before, published in (("send", original, intermediate), ("retire", intermediate, final)):
+            (c.specs / path).write_bytes(before)
+            receipts[writer] = {"baseline_sha": c.commit("Before " + writer), "before": {path: flow.digest(before)},
+                                "targets": {path: flow.digest(published)}}
+        (c.specs / path).write_bytes(final)
+        checks = plan.parse(fixtures.PLAN.replace("fn-send", rule))
+        for writer in receipts:
+            engine = flow.Workflow(c.root, writer)
+            engine.route_text = f"## Покрытие норм\n| {rule} | removed | Проверить снятие. |\n"
+            before, published = engine.publication_delta(receipts)
+            errors = plan.reference_errors(checks, "", before, {path: final}, engine.route_text, published=published)
+            self.assertEqual(bool(errors), writer == "send", errors)
+        crlf = intermediate.replace(b"\n", b"\r\n")
+        receipts["retire"]["before"][path] = flow.digest(crlf)
+        self.assertEqual(engine.publication_delta(receipts)[0][path], crlf)
+        receipts["retire"]["before"][path] = flow.digest(original)
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            engine.publication_delta(receipts)
+
+    def test_preceding_publication_invalidates_the_source_of_a_regression_fault(self):
+        c = self.c
+        rule = self.publish_pair(["retire", "send"])
         c.change = c.changes / "send"
         self.assertIn(rule, " ".join(c.cli("coverage", "--test-plan", ok=False)["errors"]))
         state = c.cli("status")
@@ -275,6 +554,36 @@ class PlanWorkflowTests(unittest.TestCase):
             self.assertEqual(state["checks"][event], "stale")
         c.cli("gate", "sync", ok=False)
         self.assertNotIn("sync_ticket", json.loads((c.change / ".mspx-state.json").read_bytes()))
+
+    def test_external_fault_owner_changes_after_verify_require_renewed_evidence(self):
+        c = self.c
+        alg, _, _, _ = self.prepare_page()
+        owner = c.specs / alg
+        original = owner.read_text(encoding="utf-8")
+        c.start_review("fn-send, tc-int-page#limit")
+        c.write_review()
+        c.cli("record", "review")
+        c.cli("record", "approve", "--basis", "Delivery confirmed")
+        c.write(c.change / "tasks.md", "## 1. Доставка\n- [ ] Передать TP:D1\n")
+        c.cli("record", "tasks")
+        c.integrate()
+        c.publish()
+        self.assertEqual(c.verified()["next"], "certify")
+        c.cli("gate", "certify")
+        for replacement in (original.replace("403", "409"), original.replace("9.", "10.")):
+            with self.subTest(replacement=replacement):
+                c.write(owner, replacement)
+                state = c.cli("status")
+                self.assertEqual((state["next"], state["checks"]["verify"]), ("verify", "stale"))
+                c.cli("gate", "certify", ok=False)
+                c.cli("record", "certify", "--verdict", "pass", ok=False)
+        token = c.cli("begin", "verify")["report_inputs"]["verify"]
+        c.write_verification(token, "N/A", "Delivery evidence")
+        self.assertIn("alg-page#rule-9", c.cli("record", "verify", "--verdict", "na", ok=False)["error"])
+        c.write(owner, original)
+        c.cli("record", "verify", "--verdict", "na", ok=False)
+        self.assertEqual(c.verified()["next"], "certify")
+        self.assertEqual(c.certified()["next"], "release-complete")
 
     def test_old_receipt_that_omitted_a_row_needs_new_review_but_repeating_a_valid_plan_is_a_no_op(self):
         c = self.c
@@ -370,7 +679,7 @@ class PlanWorkflowTests(unittest.TestCase):
 
     def test_only_selected_faults_pin_their_machine_contract_even_when_implicit(self):
         c = self.c
-        c.staged()
+        c.fixture(open_release=False)
         cases = c.specs / "02-specifications/08-test-cases"
         c.write(cases / "tc-int-page.md", "## Шаги выполнения\n1. **Действие:** Запросить. <!-- step:limit -->\n"
                 "   **Тестовые данные:** 150\n   **Ожидаемый результат:** Отказ 403. -> tc-flt-page/FLT-001\n")
@@ -382,16 +691,33 @@ class PlanWorkflowTests(unittest.TestCase):
             c.write(api / f"{slug}.md", f"---\ntype: api\nslug: {slug}\nscope: external\n"
                     f"sidecar_format: openapi-3.1\nsidecar: {slug}.openapi.yaml\n---\n# Contract\n")
             c.write(api / f"{slug}.openapi.yaml", "openapi: 3.1.0\npaths:\n  /history:\n    get:\n      operationId: list\n")
-        c.write_route()
+        self.start_release()
         c.start_review("fn-send, tc-int-page#limit")
         c.write_review()
         c.cli("record", "review")
         c.cli("record", "approve", "--basis", "Delivery confirmed")
+        original = (api / "api-history.openapi.yaml").read_text(encoding="utf-8")
         c.write(api / "api-other.openapi.yaml", "openapi: 3.1.0\npaths: {}\n")
         self.assertEqual(c.cli("status")["checks"]["approval"], "pass")
         c.write(api / "api-history.openapi.yaml", "openapi: 3.1.0\npaths: {}\n")
         self.assertIn("api-history/list", " ".join(c.cli("coverage", "--test-plan", ok=False)["errors"]))
         self.assertEqual(c.cli("status")["next"], "test-plan")
+        for slug in ("api-history", "api-other"):
+            c.write(api / f"{slug}.openapi.yaml", original)
+        c.write(c.change / "tasks.md", "## 1. Доставка\n- [ ] Проверить TP:D1\n")
+        c.cli("record", "tasks")
+        c.integrate()
+        c.publish()
+        self.assertEqual(c.verified()["next"], "certify")
+        c.write(api / "api-other.openapi.yaml", original.replace("/history", "/other"))
+        self.assertEqual(c.cli("status")["checks"]["verify"], "na")
+        c.write(api / "api-history.openapi.yaml", original.replace("/history", "/new"))
+        self.assertEqual(c.cli("status")["checks"]["verify"], "stale")
+        c.cli("gate", "certify", ok=False)
+        c.write(api / "api-history.openapi.yaml", "openapi: 3.1.0\npaths: {}\n")
+        token = c.cli("begin", "verify")["report_inputs"]["verify"]
+        c.write_verification(token, "N/A", "Delivery evidence")
+        self.assertIn("api-history/list", c.cli("record", "verify", "--verdict", "na", ok=False)["error"])
 
     def test_change_plan_is_required_without_any_stand_and_precedes_review_and_impl_plan(self):
         c = self.c

@@ -17,30 +17,7 @@ SCOPE = module_from_spec(_scope_spec)
 _scope_spec.loader.exec_module(SCOPE)
 require = SCOPE.require
 safe_path = SCOPE.safe_path
-
-
-def visible_lines(text: str) -> tuple[list[str], list[str]]:
-    """Keep line numbers/content while hiding headings inside examples/comments."""
-    original = text.splitlines()
-    cleaned = re.sub(r"<!--.*?-->", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
-    require("<!--" not in cleaned, "unterminated HTML comment")
-    visible = []
-    fence = None
-    for line in cleaned.splitlines():
-        marker = re.match(r"^\s{0,3}(`{3,}|~{3,})(.*)$", line)
-        if fence:
-            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
-                fence = None
-            visible.append("")
-        elif marker:
-            fence = marker[1]
-            visible.append("")
-        else:
-            visible.append(line)
-    require(fence is None, "unterminated code fence")
-    # A trailing all-comment line can disappear with splitlines().
-    visible.extend([""] * (len(original) - len(visible)))
-    return original, visible
+visible_lines = SCOPE.visible_lines
 
 
 def regular(path: Path) -> Path:

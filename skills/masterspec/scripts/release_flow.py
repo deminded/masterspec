@@ -212,7 +212,7 @@ def check_rollover(root, data):
             f"Complete archive rollover before opening features: {sorted(required - found)}")
 
 
-def signatures(root, items):
+def signatures(root, items, previous=None):
     work = kernel()
     result = {}
     for name in items:
@@ -232,6 +232,9 @@ def signatures(root, items):
             inputs["test-plan.md"] = work.digest(work.optional(work.child(change, "test-plan.md")))
         staged = [(p.relative_to(change).as_posix(), work.file_hash(p)) for p in work.files(work.child(change, "new"))]
         task_plan, _ = work.tasks_info(work.child(change, "tasks.md"))
+        if previous and name in previous:
+            task_plan = work.published_task_hash(root, change, journal, task_plan,
+                lambda value: work.key(canonical, inputs, staged, value) == previous[name])
         result[name] = work.key(canonical, inputs, staged, task_plan)
     return result
 
@@ -275,7 +278,7 @@ def context(root, name, meta, *, inspect_plan=True):
             elif dirty(root, REGISTRY) or git(root, "ls-files", "--error-unmatch", "--", REGISTRY,
                                               allow_failure=True).returncode:
                 ctx["reason"] = "Commit the release plan before sync"
-            elif plan.get("inputs") != signatures(root, members):
+            elif plan.get("inputs") != signatures(root, members, plan.get("inputs")):
                 ctx["reason"] = "An integrated package changed; review it and update the release plan"
             else:
                 first = kernel().child(root, "openspec", "changes", plan["order"][0], ".mspx-state.json")
@@ -482,7 +485,7 @@ def plan_release(root, order, dependencies, resolutions):
     else:
         require(baseline_intact(root, data),
                 "Feature PRs must preserve openspec/specs until sync; restore the release baseline")
-    inputs = signatures(root, items)
+    inputs = signatures(root, items, previous.get("inputs"))
     for name in applied:
         require(inputs[name] == previous["inputs"][name], f"Published package changed: {name}")
     edges = []

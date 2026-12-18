@@ -17,6 +17,19 @@ FN = "01-requirements/02-functions/fn-calculate-quote.md"
 
 
 class ReviewProjectionTests(unittest.TestCase):
+    def test_code_and_comments_keep_original_line_numbers_and_separate_boundaries(self):
+        source = ("Вход `<!--` и ``a ` <!--`` <!-- скрыто -->\r\n"
+                  "## Видимый раздел\r\n`-->`\r\n"
+                  "<!--\r\n~~~\r\n## Комментарий\r\n-->\r\n"
+                  "```text\r\n<!--\r\n```\r\n\\<!--\r\n## Второй раздел\r\n")
+        original, lines = project.visible_lines(source)
+        self.assertEqual(len(lines), len(original))
+        self.assertEqual(lines, ["Вход `<!--` и ``a ` <!--`` ", "## Видимый раздел", "`-->`",
+                                 "", "", "", "", "", "", "", r"\<!--", "## Второй раздел"])
+        for ambiguous in ("Текст <!--\n\n## Видимый\n-->", "<!--\n## Скрытый", "~~~\n## Скрытый"):
+            with self.subTest(ambiguous=ambiguous), self.assertRaises(ValueError):
+                project.visible_lines(ambiguous)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
