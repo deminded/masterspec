@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -205,7 +206,8 @@ def make_corpus(project, route, passport):
           "   **Ожидаемый результат:** Отображаются 0 и 2 соответственно. -> fn-credits#AC-01\n")
     if route == "implementation":
         write(project / "credits.py", "def balance(value):\n    return value\n")
-        write(project / "test_credits.py", """import unittest
+        write(project / "test_credits.py", """import json
+import unittest
 from credits import balance
 
 
@@ -213,7 +215,9 @@ class Acceptance(unittest.TestCase):
     def test_ac01(self):
         for value, expected in [(-2, 0), (0, 0), (2, 2)]:
             with self.subTest(value=value):
-                self.assertEqual(balance(value), expected)
+                actual = balance(value)
+                print("test_ac01", json.dumps([value, actual]))
+                self.assertEqual(actual, expected)
 """)
     run(project, "git", "init", "-q")
     run(project, "git", "config", "core.autocrlf", "false")
@@ -227,6 +231,26 @@ def commit(project, message):
         ":(exclude)openspec/changes/**/.work/**")
     run(project, "git", "commit", "-qm", message)
     return run(project, "git", "rev-parse", "HEAD").stdout.strip()
+
+
+def acceptance_evidence(result):
+    """Only results emitted by executed subtests can populate the report."""
+    output = result.stdout + result.stderr
+    expected = "FAILED (failures=1)" if result.returncode else "OK"
+    expect("test_ac01" in result.stderr and result.stderr.strip().endswith("\n" + expected)
+           and "skipped" not in result.stderr,
+           f"test_ac01 did not complete as expected: {output}")
+    pairs = [json.loads(line.removeprefix("test_ac01 ")) for line in result.stdout.splitlines()
+             if line.startswith("test_ac01 ")]
+    expect(len(pairs) == 3 and all(isinstance(p, list) and len(p) == 2 and all(type(n) is int for n in p)
+                                   for p in pairs) and sorted(v for v, _ in pairs) == [-2, 0, 2],
+           f"test_ac01 must execute exactly once for each of -2, 0 and 2: {output}")
+    observed = dict(pairs)
+    expect(observed[0] == 0 and observed[2] == 2 and (observed[-2] == 0) == (result.returncode == 0),
+           f"test_ac01 outcomes disagree with the expected transition: {output}")
+    bound = "PASS" if observed[-2] == 0 else "FAIL"
+    return (f"| B1 | {bound} | test_ac01, -2 → {observed[-2]} |\n"
+            f"| R1 | PASS | test_ac01, 0 → {observed[0]} and 2 → {observed[2]} |\n")
 
 
 def implementation(project, change, action):
@@ -243,15 +267,13 @@ def implementation(project, change, action):
         checked_input = action("begin", "verify")["report_inputs"]["verify"]
         result = run(project, PY, "-B", "-m", "unittest", "-v", "test_credits", expected=rc)
         output = result.stdout + result.stderr
-        expect("test_ac01" in output and ("AssertionError" if rc else "OK") in output,
-               f"Unexpected unittest output: {output}")
+        evidence = acceptance_evidence(result)
         write(report, f'---\nchecked_input: "{checked_input}"\n---\n'
               f"# AC-01 implementation check\nVERDICT: {verdict.upper()}\n\n"
               f"EVIDENCE: test_ac01 checked negative, zero and positive inputs; observed exit {rc}.\n"
               f"Command: python -B -m unittest -v test_credits (project root), exit {rc}\n"
               "## Результаты тест-плана\n| ID | Результат | Свидетельство |\n|---|---|---|\n"
-              f"| B1 | {verdict.upper()} | test_ac01, -2 → {-2 if rc else 0} |\n"
-              "| R1 | PASS | test_ac01, 0 → 0 and 2 → 2 |\n"
+              f"{evidence}"
               f"```text\n{output}\n```\n")
         state = action("record", "verify", "--verdict", verdict)
         expect(state["checks"]["verify"] == verdict, str(state))
@@ -411,14 +433,14 @@ route_input: "{route_input}"
 | ID | Основание | Условия и действие | Ожидаемый результат | Обязательность |
 |---|---|---|---|---|
 | B1 | A1, fn-credits#AC-01, tc-acc-credits#zero | Запросить баланс -2 | Отображён 0 | Блокер |
-| R1 | A2, fn-credits#AC-01, tc-acc-credits#nonnegative | Запросить балансы 0 и 2 | Отображены соответственно 0 и 2 | Важное |
+| R1 | A2, fn-credits#AC-01, tc-acc-credits#nonnegative | Запросить балансы 0 и 2 | Отображены соответственно 0 и 2 | Блокер |
 ## Восстановление
 Чтение не изменяет баланс.
 """)
     action("coverage", "--test-plan")
     registered = action("record", "test-plan", next_step="review")
     expect(registered["route_run"]["input"] == route_input and
-           registered["test_plan"] == {"B1": "блокер", "R1": "важное"},
+           registered["test_plan"] == {"B1": "блокер", "R1": "блокер"},
            "The change plan must not alter the route or need an environment")
     action("gate", "sync", blocked=True)
     checked_input = action("begin", "review")["report_inputs"]["review"]
@@ -498,6 +520,25 @@ route_input: "{route_input}"
     action("status", next_step="release-complete")
 
 
+def check_test_plan_artifacts(package):
+    """Exercise the actual archive, even when it came from a different checkout."""
+    files = {
+        "commands/mspx-test-plan.md": ("`mspx:test-plan`",),
+        "skills/test-plan/SKILL.md": ("templates/test-plan.md", "examples/pagination.md", "examples/spec-only.md"),
+        "skills/test-plan/templates/test-plan.md": ("## Условия и данные", "## Проверки", "## Восстановление"),
+        "skills/test-plan/examples/pagination.md": ("## Проверки",),
+        "skills/test-plan/examples/spec-only.md": ("## Проверки",),
+        "skills/init/assets/masterspec-v4/templates/test-plan.md": ("/mspx-test-plan",),
+        "skills/init/assets/masterspec-v4/schema.yaml": ("id: test-plan", "test-plan.md"),
+    }
+    for path, markers in files.items():
+        expect(package.namelist().count(path) == 1, f"Missing or duplicate packaged file: {path}")
+        body = package.read(path).decode("utf-8-sig")
+        expect(all(marker in body for marker in markers), f"Incomplete packaged file: {path}")
+        if path == "skills/test-plan/SKILL.md":
+            expect(re.search(r"(?m)^name: test-plan\s*$", body), f"Invalid skill name in {path}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zip", type=Path, help="packaged MasterSpec 4 extension")
@@ -509,7 +550,15 @@ def main():
         temp = Path(temp)
         installed = temp / "extension"
         with ZipFile(args.zip) as package:
+            check_test_plan_artifacts(package)
             package.extractall(installed)
+        # Use the shipped parser in a fresh process. The fixture projects
+        # below construct their own plans and do not otherwise use these files.
+        examples = installed / "skills/test-plan/examples"
+        run(installed / "skills/masterspec/scripts", PY, "-B", "-c",
+            "import sys, pathlib, change_test_plan as plan\n"
+            "for name in sys.argv[1:]: plan.parse(pathlib.Path(name).read_text(encoding='utf-8-sig'))",
+            examples / "pagination.md", examples / "spec-only.md")
         exercise_cases(installed, temp / "migration")
         print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):
