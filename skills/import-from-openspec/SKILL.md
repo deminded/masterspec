@@ -19,7 +19,7 @@ argument-hint: "source=<каталог-native-change> factory=<specs-root> [spec
 Если согласование ещё не состоялось, результат — подготовленный change и точный блокер.
 
 **Выход:** отдельный `<changes-root>/<name>/` с `change.md`, `new/` при добавлениях,
-`source-inventory.json`, `import-map.json`, `import-review.md`, `route-run-<ts>.md`, v4-метаданными, proposal.md и verify-report.md; после применения —
+`source-inventory.json`, `import-map.json`, `import-review.md`, `route-run-<ts>.md`, v4-метаданными, proposal.md, test-plan.md и verify-report.md; после применения —
 `apply-report.md`. История происхождения остаётся здесь, не в нормативных артефактах.
 
 ## 1. Определи границы
@@ -137,7 +137,7 @@ JSON показывает все доступные diagnostics и checks (passe
 `python "<kernel>/scripts/workflow.py" --root "<project>" coverage <name>`.
 При изменении исходных данных повтори сопоставление и пересчитай маршрут.
 
-Затем запусти `/mspx-review <name> layer=change` с read_scope из §1. Он фиксирует begin/record review и создаёт verify-report.md. Если пришлось менять import-review или входы, повтори весь затронутый проход.
+Подготовь `/mspx-test-plan <name>` по дельте назначения. Сверь сценарии исходного пакета с проверками перенесённых норм и сохрани ограничения чтения из §1. Затем запусти `/mspx-review <name> layer=change` с read_scope из §1. Он фиксирует begin/record review и создаёт verify-report.md. Если пришлось менять import-review или входы, повтори весь затронутый проход.
 
 Любая смена исходной или целевой базы требует пересопоставления и нового review;
 не обновляй хеши автоматически, чтобы пропустить gate. Изменение подготовленного

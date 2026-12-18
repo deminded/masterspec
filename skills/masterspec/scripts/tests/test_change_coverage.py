@@ -72,7 +72,7 @@ class MigrationReviewTests(unittest.TestCase):
                 result = c.cli("coverage", ok=False)
                 self.assertEqual(result["clauses"], [])
                 self.assertIn(diagnostic, " ".join(result["errors"]))
-                c.cli("begin", "review")
+                c.start_review()
                 c.write_review()
                 self.assertIn(diagnostic, c.cli("record", "review", ok=False)["error"])
                 self.assertEqual(text, (c.specs / target).read_text(encoding="utf-8"))
@@ -81,7 +81,7 @@ class MigrationReviewTests(unittest.TestCase):
                 "## Перенос шагов\n| tc-acc-checksum#equal | tc-acc-checksum#same | "
                 "Сверены планы, внешних ссылок на старый шаг нет. |\n")
         self.assertFalse(c.cli("coverage")["errors"])
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         self.assertEqual(c.cli("record", "review")["next"], "approval")
 
@@ -115,7 +115,7 @@ class MigrationReviewTests(unittest.TestCase):
             c.write_route(case)
             coverage = c.cli("coverage", ok=reviewed)
             self.assertEqual(coverage["clauses"], [])
-            c.cli("begin", "review")
+            c.start_review()
             c.write_review()
             result = c.cli("record", "review", ok=reviewed)
             if reviewed:
@@ -159,14 +159,14 @@ class CoverageGateTests(unittest.TestCase):
                 result = c.cli("coverage", ok=False)
                 self.assertEqual(result["clauses"], [key])
                 self.assertIn(reason, " ".join(result["errors"]))
-                c.cli("begin", "review")
+                c.start_review()
                 c.write_review()
                 self.assertIn(reason, c.cli("record", "review", ok=False)["error"])
 
     def test_missing_audit_blocks_pass_not_failure(self):
         c = self.c
         self.assertEqual(c.cli("coverage", ok=False)["route_run"]["state"], "missing")
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         self.assertIn("Missing route-run", c.cli("record", "review", ok=False)["error"])
         c.write_review("no")
@@ -183,7 +183,7 @@ class CoverageGateTests(unittest.TestCase):
         stale = c.cli("status")
         self.assertNotEqual(stale["route_run"]["input"], approved["route_run"]["input"])
         self.assertEqual(stale["route_run"]["state"], "stale")
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         self.assertIn("expected route_input", c.cli("record", "review", ok=False)["error"])
         current = c.approved()
@@ -204,7 +204,7 @@ class CoverageGateTests(unittest.TestCase):
         last = first.with_name(first.stem + "-10.md")
         c.write(last, first.read_text(encoding="utf-8"))
         self.assertEqual(c.cli("coverage")["route_run"]["file"], last.name)
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         c.write(last, last.read_text(encoding="utf-8").replace("flow: change", "flow: generation"))
         self.assertIn("Inputs changed", c.cli("record", "review", ok=False)["error"])
@@ -229,7 +229,7 @@ class CoverageGateTests(unittest.TestCase):
                   .replace("\nSent\n", "\n7. Размер страницы от 1 до 100, иначе отказ 403.\n"))
         c.write(draft, change)
         c.write_route("alg-request-validation")
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         error = c.cli("record", "review", ok=False)["error"]
         self.assertIn("alg-request-validation#rule-7", error)
@@ -251,14 +251,14 @@ class CoverageGateTests(unittest.TestCase):
         c.write(route, route.read_text(encoding="utf-8") + mapping)
         reason = "expected -> alg-request-validation#rule-7"
         self.assertIn(reason, " ".join(c.cli("coverage", ok=False)["errors"]))
-        c.cli("begin", "review")
+        c.start_review("alg-request-validation#rule-7, tc-int-request-validation#bad-size")
         c.write_review()
         self.assertIn(reason, c.cli("record", "review", ok=False)["error"])
         c.write(draft, resolved)
         route = c.write_route("alg-request-validation", "tc-int-request-validation")
         c.write(route, route.read_text(encoding="utf-8") + mapping)
         self.assertEqual(c.cli("coverage")["clauses"], ["alg-request-validation#rule-7"])
-        c.cli("begin", "review")
+        c.start_review("alg-request-validation#rule-7, tc-int-request-validation#bad-size")
         c.write_review()
         self.assertEqual(c.cli("record", "review")["next"], "approval")
         self.assertNotIn("step:bad-size", (c.specs / TC).read_text(encoding="utf-8"))
@@ -293,6 +293,8 @@ class CoverageGateTests(unittest.TestCase):
         engine = fixtures.flow.Workflow(c.root, c.change.name)
         engine.load()
         engine.state["review_format"] = 2
+        del engine.state["test-plan"]
+        (c.change / "test-plan.md").unlink()
         engine.inputs()
         historical = fixtures.flow.key(engine.review_input, engine.report_hash("review"))
         engine.state["approve"]["inputs"] = engine.state["review"]["inputs"] = historical
@@ -305,8 +307,8 @@ class CoverageGateTests(unittest.TestCase):
         del engine.state["approve"]
         c.write(engine.state_file, json.dumps(engine.state))
         c.set_status("На согласовании")
-        self.assertEqual(c.cli("status")["next"], "review")
+        self.assertEqual(c.cli("status")["next"], "test-plan")
         c.cli("record", "approve", "--basis", "old audit without a route", ok=False)
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         self.assertIn("Missing route-run", c.cli("record", "review", ok=False)["error"])

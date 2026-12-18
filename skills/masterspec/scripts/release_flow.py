@@ -227,6 +227,9 @@ def signatures(root, items):
         inputs = {p: work.digest(work.optional(work.child(change, p)))
                   for p in (".openspec.yaml", "proposal.md", "design.md", "import-map.json",
                             "source-inventory.json", "import-review.md")}
+        journal = json.loads(work.optional(work.child(change, ".mspx-state.json")) or b"{}")
+        if journal.get("review_format") == work.PLAN_FORMAT:
+            inputs["test-plan.md"] = work.digest(work.optional(work.child(change, "test-plan.md")))
         staged = [(p.relative_to(change).as_posix(), work.file_hash(p)) for p in work.files(work.child(change, "new"))]
         task_plan, _ = work.tasks_info(work.child(change, "tasks.md"))
         result[name] = work.key(canonical, inputs, staged, task_plan)
@@ -346,9 +349,12 @@ def start(root, release, source=None, branch=None):
             previous = plan.get("order", [])
             require(set(previous) == set(members), "Previous release contains packages outside its plan")
             for name in previous:
-                require(work.Workflow(root, name).ready_for_rollover(),
+                package = work.Workflow(root, name)
+                require(package.ready_for_rollover(),
                         f"Complete verification/certification of {name} before rollover; inspect /mspx-status {name}")
                 folder = f"openspec/changes/{name}/"
+                if package.uses_test_plan:
+                    require_tracked(root, folder + "test-plan.md")
                 require_tracked(root, *(folder + doc for doc in (
                     ".mspx-state.json", ".openspec.yaml", "change.md", "apply-transaction.json",
                     "apply-report.md", "implementation-verification.md", "certification-report.md")))
@@ -452,11 +458,14 @@ def plan_release(root, order, dependencies, resolutions):
             last_published = flow
         else:
             checks = flow.checks()
-            require(checks["approval"] == "pass" and checks["tasks"] == "pass" and
+            require(checks["test_plan"] in ("pass", "legacy") and
+                    checks["approval"] == "pass" and checks["tasks"] == "pass" and
                     (flow.route != "implementation" or checks["design"] == "pass"),
-                    f"Complete proposal, review, approval and planning for {name} before integrating it")
+                    f"Complete proposal, test-plan, review, approval and planning for {name} before integrating it")
             folder = f"openspec/changes/{name}/"
             documents = [".openspec.yaml", ".mspx-state.json", "change.md", "proposal.md", "verify-report.md", "tasks.md"]
+            if flow.uses_test_plan:
+                documents.append("test-plan.md")
             if flow.route == "implementation":
                 documents.append("design.md")
             require_tracked(root, *(folder + doc for doc in documents),

@@ -104,7 +104,7 @@ class FreshCloneTests(unittest.TestCase):
         specs = c.root / "openspec/specs"
         self.assertFalse(specs.exists())
         c.write_route("00-glossary")
-        c.cli("begin", "review")
+        c.start_review("00-glossary")
         scope = fixtures.SCRIPT.with_name("check-change-scope.py")
         for args in ([], ["--factory", specs]):
             subprocess.run([sys.executable, scope, c.change, *args], check=True, capture_output=True)
@@ -281,7 +281,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(c.cli("status")["next"], "wait-release-sync")
         c.cli = partial(original_cli, name="other")
         c.change = c.changes / "other"
-        self.assertEqual(c.cli("status")["next"], "review")
+        self.assertEqual(c.cli("status")["next"], "test-plan")
         c.approved()
         c.cli("record", "tasks")
         c.commit("Review other against the published send specification")

@@ -31,13 +31,13 @@ class ReportBindingTests(unittest.TestCase):
         for tree in ("baseline", "after"):
             self.assertFalse((Path(result[tree]) / auxiliary).exists())
         c.write_route()
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         self.assertEqual(c.cli("record", "review")["next"], "approval")
 
         draft = c.change / "change.md"
         c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, auxiliary.as_posix()))
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         self.assertIn("implementation target is forbidden", c.cli("record", "review", ok=False)["error"])
         self.assertEqual(c.cli("status")["checks"]["review"], "in-progress")
@@ -57,7 +57,7 @@ class ReportBindingTests(unittest.TestCase):
         for replacement, reason in (("", "Тип правки"), (conflicts, "BEFORE must match exactly once")):
             with self.subTest(reason=reason):
                 c.write(change, draft.replace(kind, replacement))
-                attempt = c.cli("begin", "review")["report_inputs"]
+                attempt = c.start_review()["report_inputs"]
                 c.write_review()
                 self.assertIn(reason, c.cli("record", "review", "--verdict", "pass", ok=False)["error"])
                 status = c.cli("status")
@@ -69,7 +69,7 @@ class ReportBindingTests(unittest.TestCase):
         self.assertEqual(c.cli("record", "review", "--verdict", "fail")["status"], "Заблокировано")
         c.write(change, draft)
         c.write_route()
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         self.assertEqual(c.cli("record", "review", "--verdict", "pass")["next"], "approval")
         self.assertEqual([p.name for p in (c.change / ".work").iterdir()], ["earlier-review"])
@@ -79,7 +79,7 @@ class ReportBindingTests(unittest.TestCase):
         c = self.case
         c.staged()
         c.write_route()
-        first = c.cli("begin", "review")["report_inputs"]["review"]
+        first = c.start_review()["report_inputs"]["review"]
         c.write_review()
         passed = c.cli("record", "review")
         self.assertEqual(passed["review"]["last_completed"]["checked_input"], first)
@@ -87,7 +87,7 @@ class ReportBindingTests(unittest.TestCase):
         original_report = report.read_bytes()
         change = c.change / "change.md"
         c.write(change, change.read_text(encoding="utf-8").replace("\nSent\n", "\nSent after receipt\n"))
-        second = c.cli("begin", "review")["report_inputs"]["review"]
+        second = c.start_review()["report_inputs"]["review"]
         self.assertNotEqual(first, second)
         self.assertIn("checked_input", c.cli("record", "review", ok=False)["error"])
         self.assertEqual(report.read_bytes(), original_report)
@@ -109,7 +109,7 @@ class ReportBindingTests(unittest.TestCase):
         c.commit("First service implementation")
         first = c.cli("begin", "verify")["report_inputs"]["verify"]
         report = c.change / "implementation-verification.md"
-        original = f'---\nchecked_input: "{first}"\n---\nVERDICT: PASS\nEVIDENCE: run returned 1.\n'
+        original = f'---\nchecked_input: "{first}"\n---\nVERDICT: PASS\nEVIDENCE: run returned 1.\n' + fixtures.RESULTS
         c.write(report, original)
         self.assertEqual(c.cli("record", "verify")["next"], "certify")
         c.write(source, "def run(): return 2\n")
@@ -130,11 +130,13 @@ class ReportBindingTests(unittest.TestCase):
     def test_open_legacy_review_requires_begin_with_current_fingerprint_format(self):
         c = self.case
         c.staged()
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         state_file = c.change / ".mspx-state.json"
         journal = json.loads(state_file.read_bytes())
         del journal["review_format"]
+        del journal["test-plan"]
+        (c.change / "test-plan.md").unlink()
         flow.write_json(state_file, journal)
         legacy = flow.Workflow(c.root, c.change.name)
         legacy.load()
@@ -143,7 +145,7 @@ class ReportBindingTests(unittest.TestCase):
         flow.write_json(state_file, journal)
         self.assertIn("Reopen the legacy review", c.cli("record", "review", ok=False)["error"])
         c.write_route()
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         self.assertEqual(c.cli("record", "review")["next"], "approval")
 
@@ -173,7 +175,7 @@ class ReportBindingTests(unittest.TestCase):
         c = self.case
         c.staged()
         c.write_route()
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         validate = flow.Workflow.validate
 
@@ -194,7 +196,7 @@ class ReportBindingTests(unittest.TestCase):
         applicable = change.read_text(encoding="utf-8")
         invalid = applicable.replace("**Тип правки**: replace-section", "")
         c.write(change, invalid)
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         plan = flow.checked_review_plan
 
@@ -213,7 +215,7 @@ class ReportBindingTests(unittest.TestCase):
         c = self.case
         c.staged()
         c.write_route()
-        c.cli("begin", "review")
+        c.start_review()
         c.write_review()
         report = c.change / "verify-report.md"
         original = report.read_bytes()

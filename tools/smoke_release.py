@@ -175,7 +175,8 @@ Credit balances shown to the caller must be non-negative.
 Display balance for negative credit inputs.
 
 ## 8. Критерии приёмки
-{NEW}
+- [ ] A1. Negative balances display as zero.
+- [ ] A2. Existing non-negative balances remain unchanged.
 """
 
 
@@ -248,6 +249,9 @@ def implementation(project, change, action):
               f"# AC-01 implementation check\nVERDICT: {verdict.upper()}\n\n"
               f"EVIDENCE: test_ac01 checked negative, zero and positive inputs; observed exit {rc}.\n"
               f"Command: python -B -m unittest -v test_credits (project root), exit {rc}\n"
+              "## Результаты тест-плана\n| ID | Результат | Свидетельство |\n|---|---|---|\n"
+              f"| B1 | {verdict.upper()} | test_ac01, -2 → {-2 if rc else 0} |\n"
+              "| R1 | PASS | test_ac01, 0 → 0 and 2 → 2 |\n"
               f"```text\n{output}\n```\n")
         state = action("record", "verify", "--verdict", verdict)
         expect(state["checks"]["verify"] == verdict, str(state))
@@ -378,7 +382,7 @@ def exercise(installed, project, route, openspec):
           "## Impact\nDisplay balance for negative credit inputs.\n")
     action("status", next_step="change")
     write(change / "change.md", change_doc(name))
-    route_input = action("status", next_step="review")["route_run"]["input"]
+    route_input = action("status", next_step="test-plan")["route_run"]["input"]
     write(change / "route-run-20261217T1020Z.md", f"""---
 type: route-run
 flow: change
@@ -398,6 +402,24 @@ route_input: "{route_input}"
 """)
     coverage = action("coverage")
     expect(coverage["clauses"] == ["fn-credits#AC-01"] and not coverage["errors"], str(coverage))
+    action("begin", "review", blocked=True)
+    action("gate", "plan", blocked=True)
+    write(change / "test-plan.md", """# Баланс после корректировки
+## Условия и данные
+Баланс клиента равен -2, 0 или 2.
+## Проверки
+| ID | Основание | Условия и действие | Ожидаемый результат | Обязательность |
+|---|---|---|---|---|
+| B1 | A1, fn-credits#AC-01, tc-acc-credits#zero | Запросить баланс -2 | Отображён 0 | Блокер |
+| R1 | A2, fn-credits#AC-01, tc-acc-credits#nonnegative | Запросить балансы 0 и 2 | Отображены соответственно 0 и 2 | Важное |
+## Восстановление
+Чтение не изменяет баланс.
+""")
+    action("coverage", "--test-plan")
+    registered = action("record", "test-plan", next_step="review")
+    expect(registered["route_run"]["input"] == route_input and
+           registered["test_plan"] == {"B1": "блокер", "R1": "важное"},
+           "The change plan must not alter the route or need an environment")
     action("gate", "sync", blocked=True)
     checked_input = action("begin", "review")["report_inputs"]["review"]
     started = now()
@@ -420,7 +442,7 @@ route_input: "{route_input}"
         action("record", "design", next_step="tasks")
     task = ("Apply the AC-01 bound to credits.balance" if route == "implementation" else
             "Publish the AC-01 bound and check the normative function and index")
-    write(change / "tasks.md", f"## 1. Billing\n- [ ] 1.1 {task}\n")
+    write(change / "tasks.md", f"## 1. Billing\n- [ ] 1.1 {task} TP:B1 TP:R1\n")
     action("record", "tasks", next_step="feature-pr")
     action("gate", "sync", blocked=True)
     expect(OLD in (project / "openspec/specs" / FN).read_text(encoding="utf-8"),
@@ -444,7 +466,10 @@ route_input: "{route_input}"
         checked_input = action("begin", "verify")["report_inputs"]["verify"]
         write(change / "implementation-verification.md",
               f'---\nchecked_input: "{checked_input}"\n---\n'
-              "VERDICT: N/A\nEVIDENCE: Tracked tree contains only the OpenSpec model.\n")
+              "VERDICT: N/A\nEVIDENCE: Tracked tree contains only the OpenSpec model.\n"
+              "## Результаты тест-плана\n| ID | Результат | Свидетельство |\n|---|---|---|\n"
+              "| B1 | PASS | Published AC-01 and tc-acc-credits#zero agree on the lower bound |\n"
+              "| R1 | PASS | AC-01 and tc-acc-credits#nonnegative preserve zero and positive balances |\n")
         action("record", "verify", "--verdict", "na", next_step="certify")
     action("gate", "certify")
     write(change / "certification-report.md",
@@ -461,6 +486,8 @@ route_input: "{route_input}"
     expect(moved["base_commit"] == previous_sha and len(moved["archived"]) == 1, str(moved))
     archive = Path(moved["archived"][0])
     expect(not change.exists() and (archive / "certification-report.md").is_file(), "Archive incomplete")
+    expect("tc-acc-credits#zero" in (archive / "test-plan.md").read_text(encoding="utf-8"),
+           "Archived change lost the reviewed test plan")
     archive_cmd = [PY, installed / "skills/archive/scripts/archive_change.py", "--project", project, name]
     repeat = json.loads(run(project, *archive_cmd).stdout)
     expect(repeat["result"] == "already-archived" and Path(repeat["archive"]) == archive, str(repeat))
@@ -487,7 +514,7 @@ def main():
         print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):
             exercise(installed, temp / route, route, openspec)
-            print(f"PASS {route}: packaged init, feature planning, release merge, sync, verification, certification and successor rollover",
+            print(f"PASS {route}: packaged init, test-plan, review, feature planning, release merge, sync, verification, certification and successor rollover",
                   flush=True)
     print("Implementation acceptance test: FAIL before code change, PASS after; stale gates blocked.")
     print("Fixture inputs: agent-authored documents, semantic review verdict and owner's consent. "
