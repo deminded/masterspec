@@ -361,21 +361,134 @@ class CaseMigrationTests(unittest.TestCase):
         self.assertNotEqual(target.read_bytes(), original)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
 
+    def apply_with_directory_failure(self, limit):
+        self.init()
+        ticket = self.migrate()["fingerprint"]
+        replace, unlink = os.replace, Path.unlink
+        published, attempts = [], []
+
+        def publish(source, dest):
+            if not Path(source).name.startswith(".mspx-cases-"):
+                return replace(source, dest)
+            if len(published) == limit:
+                raise PermissionError(errno.EACCES, "rename denied", str(dest))
+            replace(source, dest)
+            published.append(dest)
+
+        def cleanup(path, *args, **kwargs):
+            if path.name.startswith(".mspx-cases-") and len(published) == limit:
+                attempts.append(str(path))
+                raise PermissionError(errno.EACCES, "cleanup denied", str(path))
+            return unlink(path, *args, **kwargs)
+
+        with (patch.object(case_migration.os, "replace", side_effect=publish),
+              patch.object(Path, "unlink", autospec=True, side_effect=cleanup)):
+            report = json.loads(self.cli("--apply", ticket, expected=1 if limit == 1 else 0))
+        self.assertEqual(len(published), limit)
+        self.assertIn("cleanup_errors", report)
+        self.assertCountEqual(attempts, [entry["file"] for entry in report["cleanup_errors"]])
+        self.assertTrue(all("cleanup denied" in item["error"] for item in report["cleanup_errors"]))
+        self.assertIn("preview changed", self.cli("--apply", ticket, expected=1))
+        return report
+
+    def test_cleanup_cannot_hide_a_failed_rollback_or_its_backup(self):
+        first = self.specs / OTHER
+        original = first.read_bytes()
+        report = self.apply_with_directory_failure(1)
+        self.assertEqual(report["status"], "partial")
+        self.assertIn("rename denied", report["error"])
+        self.assertIn("rollback failed", report["error"])
+        self.assertIn("rename denied", report["rollback_errors"][OTHER])
+        self.assertEqual(report["published"], [OTHER])
+        self.assertEqual(report["unrestored"], [OTHER])
+        self.assertNotEqual(first.read_bytes(), original)
+        self.assertEqual(self.case.read_bytes(), self.original)
+        self.assertEqual(Path(report["backups"][OTHER]).read_bytes(), original)
+        self.assertEqual(Path(report["backups"][CASE]).read_bytes(), self.original)
+        self.assertCountEqual([(e["path"], e["kind"]) for e in report["cleanup_errors"]],
+                              [(CASE, "draft"), (CASE, "backup")])
+        retained = set(report["backups"].values()) | {e["file"] for e in report["cleanup_errors"]}
+        self.assertEqual(retained, {str(p) for p in self.specs.rglob(".mspx-cases-*")})
+
+    def test_complete_publish_with_locked_backups_is_successful_with_warnings(self):
+        originals = {path: (self.specs / path).read_bytes() for path in (OTHER, CASE)}
+        report = self.apply_with_directory_failure(2)
+        self.assertEqual(report["status"], "migrated")
+        self.assertCountEqual(report["published"], originals)
+        self.assertCountEqual([e["path"] for e in report["cleanup_errors"]], originals)
+        for path, data in originals.items():
+            self.assertNotEqual((self.specs / path).read_bytes(), data)
+            self.assertEqual(Path(report["backups"][path]).read_bytes(), data)
+        self.assertEqual(self.migrate()["status"], "unchanged")
+
+    def test_cleanup_attempts_remaining_files_after_a_single_error(self):
+        self.init()
+        ticket = self.migrate()["fingerprint"]
+        unlink = Path.unlink
+        blocked = []
+
+        def fail_once(path, *args, **kwargs):
+            if path.name.startswith(".mspx-cases-") and not blocked:
+                blocked.append(str(path))
+                raise PermissionError("locked backup")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", autospec=True, side_effect=fail_once):
+            result = json.loads(self.cli("--apply", ticket))
+        self.assertEqual(result["status"], "migrated")
+        self.assertEqual([e["file"] for e in result["cleanup_errors"]], blocked)
+        self.assertEqual([str(p) for p in self.specs.rglob(".mspx-cases-*")], blocked)
+
+    def test_partial_stage_is_never_reported_as_a_backup(self):
+        self.init()
+        ticket = self.migrate()["fingerprint"]
+        unlink, sync = Path.unlink, os.fsync
+        writes = []
+
+        def fail_second_sync(fd):
+            writes.append(fd)
+            if len(writes) == 2:
+                raise OSError("backup sync failed")
+            return sync(fd)
+
+        def fail_cleanup(path, *args, **kwargs):
+            if path.name.startswith(".mspx-cases-"):
+                raise PermissionError("locked temporary")
+            return unlink(path, *args, **kwargs)
+
+        with (patch.object(case_migration.os, "fsync", side_effect=fail_second_sync),
+              patch.object(Path, "unlink", autospec=True, side_effect=fail_cleanup)):
+            report = json.loads(self.cli("--apply", ticket, expected=1))
+        self.assertIn("backup sync failed", report["error"])
+        self.assertEqual(report["status"], "not-applied")
+        self.assertFalse(report["published"])
+        self.assertFalse(report["backups"])
+        self.assertCountEqual([e["kind"] for e in report["cleanup_errors"]], ["draft", "incomplete"])
+        self.assertEqual(self.migrate()["fingerprint"], ticket)
+
     def test_failed_second_write_rolls_back_first_file(self):
         self.init()
-        plan = self.migrate()
+        ticket = self.migrate()["fingerprint"]
         write = case_migration.replace_file
+        first = self.specs / OTHER
+        initial = first.read_bytes(), stat.S_IMODE(first.stat().st_mode)
 
         def fail_second(path, expected, data):
             if path == self.case:
                 raise OSError("permission lost")
             write(path, expected, data)
 
-        with patch.object(case_migration, "replace_file", side_effect=fail_second), self.assertRaisesRegex(
-                OSError, "permission lost"):
-            self.migrate(approval=plan["fingerprint"])
-        self.assertEqual(self.git("status", "--porcelain"), b"")
-        self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                with patch.object(case_migration, "replace_file", side_effect=fail_second), self.assertRaisesRegex(
+                        OSError, "permission lost"):
+                    self.migrate(approval=ticket)
+                self.assertEqual(self.git("status", "--porcelain"), b"")
+                self.assertEqual((first.read_bytes(), stat.S_IMODE(first.stat().st_mode)), initial)
+                self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
+                self.assertEqual(self.migrate()["fingerprint"], ticket)
+        self.assertEqual(self.migrate(approval=ticket)["status"], "migrated")
+        self.assertEqual(self.migrate()["status"], "unchanged")
 
     def test_intervening_edit_is_preserved_with_the_original_on_failed_rollback(self):
         self.init()

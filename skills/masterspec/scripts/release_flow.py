@@ -530,7 +530,7 @@ def main(argv=None):
         root = kernel().scope.safe_path(args.root) if args.command == "migrate-cases" else args.root.resolve(strict=True)
         if args.command == "migrate-cases":
             work = kernel()
-            from case_migration import change_section, migrate_cases
+            from case_migration import MigrationError, change_section, migrate_cases
             require(not (args.apply is not None and args.format == "change"), "--format change is preview only")
             if args.apply is None:
                 result = migrate_cases(work, root, args.cases, args.decisions)
@@ -539,8 +539,12 @@ def main(argv=None):
                     return 0
             else:
                 git_dir = Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir").stdout).strip())
-                with work.exclusive(git_dir, "mspx-release.lock"):
-                    result = migrate_cases(work, root, args.cases, args.decisions, args.apply)
+                try:
+                    with work.exclusive(git_dir, "mspx-release.lock"):
+                        result = migrate_cases(work, root, args.cases, args.decisions, args.apply)
+                except MigrationError as exc:
+                    print(json.dumps(exc.report, ensure_ascii=True), file=sys.stderr)
+                    return 1
         elif args.command == "preflight":
             result = kernel().compatibility.preflight(kernel(), root)
         elif args.command == "migrate-sidecar" and args.apply is None:

@@ -218,15 +218,47 @@ class Prepared:
     mode: int
 
 
-def stage(path: Path, data: bytes, mode: int, temporary: set[Path]) -> Prepared:
+Temporary = dict[Path, tuple[Path, str]]
+
+
+class MigrationError(ValueError):
+    """Keep the original failure and recovery information together for the CLI."""
+
+    def __init__(self, cause, published, rollback_errors, backups, cleanup_errors):
+        message = f"migration interrupted: {cause}"
+        if rollback_errors:
+            message += "; rollback failed: " + "; ".join(
+                f"{path}: {error} (backup: {backups[path]})" for path, error in rollback_errors.items())
+        super().__init__(message)
+        status = "partial" if rollback_errors else "rolled-back" if published else "not-applied"
+        self.report = dict(error=message, status=status, published=published, unrestored=list(rollback_errors),
+                           rollback_errors=rollback_errors, backups=backups, cleanup_errors=cleanup_errors)
+
+
+def cleanup_files(specs: Path, temporary: Temporary, retained: dict[str, str]) -> list[dict]:
+    """Try every disposable file. A failed cleanup must never replace a publication outcome."""
+    errors = []
+    for temp, (dest, kind) in temporary.items():
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError as exc:
+            path = dest.relative_to(specs).as_posix()
+            errors.append(dict(path=path, kind=kind, file=str(temp), error=str(exc)))
+            if kind == "backup":
+                retained[path] = str(temp)
+    return errors
+
+
+def stage(path: Path, data: bytes, mode: int, temporary: Temporary, kind: str) -> Prepared:
     """Finish writing both versions before the first destination can change."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mspx-cases-", delete=False) as f:
         temp = Path(f.name)
-        temporary.add(temp)
+        temporary[temp] = path, "incomplete"
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
     temp.chmod(mode)
+    temporary[temp] = path, kind
     return Prepared(temp, data, mode)
 
 
@@ -295,7 +327,8 @@ def migrate_cases(work, root: Path, selected=(), decisions=None, approval=None) 
     if not replacements:
         return report
     work.release.require_pre_release(root)
-    temporary, updates, backups, written = set(), {}, {}, []
+    temporary, updates, backups, written = {}, {}, {}, []
+    retained = {}
     try:
         for path, data in replacements.items():
             dest = regular(specs / path)
@@ -304,30 +337,29 @@ def migrate_cases(work, root: Path, selected=(), decisions=None, approval=None) 
             # read-only temporary copy. Leave the user's file attributes alone.
             if os.name == "nt" and not mode & stat.S_IWRITE:
                 raise PermissionError(f"{dest}: read-only migration target")
-            updates[path] = stage(dest, data, mode, temporary)
-            backups[path] = stage(dest, source[path], mode, temporary)
+            updates[path] = stage(dest, data, mode, temporary, "draft")
+            backups[path] = stage(dest, source[path], mode, temporary, "backup")
         work.release.require_pre_release(root)
         require(read_snapshot(specs) == source and index_digest(work, specs) == index_hash,
                 "specifications changed during migration")
         for path, update in updates.items():
             replace_file(specs / path, source[path], update)
             written.append(path)
-            temporary.discard(update.path)
+            del temporary[update.path]
     except BaseException as exc:
-        failed = []
+        failed = {}
         for path in reversed(written):
             try:
                 replace_file(specs / path, replacements[path], backups[path])
-                temporary.discard(backups[path].path)
             except (OSError, ValueError) as error:
                 # Preserve the original for manual recovery if the directory
                 # became unwritable or the user edited an already published file.
-                temporary.discard(backups[path].path)
-                failed.append(f"{path}: {error} (backup: {backups[path].path})")
-        if failed:
-            raise ValueError(f"migration interrupted: {exc}; rollback failed: " + "; ".join(failed)) from exc
+                retained[path] = str(backups[path].path)
+                failed[path] = str(error)
+            del temporary[backups[path].path]
+        warnings = cleanup_files(specs, temporary, retained)
+        if failed or warnings:
+            raise MigrationError(exc, written, failed, retained, warnings) from exc
         raise
-    finally:
-        for temp in temporary:
-            temp.unlink(missing_ok=True)
-    return dict(report, status="migrated")
+    warnings = cleanup_files(specs, temporary, retained)
+    return dict(report, status="migrated", published=written, backups=retained, cleanup_errors=warnings)
