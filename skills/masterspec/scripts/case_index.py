@@ -11,7 +11,8 @@ from case_model import CRITICALITY, Case, parse_case
 from case_yaml import operations as operations
 from change_projection import declared_review_sidecar, require, safe_path
 from norm_coverage import (
-    ARROW, END, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, definition_error, resolvable_steps, rows, substantive,
+    ARROW, END, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, clause_changes, definition_error, resolvable_steps,
+    rows, substantive,
 )
 
 
@@ -266,6 +267,7 @@ def check_changes(before: Snapshot, after: Snapshot, route: str) -> list[str]:
         except ValueError as exc:
             if changed:
                 errors.append(str(exc))
+    changes = None
     for row in rows(route, "Покрытие норм"):
         if len(row) < 2 or not row[1].startswith(("tc-acc-", "tc-int-")):
             continue
@@ -277,10 +279,18 @@ def check_changes(before: Snapshot, after: Snapshot, route: str) -> list[str]:
             errors.append(f"{row[1]}: deprecated evidence")
         elif not case.legacy:
             errors.extend(f"{case.slug}: {error}" for error in case.errors)
+            evidence = case.steps.get(step, [])
             keys = [row[0]]
+            if evidence and row[0] not in evidence:
+                # The old address belongs to the route and plan. A live
+                # successor step must cite a surviving outcome, not a dead key.
+                if changes is None:
+                    changes = clause_changes(before, after)
+                if changes.get(row[0]) == "removed":
+                    keys = []
             if len(row) == 4 and row[3] not in ("", "-", "—"):
                 keys.append(row[3])
             for key in keys:
-                if key not in case.steps.get(step, []):
+                if key not in evidence:
                     errors.append(f"{row[1]}: expected -> {key} on the step result")
     return list(dict.fromkeys(errors))

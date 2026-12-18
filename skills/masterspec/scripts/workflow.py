@@ -26,6 +26,7 @@ SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 from change_projection import SCOPE as scope, checked_review_plan, declared_review_sidecar
+from norm_coverage import fault_dependencies
 from route_run import inspect_route
 import change_test_plan
 import spec_compatibility as compatibility
@@ -42,8 +43,6 @@ release = module_from_spec(release_spec)
 release_spec.loader.exec_module(release)
 CHANGE_STATUS = re.compile(r"(?m)^>[ \t]*\*\*Статус\*\*:[^\n]*$".encode())
 CHANGE_BLOCKERS = re.compile(r"(?m)^>[ \t]*\*\*Блокеры\*\*:[ \t]*([^\r\n]*)(?:\r?\n|$)".encode())
-NUMBERED = re.compile(r"^##\s+\d+\.\s")
-CHECKBOX = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+\S")
 
 
 class Blocked(ValueError):
@@ -192,24 +191,18 @@ def exclusive(directory, name=".mspx.lock"):
 
 
 def tasks_info(path):
-    return task_snapshot(optional(path).decode("utf-8-sig"))
+    data = optional(path)
+    try:
+        return task_snapshot(data.decode("utf-8-sig"))
+    except ValueError as exc:
+        # A broken old task list must become stale, not disable status or
+        # re-planning. Never fingerprint unreadable bytes as an empty plan.
+        return key("invalid tasks.md", digest(data)), change_test_plan.TaskDocument([], [], set(), str(exc))
 
 
 def task_snapshot(text):
-    active, progress_only, checks, plan = False, False, [], []
-    for line in text.splitlines():
-        if line.startswith("## "):
-            active = bool(NUMBERED.match(line))
-            progress_only = line.strip() in ("## Статус выполнения", "## Лог изменений")
-        if progress_only or line.startswith("> **Статус**:"):
-            continue
-        if active:
-            match = CHECKBOX.match(line)
-            if match:
-                checks.append(match[1].lower() == "x")
-                line = line[:match.start(1)] + " " + line[match.end(1):]
-        plan.append(line)
-    return key(plan), checks
+    doc = change_test_plan.task_document(text)
+    return key(doc.lines), doc
 
 
 def git_output(root, *args):
@@ -414,7 +407,8 @@ class Workflow:
             raise
         return self.status()
 
-    def load(self):
+    def load(self, *, preparing_plan=False):
+        self.preparing_plan = preparing_plan
         ensure(self.change.is_dir(), f"Unknown change: {self.name}")
         meta = self.read_meta()
         self.schema = meta.get("schema")
@@ -427,9 +421,12 @@ class Workflow:
             ensure(isinstance(self.state, dict) and self.state.get("version") == 1, "Invalid workflow state")
         else:
             self.state = {"version": 1, "review_format": PLAN_FORMAT}
-        self.branch = release.context(self.root, self.name, meta) if meta.get("mspx_release") else {
-            "role": "unassigned", "release": None, "owner": None, "order": [], "plan_ready": False,
-            "reason": "Legacy package has no release owner; finish with its original workflow or prepare a new feature package"}
+        if meta.get("mspx_release"):
+            self.branch = release.context(self.root, self.name, meta, inspect_plan=not preparing_plan)
+        else:
+            self.branch = {
+                "role": "unassigned", "release": None, "owner": None, "order": [], "plan_ready": False,
+                "reason": "Legacy package has no release owner; finish with its original workflow or prepare a new feature package"}
         self.code_roots = self.state.get("code_roots", meta.get("mspx_code_roots", ["."]))
         ensure(isinstance(self.code_roots, list) and self.code_roots and
                all(isinstance(p, str) and p for p in self.code_roots), "Invalid code roots")
@@ -500,21 +497,7 @@ class Workflow:
         self.test_plan_text = plan.decode("utf-8-sig")
         self.test_plan_hash = digest(plan)
         if self.state.get("review_format") in ROUTED:
-            # A reused step need not be a direct neighbour of a declared target.
-            linked = set(re.findall(r"\btc-(?:acc|int|flt)-[a-z0-9-]+", self.route_text))
-            if self.uses_test_plan:
-                # The plan may add neighbouring regression checks outside §2.
-                linked.update(re.findall(r"\b(?:[a-z]+|00)-[a-z0-9-]+", self.test_plan_text))
-            sources = {p: h for p, h in self.master_files.items() if Path(p).stem in linked}
-            catalogs, companions = set(), set()
-            for path in sources:
-                raw = (self.specs / path).read_bytes()
-                body = raw.decode("utf-8-sig", errors="replace")
-                catalogs.update(re.findall(r"\btc-flt-[a-z0-9-]+(?=/FLT-)", body))
-                if self.uses_test_plan and (sidecar := declared_review_sidecar(raw)):
-                    companions.add(Path(path).with_name(sidecar).as_posix())
-            sources.update((p, h) for p, h in self.master_files.items() if Path(p).stem in catalogs or p in companions)
-            self.review_input = key(route_input, self.route_identity, sources)
+            self.review_input = key(route_input, self.route_identity, self.check_dependencies())
             if self.uses_test_plan:
                 self.review_input = key(self.review_input, self.test_plan_hash)
         # A reserved or published sync is checked against its transaction and receipts.
@@ -523,11 +506,47 @@ class Workflow:
             self.dependency_blockers = []
         if strict and self.dependency_blockers:
             raise Blocked("Resolve incompatible review inputs:\n" + "\n".join(self.dependency_blockers))
-        self.design_hash = digest(optional(child(self.change, "design.md"))) if self.route == "implementation" else None
-        self.tasks_text = optional(child(self.change, "tasks.md")).decode("utf-8-sig")
-        self.tasks_hash, self.checkboxes = task_snapshot(self.tasks_text)
+        # A previous iteration's design/tasks cannot be prerequisites for
+        # computing coverage or registering its replacement test plan.
+        self.design_hash, self.tasks_hash, self.tasks = None, None, None
+        if not self.preparing_plan:
+            if self.route == "implementation":
+                self.design_hash = digest(optional(child(self.change, "design.md")))
+            self.tasks_hash, self.tasks = tasks_info(child(self.change, "tasks.md"))
+            if self.tasks.error:
+                self.dependency_warnings.append(f"tasks.md: {self.tasks.error}")
+        self.checkboxes = self.tasks.checked if self.tasks else []
         self.code = None
         self.revisions = None
+
+    def check_dependencies(self):
+        """Bind reused steps and regression sources to review without changing the route."""
+        paths = {}
+        for path in self.master_files:
+            paths.setdefault(Path(path).stem, []).append(path)
+        documents = {}
+
+        def include(slugs):
+            for slug in slugs:
+                for path in paths.get(slug, ()):
+                    if path not in documents:
+                        documents[path] = (self.specs / path).read_bytes()
+
+        include(re.findall(r"\btc-(?:acc|int|flt)-[a-z0-9-]+", self.route_text))
+        if self.uses_test_plan:
+            include(re.findall(r"\b(?:[a-z]+|00)-[a-z0-9-]+", self.test_plan_text))
+        include({slug for raw in documents.values()
+                 for slug in re.findall(r"\btc-flt-[a-z0-9-]+(?=/FLT-)", raw.decode("utf-8-sig", errors="replace"))})
+        if self.uses_test_plan:
+            include(fault_dependencies(self.route_text + "\n" + self.test_plan_text, documents))
+        sources = {path: self.master_files[path] for path in documents}
+        if self.uses_test_plan:
+            for path, raw in documents.items():
+                if sidecar := declared_review_sidecar(raw):
+                    companion = Path(path).with_name(sidecar).as_posix()
+                    if companion in self.master_files:
+                        sources[companion] = self.master_files[companion]
+        return sources
 
     def review_dependencies(self):
         """Pin declared targets, companions, and normative documents linked to their scope."""
@@ -758,6 +777,20 @@ class Workflow:
         ensure([v.lower() for v in cert] == ["pending"], "Expected certification: pending in apply-report.md")
         return sha, before, tracked
 
+    def plan_result(self):
+        if not self.uses_test_plan:
+            return "missing"
+        result = self.result("test-plan", self.review_input)
+        if result == "pass":
+            # Old receipts may have skipped a visible row without its leading pipe.
+            try:
+                checks = change_test_plan.parse(self.test_plan_text)
+            except ValueError:
+                return "stale"
+            if self.state["test-plan"].get("checks") != {k: v.level for k, v in checks.items()}:
+                return "stale"
+        return result
+
     def checks(self):
         rr = key(self.review_input, self.report_hash("review"))
         review = self.result("review", rr)
@@ -772,13 +805,16 @@ class Workflow:
                 approve != "pass" or self.lifecycle not in ("Согласовано", "В реализации")):
             # An old PASS awaiting its first approval must also cover the plan.
             review = "stale"
-        plan = self.result("test-plan", self.review_input) if self.uses_test_plan else "missing"
+        plan = self.plan_result()
         if self.uses_test_plan and plan != "pass" and review == "pass":
             review = "stale"
         if approve == "pass" and (review != "pass" or self.lifecycle not in ("Согласовано", "В реализации")):
             approve = "stale"
         design = self.result("design", key(rr, self.plan_roots(), self.design_hash))
         tasks = self.result("tasks", key(rr, self.plan_roots(), self.design_hash, self.tasks_hash))
+        if self.uses_test_plan and tasks == "pass" and (
+                plan != "pass" or not self.tasks or self.tasks.links != self.state["test-plan"]["checks"].keys()):
+            tasks = "stale"
         # Preserve already planned and published packages. A new review or a
         # first implementation plan always uses today's format.
         if not self.uses_test_plan and ("sync" in self.state or "sync_ticket" in self.state
@@ -1100,6 +1136,17 @@ class Workflow:
                 vi = self.verify_input(receipts)
                 checks["verify"] = self.result("verify", key(vi, self.report_hash("verify")))
                 checks["certify"], certification_reason = self.certification_result(vi)
+                if self.uses_test_plan and checks["verify"] in ("pass", "na"):
+                    # A receipt from an older parser can match the bytes yet
+                    # have missed a failing row. Do not promote it to a certificate.
+                    try:
+                        report = optional(child(self.change, REPORT["verify"]))
+                        self.check_plan_results(bound_report_body(report, "verify", vi))
+                    except (ValueError, yaml.YAMLError) as exc:
+                        checks["verify"] = "stale"
+                        if checks["certify"] != "missing":
+                            checks["certify"] = "stale"
+                        reason = f"Repeat verification: {exc}"
                 if checks["verify"] not in ("pass", "na"):
                     step = "verify"
                 elif checks["certify"] == "pass" and self.lifecycle == "Реализовано":
@@ -1156,6 +1203,9 @@ class Workflow:
             self.state["review_format"] = PLAN_FORMAT
             self.inputs()
 
+    def check_plan_results(self, body):
+        change_test_plan.check_results(body, change_test_plan.parse(self.test_plan_text), self.change_text)
+
     def coverage(self, *, include_test_plan=False):
         """Check the very same projected trees on preflight and on recording PASS."""
         from case_index import check_changes
@@ -1182,7 +1232,7 @@ class Workflow:
                    "sync" not in self.state and "sync_ticket" not in self.state,
                    "Review requires a prepared package in its feature or owning release branch before sync")
             self.use_review_format()
-            ensure(self.result("test-plan", self.review_input) == "pass",
+            ensure(self.plan_result() == "pass",
                    "Prepare the current test-plan.md with /mspx-test-plan before review")
             if self.test_bases is None:
                 self.test_bases = test_links.capture_bases(self.root, self.code_roots, self.branch["base_commit"])
@@ -1214,6 +1264,13 @@ class Workflow:
         self.require(action, s)
         if action == "sync":
             self.check_other_transactions()
+            if self.uses_test_plan:
+                # A preceding publication may have changed what this package
+                # projects. Recheck before reserving any writes, even for an
+                # approval recorded by an earlier version of this extension.
+                errors = self.coverage(include_test_plan=True)["errors"]
+                ensure(not errors, "Change coverage blocked:\n" + "\n".join(errors))
+                change_test_plan.check_tasks(self.tasks, change_test_plan.parse(self.test_plan_text))
             baseline = git_output(self.root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
             receipts = self.release_progress()[0]
             ensure(all(self.committed_receipt(n, r) for n, r in receipts.items()),
@@ -1272,7 +1329,6 @@ class Workflow:
         ensure("sync" not in self.state or event in ("verify", "certify"), "Package already synchronized")
         ensure("sync_ticket" not in self.state or event == "sync", "Pending sync transaction")
         rr = key(self.review_input, self.report_hash("review"))
-        s = self.snapshot()
         if event == "test-plan":
             ensure(self.has_proposal and self.has_change, "Prepare proposal.md and change.md before the test plan")
             self.use_review_format()
@@ -1282,10 +1338,24 @@ class Workflow:
             checks = change_test_plan.parse(self.test_plan_text)
             errors = change_test_plan.route_errors(checks, self.route_text)
             ensure(not errors, "\n".join(errors))
-            if self.result(event, self.review_input) != "pass":
-                self.stamp(event, self.review_input, sha256=self.test_plan_hash,
-                           checks={name: row.level for name, row in checks.items()})
-        elif event in ("review", "verify"):
+            levels = {name: row.level for name, row in checks.items()}
+            if self.result(event, self.review_input) == "pass":
+                if self.state[event].get("checks") == levels:
+                    # A no-op on an already approved package must report its
+                    # real downstream status, not suggest redoing design/tasks.
+                    if self.result("approve", rr) == "pass":
+                        self.load()
+                        self.inputs()
+                    return
+                # The bytes match, but review and consent covered fewer rows.
+                if "review" in self.state:
+                    self.state.setdefault("review_history", []).append(self.state.pop("review"))
+                for field in ("approve", "review_ticket", "review_started_at"):
+                    self.state.pop(field, None)
+            self.stamp(event, self.review_input, sha256=self.test_plan_hash, checks=levels)
+            return
+        s = self.snapshot()
+        if event in ("review", "verify"):
             ticket = event + "_ticket"
             expected = self.review_input if event == "review" else self.verify_input()
             ensure(self.state.get(ticket) == expected, "Inputs changed or begin missing; inspect git status --porcelain "
@@ -1322,7 +1392,7 @@ class Workflow:
                        "PASS or N/A requires a recorded EVIDENCE line")
                 ensure(verdict != "na" or self.may_skip_code(), "Code reconciliation applies; provide checked evidence")
                 if self.uses_test_plan and verdict != "fail":
-                    change_test_plan.check_results(body, change_test_plan.parse(self.test_plan_text))
+                    self.check_plan_results(body)
                 warnings = []
                 if verdict == "pass" and self.test_bases is not None:
                     errors = test_links.check(self.root, self.code_roots, self.test_bases, warnings=warnings)
@@ -1359,7 +1429,7 @@ class Workflow:
                 self.stamp(event, key(rr, self.plan_roots(), self.design_hash))
             else:
                 ensure((self.route == "spec-only" or s["checks"]["design"] == "pass") and self.checkboxes, "Current design and numbered tasks required")
-                change_test_plan.check_tasks(self.tasks_text, change_test_plan.parse(self.test_plan_text))
+                change_test_plan.check_tasks(self.tasks, change_test_plan.parse(self.test_plan_text))
                 self.stamp(event, key(rr, self.plan_roots(), self.design_hash, self.tasks_hash))
         elif event == "sync":
             ensure(self.branch["role"] == "release" and self.branch["plan_ready"] and verdict == "pass",
@@ -1406,7 +1476,7 @@ def main(argv=None):
         elif args.verb == "status":
             result = flow.status()
         elif args.verb == "coverage":
-            flow.load()
+            flow.load(preparing_plan=True)
             ensure(flow.schema == SCHEMA, "Unknown change or incompatible schema")
             flow.inputs()
             flow.use_review_format()
@@ -1420,7 +1490,7 @@ def main(argv=None):
             reserving = args.verb == "gate" and args.action in ("sync", "certify")
             guard = exclusive(flow.change.parent, ".mspx-sync.lock") if reserving else nullcontext()
             with guard, exclusive(flow.change):
-                flow.load()
+                flow.load(preparing_plan=args.verb == "record" and args.event == "test-plan")
                 ensure(flow.schema == SCHEMA, "Change schema changed")
                 flow.inputs()
                 if args.verb == "begin":

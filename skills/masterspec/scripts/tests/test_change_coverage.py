@@ -138,6 +138,32 @@ class CoverageGateTests(unittest.TestCase):
         fixtures.flow.release.feature(self.c.root, "send")
         self.c.staged()
 
+    def test_removed_rule_can_use_a_live_step_pointing_to_the_remaining_rule(self):
+        c = self.c
+        rule = "7. При превышении лимита отказ 403."
+        removed = "alg-request-validation#rule-9"
+        link = "tc-int-request-validation#bad-size"
+        c.write(c.specs / ALG, "---\ntype: algorithm\nslug: alg-request-validation\n---\n"
+                f"## Правила\n{rule}\n9. Разрешить исключение для второго запроса.\n")
+        c.write(c.specs / TC, "---\ntype: test-integration\nslug: tc-int-request-validation\n"
+                "factory: demo\nstatus: draft\ncriticality: low\n---\n"
+                "## Классификация\n- scope: function\n- objectives: [functional]\n- path: rejection\n"
+                "- techniques: [boundary-values]\n- impact: isolated\n"
+                "## Поверхности\n| Шаг | Роль | Поверхность | Условие |\n|---|---|---|---|\n"
+                "| bad-size | stimulate | -> alg-request-validation | Заголовок сверх лимита |\n"
+                "## Проверяет\n-> alg-request-validation\n## Шаги выполнения\n" + STEP)
+        draft = c.change / "change.md"
+        c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, ALG)
+                .replace("function | fn-send", "algorithm | alg-request-validation")
+                .replace("## Delivery", "## Правила").replace("\nSent\n", f"\n{rule}\n"))
+        route = c.write_route("alg-request-validation")
+        c.write(route, route.read_text(encoding="utf-8")
+                + f"\n## Покрытие норм\n| {removed} | {link} | После снятия исключения отказ 403. |\n")
+        c.start_review(removed + ", " + link)
+        self.assertEqual(c.cli("coverage", "--test-plan")["clauses"], [removed])
+        c.write_review()
+        self.assertEqual(c.cli("record", "review")["next"], "approval")
+
     def test_sign_change_and_empty_duplicate_block_both_review_gates(self):
         c = self.c
         draft = c.change / "change.md"
@@ -148,6 +174,8 @@ class CoverageGateTests(unittest.TestCase):
              "alg-request-validation#rule-7", "changed clause"),
             (fixtures.TARGET, "function", "Критерии приёмки", ac, ac + "\n- AC-01:",
              "fn-send#AC-01", "ambiguous clause"),
+            (fixtures.TARGET, "function", "Критерии приёмки", "1. AC-01 -5 °C.", "1. AC-01 -8 °C.",
+             "fn-send#AC-01", "separator"),
         ):
             with self.subTest(key=key):
                 slug = Path(target).stem

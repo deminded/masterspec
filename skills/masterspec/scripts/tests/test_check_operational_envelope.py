@@ -286,6 +286,9 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             actual = next(line for line in text.splitlines() if line.startswith("- AC-03:"))
             for mention in ("AC-03 см. в протоколе встречи.", "AC-03 ещё предстоит определить.",
+                            "### AC-03\nAC-03 см. в протоколе встречи.",
+                            "- AC-03:\n  AC-03 ещё предстоит определить.",
+                            "### AC-03\nAC-03.1: требование к другому пункту.",
                             "- **AC-03** см. выше.", "AC-03.1: другой критерий.", ""):
                 with self.subTest(mention=mention), redirect_stdout(io.StringIO()) as out:
                     path.write_text(text.replace(actual, mention), encoding="utf-8")

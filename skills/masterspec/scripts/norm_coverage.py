@@ -17,13 +17,14 @@ ANCHOR = re.compile(r"<!--[ \t]*step:([a-z][a-z0-9-]*)[ \t]*-->")
 IDENTIFIER = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
 # Consume one delimiter together with its ID. A leading "-5" or ".5" in the
 # remaining statement is significant, even immediately after a list number.
-DELIMITER = r"\s*(?:[:|—–]|[.-](?=\s|$))\s*"
+DELIMITER = r"\s*(?:[:|—]|–(?!\d)|[.-](?=\s|$))\s*"
 FAULT = rf"tc-flt-{SLUG}/FLT-[A-Z0-9]+(?:-[A-Z0-9]+)*"
 ARROW = r"(?:->|→)\s*`?"
 CLAUSE = (rf"(?:fn-{SLUG}#(?:AC-{IDENTIFIER}|A[0-9]+)|nfr-{SLUG}#NFR-{IDENTIFIER}|"
           rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#branch-[0-9]+)")
 # Only sentence punctuation may follow an address before a token boundary.
 END = r"(?=[\x60*.,;:!?)…»\]}]*(?:\s|$|\|))"
+FAULT_SOURCE = re.compile(rf"{ARROW}((?:scn|alg|api)-{SLUG}(?:[#/][a-zA-Z0-9][a-zA-Z0-9_.-]*?)?){END}")
 EVIDENCE = re.compile(rf"{ARROW}({CLAUSE}|{FAULT}){END}")
 REFERENCE = re.compile(rf"{ARROW}([^\s|]+)")
 BDD = re.compile(r"^[-+*]\s+(?:Дано|Когда|Тогда|Если|И|Given|When|Then|And)\b\s*:?\s*", re.I)
@@ -58,7 +59,7 @@ def substantive(text: str, *, allow_na: bool = False, outcome: bool = False) -> 
         r"^(?:<[^>]+>|(?:N/A|TODO|TC-TODO|MIGRATE-TODO|TBD|OPEN|DEFERRED|placeholder)\b)", value, re.I)
 
 
-def _definitions(slug: str, data: bytes) -> dict[str, list[str]]:
+def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None) -> dict[str, list[str]]:
     """Keep each occurrence, including an empty definition next to a valid one."""
     kind = slug.split("-", 1)[0]
     parts = {}
@@ -74,6 +75,7 @@ def _definitions(slug: str, data: bytes) -> dict[str, list[str]]:
             current = None
         item = re.sub(r"^(?:(?:#{1,6}|[-+*])\s+|\|\s*)", "", _plain(line))
         clause = None
+        destination = parts
         if kind == "alg" and section == "правила":
             if match := re.match(r"^(\d+)[.)](?:\s+|$)", item):
                 clause = "rule-" + match[1]
@@ -89,10 +91,19 @@ def _definitions(slug: str, data: bytes) -> dict[str, list[str]]:
             separator = DELIMITER if kind == "fn" else rf"{DELIMITER}|\s+"
             if match := re.match(rf"^({id_pattern})(?:{separator}|$)", item):
                 clause = match[1]
+            elif kind == "fn" and (bare := re.match(rf"^({id_pattern})(?![a-zA-Z0-9-])", item)):
+                # Another mention cannot supply the missing body of a heading
+                # or list item. Keep edits to old list syntax visible in a diff
+                # without turning those mentions into resolvable criteria.
+                if malformed is None or not re.match(r"^(?:[-+*]|\d+[.)]|#{1,6})\s+", _plain(line)):
+                    current = None
+                    continue
+                # Track the whole malformed item, including wrapped thresholds.
+                destination, clause, match = malformed, bare[1], bare
         heading = re.match(r"^ {0,3}(#{1,6})\s", line)
         if clause:
             current = [item[match.end():]]
-            parts.setdefault(slug + "#" + clause, []).append(current)
+            destination.setdefault(slug + "#" + clause, []).append(current)
             clause_level = len(heading[1]) if heading else 0
             indent = len(line) - len(line.lstrip())
             paragraph_break = False
@@ -133,7 +144,7 @@ def definition_error(key: str, statement: str) -> str | None:
     return None
 
 
-def _changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None = None) -> dict[str, str]:
+def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None = None) -> dict[str, str]:
     """Whole-artifact deletions use the separate §2.3 removal review."""
     changes = {}
     for path, data in after.items():
@@ -141,11 +152,17 @@ def _changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None = Non
         if (not path.endswith(".md") or not slug.startswith(("alg-", "fn-", "scn-", "rules-", "nfr-"))
                 or baseline.get(path) == data):
             continue
-        old = _definitions(slug, baseline.get(path, b""))
-        new = _definitions(slug, data)
-        for key in sorted(old.keys() | new.keys()):
-            if old.get(key) != new.get(key):
-                changes[key] = "removed" if key not in new else "added" if key not in old else "modified"
+        old_invalid, new_invalid = {}, {}
+        old = _definitions(slug, baseline.get(path, b""), old_invalid)
+        new = _definitions(slug, data, new_invalid)
+        for key in sorted(old.keys() | new.keys() | old_invalid.keys() | new_invalid.keys()):
+            if old.get(key) != new.get(key) or old_invalid.get(key) != new_invalid.get(key):
+                if key in new_invalid and errors is not None:
+                    errors.append(f"{key}: missing acceptance criterion separator, use {key.split('#')[1]}: <result>")
+                if key not in new and key not in new_invalid:
+                    changes[key] = "removed"
+                else:
+                    changes[key] = "added" if key not in old and key not in old_invalid else "modified"
                 if errors is not None and key in new:
                     if len(new[key]) > 1:
                         errors.append(f"ambiguous clause: {key}")
@@ -155,7 +172,7 @@ def _changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None = Non
 
 
 def coverage_keys(baseline: Snapshot, after: Snapshot) -> list[str]:
-    return sorted(_changes(baseline, after))
+    return sorted(clause_changes(baseline, after))
 
 
 def _test_case(after: Snapshot, slug: str) -> str:
@@ -209,13 +226,12 @@ def _anchored_actions(text: str) -> dict[str, list[Action]]:
     return grouped
 
 
-def _resolved_action(matches: list[Action]) -> str:
+def _resolved_result(matches: list[Action]) -> str:
     if len(matches) != 1:
         raise ValueError(f"expected exactly one anchored action in Шаги выполнения, found {len(matches)}")
     if len(matches[0].anchors) != 1:
         raise ValueError("expected one stable ID per action")
-    step_fields(matches[0].block)
-    return matches[0].block
+    return step_fields(matches[0].block)[2]
 
 
 def resolvable_steps(text: str) -> set[str]:
@@ -225,25 +241,25 @@ def resolvable_steps(text: str) -> set[str]:
         if not re.fullmatch(STEP_ID, anchor):
             continue
         try:
-            _resolved_action(matches)
+            _resolved_result(matches)
         except ValueError:
             continue
         result.add(anchor)
     return result
 
 
-def _step(after: Snapshot, link: str) -> str:
+def _step_result(after: Snapshot, link: str) -> str:
     target = STEP.fullmatch(link)
     if not target:
         raise ValueError("expected tc-int-<slug>#<id> or tc-acc-<slug>#<id>")
     grouped = _anchored_actions(_test_case(after, target[1]))
-    return _resolved_action(grouped.get(target[2], []))
+    return _resolved_result(grouped.get(target[2], []))
 
 
 def check_step(after: Snapshot, link: str) -> list[str]:
     """Shared resolver for review and code tests. Only check the named step."""
     try:
-        _step(after, link)
+        _step_result(after, link)
     except ValueError as exc:
         return [f"{link}: {exc}"]
     return []
@@ -270,7 +286,7 @@ def fault_sources(after: Snapshot, ref: str, tc: str) -> list[str]:
     result, basis = matches[0][4:6]
     if not substantive(result, outcome=True):
         raise ValueError(f"{ref}: missing observable fault outcome")
-    sources = re.findall(rf"{ARROW}((?:scn|alg|api)-{SLUG}(?:[#/][a-zA-Z0-9][a-zA-Z0-9_.-]*?)?){END}", basis)
+    sources = FAULT_SOURCE.findall(basis)
     if not sources or list(bad_references(basis)):
         raise ValueError(f"{ref}: expected a fault outcome source in scn, alg or api")
     return sources
@@ -379,21 +395,43 @@ class SourceIndex:
                 raise ValueError(f"{ref}: {exc}") from exc
 
 
-def _fault_links(index: SourceIndex, link: str, declared: str) -> set[str]:
-    """An FLT mention in a case header is not evidence for a particular action."""
-    block = _step(index.data, link)
-    refs = {ref for ref in EVIDENCE.findall(block) if ref.startswith("tc-flt-")}
-    if declared not in ("", "—", "-") and declared not in refs:
-        raise ValueError(f"{declared}: missing fault reference on the linked step")
+def step_faults(index: SourceIndex, link: str) -> set[str]:
+    """Resolve the selected action and only the faults in its expected result."""
+    result = _step_result(index.data, link)
+    refs = {ref for ref in EVIDENCE.findall(result) if ref.startswith("tc-flt-")}
     for ref in sorted(refs):
         index.check_fault(ref, link.split("#")[0])
-    return {ref.split("/")[0] for ref in refs}
+    return refs
+
+
+def fault_dependencies(text: str, cases: Snapshot) -> set[str]:
+    """Find outcome owners behind selected FLT rows, including implicit step links.
+
+    The route and plan may still be drafts. Pin the source documents that
+    already exist. Coverage resolves the complete projected links before PASS.
+    """
+    selected = set(re.findall(FAULT, text))
+    for link in {match[0] for match in STEP.finditer(text)}:
+        try:
+            result = _step_result(cases, link)
+        except ValueError:
+            continue
+        selected.update(ref for ref in EVIDENCE.findall(result) if ref.startswith("tc-flt-"))
+    owners = set()
+    for catalog in {ref.split("/")[0] for ref in selected}:
+        try:
+            for row in rows(_test_case(cases, catalog), "Матрица отказов"):
+                if len(row) == 8 and f"{catalog}/{row[0]}" in selected:
+                    owners.update(re.split("[#/]", src)[0] for src in FAULT_SOURCE.findall(row[5]))
+        except ValueError:
+            continue
+    return owners
 
 
 def check_coverage(baseline: Snapshot, after: Snapshot, route_text: str) -> list[str]:
     """Validate structural evidence. Reviewing whether the oracle matches remains a separate axis."""
     errors = []
-    changes = _changes(baseline, after, errors)
+    changes = clause_changes(baseline, after, errors)
     index = SourceIndex(after)
     covered, named = set(), set()
     for row in rows(route_text, "Покрытие норм"):
@@ -410,7 +448,10 @@ def check_coverage(baseline: Snapshot, after: Snapshot, route_text: str) -> list
                 covered.add(key)
             continue
         try:
-            named.update(_fault_links(index, link, fault))
+            refs = step_faults(index, link)
+            if fault not in ("", "—", "-") and fault not in refs:
+                raise ValueError(f"{fault}: missing fault reference on the linked step result")
+            named.update(ref.split("/")[0] for ref in refs)
             named.add(link.split("#")[0])
             covered.add(key)
         except ValueError as exc:

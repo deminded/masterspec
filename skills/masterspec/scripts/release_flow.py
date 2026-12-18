@@ -241,7 +241,7 @@ def baseline_intact(root, data):
                allow_failure=True).returncode == 0
 
 
-def context(root, name, meta):
+def context(root, name, meta, *, inspect_plan=True):
     root = Path(root).resolve(strict=True)
     current = branch_name(root)
     data = registry(root)
@@ -267,7 +267,7 @@ def context(root, name, meta):
     elif current == data["branch"] and owner == release and meta.get("mspx_feature_branch") == feature:
         plan = data.get("plan")
         ctx.update(role="release", reason="Prepare the release sync plan")
-        if plan:
+        if plan and inspect_plan:
             members = changes(root)
             ctx["order"] = plan["order"]
             if set(plan["order"]) != set(members) or wrong_owners(members, data):

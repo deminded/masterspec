@@ -51,9 +51,11 @@ class CoverageTests(unittest.TestCase):
             ("scn-list.md", "Ветвления", "В3.", "scn-list#branch-3"),
             ("scn-list.md", "Ветвления", "В3)", "scn-list#branch-3"),
             ("scn-list.md", "Ветвления", "B3", "scn-list#branch-3"),
+            ("rules-page.md", "Правила", "R-01", "rules-page#R-01"),
+            ("nfr-page.md", "НФТ", "NFR-1", "nfr-page#NFR-1"),
             ("fn-card.md", "Критерии приёмки", "- AC-01:", "fn-card#AC-01"),
         ):
-            for value in ("-5", "−5", "+5", ".5", "-0.5"):
+            for value in ("-5", "−5", "+5", ".5", "-0.5", "–5"):
                 with self.subTest(label=label, value=value):
                     template = f"## {section}\n{label} {{}} °C — нижняя граница диапазона.\n"
                     old = {path: template.format(value).encode()}
@@ -61,6 +63,20 @@ class CoverageTests(unittest.TestCase):
                     self.assertEqual(coverage_keys(old, new), [key])
                     self.assertEqual(coverage_keys(new, old), [key])
                     self.assertIn(key, check_coverage(old, new, "")[0])
+
+    def test_edited_legacy_acceptance_list_items_need_an_explicit_separator(self):
+        path, key = "fn-card.md", "fn-card#AC-01"
+        def doc(body):
+            return {path: f"## Критерии приёмки\n{body}\n".encode()}
+        for old, new in (("- AC-01 Лимит 10.", "- AC-01 Лимит 20."),
+                         ("- AC-01 Лимит\n  10 рублей.", "- AC-01 Лимит\n  20 рублей."),
+                         ("1. AC-01 -5 °C.", "1. AC-01 -8 °C."),
+                         ("- AC-01: Лимит 10.", "- AC-01: Лимит 10.\n- AC-01 Лимит 20.")):
+            with self.subTest(old=old):
+                self.assertEqual(coverage_keys(doc(old), doc(new)), [key])
+                route = f"## Покрытие норм\n| {key} | editorial | Только вёрстка. |\n"
+                self.assertIn("separator", " ".join(check_coverage(doc(old), doc(new), route)))
+                self.assertFalse(check_coverage(doc(new), doc(new + "\n## Примечание\nСправка."), ""))
 
     def test_changed_duplicate_definitions_cannot_be_waived_by_a_mapping(self):
         path = "fn-card.md"
