@@ -411,12 +411,12 @@ class SourceIndex:
             self._clauses[slug] = clauses(slug, self.data[self.source(slug)], reject_duplicates=True)
         return self._clauses[slug]
 
-    def active_source(self, ref: str, factory: str | None = None) -> dict:
+    def active_source(self, ref: str, factory: str | None = None, *, kind: str = "source") -> dict:
         """A readable address is not evidence if the owner has been retired."""
         slug = re.split("[#/]", ref)[0]
         meta = self._header(slug)
         if meta.get("status") == "deprecated" or (factory and meta.get("factory", factory) != factory):
-            raise ValueError(f"retired or foreign source: {ref}")
+            raise ValueError(f"retired or foreign {kind}: {ref}")
         return meta
 
     def check_clause(self, key: str, factory: str | None = None) -> None:
@@ -468,7 +468,7 @@ class SourceIndex:
             if owner not in self.paths:
                 raise ValueError(f"{ref}: missing fault outcome source: {target}")
             try:
-                meta = self.active_source(target, factory)
+                meta = self.active_source(target, factory, kind="fault outcome source")
                 # Older standalone coverage snapshots may have no frontmatter.
                 if factory is not None or meta:
                     self.metadata(owner)
