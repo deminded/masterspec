@@ -28,6 +28,8 @@ OLD = "AC-01. Return the supplied balance."
 NEW = "AC-01. Return zero for a negative balance and preserve a non-negative balance."
 OLD_EXPECTED = "   **Ожидаемый результат:** Отображается баланс -2. -> fn-credits#AC-01"
 NEW_EXPECTED = "   **Ожидаемый результат:** Отображается баланс 0. -> fn-credits#AC-01"
+PLAN_ROWS = """| B1 | A1, fn-credits#AC-01, tc-acc-credits#zero | Запросить баланс -2 | Отображён 0 | Блокер |
+| R1 | A2, fn-credits#AC-01, tc-acc-credits#nonnegative | Запросить балансы 0 и 2 | Отображены соответственно 0 и 2 | Блокер |"""
 BASIS = "Smoke fixture owner approves this change and its declared AC-01."
 PY = sys.executable
 
@@ -233,6 +235,58 @@ def commit(project, message):
     return run(project, "git", "rev-parse", "HEAD").stdout.strip()
 
 
+def fixture_plan(installed):
+    """Populate the shipped template, including its real header and divider."""
+    template = installed / "skills/test-plan/templates/test-plan.md"
+    text = template.read_text(encoding="utf-8-sig").partition("## Вопросы")[0]
+    for pattern, value in (
+        (r"^# .*", "# Баланс после корректировки"),
+        (r"^### <.+>$", "### Нижняя граница"),
+        (r"^(## Условия и данные\s*\n)<.+>$", r"\1Баланс клиента равен -2, 0 или 2."),
+        (r"^\|(?:[ \t]*<[^|>\n]+>[ \t]*\|){5}$", PLAN_ROWS),
+        (r"^(## Восстановление\s*\n)<.+>$", r"\1Чтение не изменяет баланс."),
+    ):
+        text, count = re.subn(pattern, value, text, flags=re.M)
+        expect(count == 1, f"Cannot fill {template.name}: expected one {pattern}")
+    return text
+
+
+def spec_evidence(project, change, scripts):
+    """Compare the published example with the reviewed checks before writing any PASS."""
+    root = project / "openspec/specs"
+    # Read the anchored steps with the packaged parser, not a local checkout.
+    result = run(scripts, PY, "-B", "-c", """
+import json, sys
+from pathlib import Path
+from norm_coverage import actions, clauses, step_fields
+fn, tc = map(Path, sys.argv[1:])
+steps = [(a.anchors, step_fields(a.block)) for a in actions(tc.read_text(encoding="utf-8-sig"))]
+print(json.dumps([clauses("fn-credits", fn.read_bytes(), reject_duplicates=True), steps]))
+""", root / FN, root / TC)
+    norms, steps = json.loads(result.stdout)
+    expect(norms.get("fn-credits#AC-01") == NEW.partition(". ")[2], "Published AC-01 differs from the plan")
+    plan = (change / "test-plan.md").read_text(encoding="utf-8-sig")
+    expect(PLAN_ROWS in plan, "Reviewed checks B1 and R1 differ from the smoke scenario")
+    evidence = []
+    for name, anchor, inputs, action in (
+        ("B1", "zero", [-2], "Запросите баланс."),
+        ("R1", "nonnegative", [0, 2], "Запросите баланс для каждого значения."),
+    ):
+        selected = [fields for anchors, fields in steps if anchors == [anchor]]
+        expect(len(selected) == 1, f"Expected exactly one published step #{anchor}")
+        verb, data, expected = selected[0]
+        expect(verb == action and data == "Баланс " + " и ".join(map(str, inputs)) + ".",
+               f"{name} #{anchor}: unexpected published action or data: {verb} {data}")
+        pattern = (r"Отображается баланс (-?\d+)" if len(inputs) == 1 else
+                   r"Отображаются (-?\d+) и (-?\d+) соответственно")
+        match = re.fullmatch(pattern + r"\. -> fn-credits#AC-01", expected)
+        expect(match and list(map(int, match.groups())) == [max(0, i) for i in inputs],
+               f"{name} #{anchor}: published outcome disagrees with AC-01: {expected}")
+        pairs = ", ".join(f"{i} → {v}" for i, v in zip(inputs, match.groups()))
+        evidence.append(f"| {name} | PASS | AC-01 and tc-acc-credits#{anchor}, {pairs} |\n")
+    return "".join(evidence)
+
+
 def acceptance_evidence(result):
     """Only results emitted by executed subtests can populate the report."""
     output = result.stdout + result.stderr
@@ -426,17 +480,7 @@ route_input: "{route_input}"
     expect(coverage["clauses"] == ["fn-credits#AC-01"] and not coverage["errors"], str(coverage))
     action("begin", "review", blocked=True)
     action("gate", "plan", blocked=True)
-    write(change / "test-plan.md", """# Баланс после корректировки
-## Условия и данные
-Баланс клиента равен -2, 0 или 2.
-## Проверки
-| ID | Основание | Условия и действие | Ожидаемый результат | Обязательность |
-|---|---|---|---|---|
-| B1 | A1, fn-credits#AC-01, tc-acc-credits#zero | Запросить баланс -2 | Отображён 0 | Блокер |
-| R1 | A2, fn-credits#AC-01, tc-acc-credits#nonnegative | Запросить балансы 0 и 2 | Отображены соответственно 0 и 2 | Блокер |
-## Восстановление
-Чтение не изменяет баланс.
-""")
+    write(change / "test-plan.md", fixture_plan(installed))
     action("coverage", "--test-plan")
     registered = action("record", "test-plan", next_step="review")
     expect(registered["route_run"]["input"] == route_input and
@@ -486,12 +530,12 @@ route_input: "{route_input}"
     else:
         action("gate", "apply", blocked=True)
         checked_input = action("begin", "verify")["report_inputs"]["verify"]
+        evidence = spec_evidence(project, change, scripts)
         write(change / "implementation-verification.md",
               f'---\nchecked_input: "{checked_input}"\n---\n'
               "VERDICT: N/A\nEVIDENCE: Tracked tree contains only the OpenSpec model.\n"
               "## Результаты тест-плана\n| ID | Результат | Свидетельство |\n|---|---|---|\n"
-              "| B1 | PASS | Published AC-01 and tc-acc-credits#zero agree on the lower bound |\n"
-              "| R1 | PASS | AC-01 and tc-acc-credits#nonnegative preserve zero and positive balances |\n")
+              + evidence)
         action("record", "verify", "--verdict", "na", next_step="certify")
     action("gate", "certify")
     write(change / "certification-report.md",
@@ -552,13 +596,14 @@ def main():
         with ZipFile(args.zip) as package:
             check_test_plan_artifacts(package)
             package.extractall(installed)
-        # Use the shipped parser in a fresh process. The fixture projects
-        # below construct their own plans and do not otherwise use these files.
+        # Fail before exercising projects if template and parser disagree.
         examples = installed / "skills/test-plan/examples"
+        filled = temp / "test-plan.md"
+        write(filled, fixture_plan(installed))
         run(installed / "skills/masterspec/scripts", PY, "-B", "-c",
             "import sys, pathlib, change_test_plan as plan\n"
             "for name in sys.argv[1:]: plan.parse(pathlib.Path(name).read_text(encoding='utf-8-sig'))",
-            examples / "pagination.md", examples / "spec-only.md")
+            filled, examples / "pagination.md", examples / "spec-only.md")
         exercise_cases(installed, temp / "migration")
         print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):

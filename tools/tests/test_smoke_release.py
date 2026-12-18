@@ -17,6 +17,59 @@ SPEC.loader.exec_module(smoke)
 
 
 class ReleaseSmokeTests(unittest.TestCase):
+    def test_documentary_evidence_requires_the_published_data_and_both_expected_outcomes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            scripts = ROOT / "skills/masterspec/scripts"
+            smoke.make_corpus(project, "spec-only", "01-requirements/01-system/as-billing.md")
+            change = project / "openspec/changes/credits"
+            plan = change / "test-plan.md"
+            smoke.write(plan, smoke.fixture_plan(ROOT))
+            root = project / "openspec/specs"
+            fn, tc = root / smoke.FN, root / smoke.TC
+            smoke.replace(fn, smoke.OLD, smoke.NEW)
+            smoke.replace(tc, smoke.OLD_EXPECTED, smoke.NEW_EXPECTED)
+            evidence = smoke.spec_evidence(project, change, scripts)
+            self.assertIn("#zero, -2 → 0", evidence)
+            self.assertIn("#nonnegative, 0 → 0, 2 → 2", evidence)
+            for path, old, new, issue in (
+                (tc, "Отображаются 0 и 2", "Отображаются 0 и 99", "R1"),
+                (tc, "Баланс 0 и 2", "Баланс 0 и 7", "R1"),
+                (tc, smoke.NEW_EXPECTED, smoke.OLD_EXPECTED, "B1"),
+                (tc, "step:nonnegative", "step:other", "nonnegative"),
+                (fn, smoke.NEW, smoke.OLD, "AC-01"),
+                (plan, "соответственно 0 и 2", "соответственно 0 и 3", "R1"),
+            ):
+                with self.subTest(old=old):
+                    saved = path.read_bytes()
+                    smoke.replace(path, old, new)
+                    with self.assertRaisesRegex(RuntimeError, issue):
+                        smoke.spec_evidence(project, change, scripts)
+                    path.write_bytes(saved)
+
+    def test_shipped_parser_checks_the_real_template_before_any_fixture(self):
+        template = "skills/test-plan/templates/test-plan.md"
+        required = ("commands/mspx-test-plan.md", "skills/test-plan/SKILL.md",
+                    "skills/test-plan/examples/pagination.md", "skills/test-plan/examples/spec-only.md",
+                    "skills/init/assets/masterspec-v4/templates/test-plan.md", "skills/init/assets/masterspec-v4/schema.yaml")
+        for old, new, reason in (("Ожидаемый результат", "Факт", "Expected columns"),
+                                 ("|---|---|---|---|---|", "|---|---|bad|---|---|", "Invalid table divider")):
+            with self.subTest(change=new), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "changed.zip"
+                with ZipFile(path, "w") as archive:
+                    for name in required:
+                        archive.write(ROOT / name, name)
+                    for script in (ROOT / "skills/masterspec/scripts").glob("*.py"):
+                        archive.write(script, script.relative_to(ROOT).as_posix())
+                    archive.writestr(template, (ROOT / template).read_text(encoding="utf-8").replace(old, new))
+                with patch.object(sys, "argv", ["smoke_release.py", str(path)]), \
+                        patch.object(smoke.shutil, "which", return_value="openspec"), \
+                        patch.object(smoke, "exercise_cases") as cases, patch.object(smoke, "exercise") as exercise:
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        smoke.main()
+                    cases.assert_not_called()
+                    exercise.assert_not_called()
+
     def test_evidence_contains_the_observed_value_not_the_baseline_literal(self):
         run = subprocess.CompletedProcess([], 1, "test_ac01 [-2, -7]\ntest_ac01 [0, 0]\ntest_ac01 [2, 2]\n",
                                           "test_ac01 ... FAIL\nFAILED (failures=1)\n")
