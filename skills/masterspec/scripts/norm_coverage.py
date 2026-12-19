@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 from typing import NamedTuple
 
 from case_yaml import mapping, operations
-from change_projection import SCOPE, declared_review_sidecar, h2_title, header_text, visible_body_lines
+from change_projection import SCOPE, declared_review_sidecar, h2_title, header_text
 from evidence_markdown import Document, inline_text
 
 
@@ -67,7 +67,7 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
     section = current = None
     clause_level = indent = 0
     paragraph_break = False
-    for line in visible_body_lines(data.decode("utf-8-sig")):
+    for line in Document(data.decode("utf-8-sig")).lines:
         if not line.strip():
             paragraph_break = True
             continue
@@ -211,23 +211,42 @@ class Action(NamedTuple):
     block: str
 
 
-def actions(text: str):
-    """Keep source offsets for migration. Only visible numbered actions are steps."""
-    original = text.splitlines()
-    lines = visible_body_lines(text)
+def _action_end(document: Document, start: int) -> int:
+    """Keep neighbouring prose, quotes and other numbered steps out of the result."""
+    lines = document.lines
+    end = document.list_items[start]
+    # Older cases keep three spaces on continuation lines after renumbering
+    # 9. to 10. Keep adjacent bullets aligned with the result field.
+    if re.match(r"^\s*\d{2,}\.", lines[start]) and (
+            field := re.fullmatch(r"([ \t]+)\*\*Ожидаемый результат:\*\*\s*", lines[end - 1])):
+        while (end in document.list_items and lines[end - 1].strip()
+               and re.match(re.escape(field[1]) + r"[-+*]\s+", lines[end])):
+            end = document.list_items[end]
+    return next((i for i in range(start + 1, end)
+                 if re.match(r"^\s*(?:\d+[.)]|#{1,6})\s+", lines[i])), end)
+
+
+def actions(text: str | Document, *, strict: bool = False):
+    """Resolve real list items. Inventory and migration also flag malformed neighbours."""
+    document = Document(text) if isinstance(text, str) else text
+    lines = document.lines
     in_steps = False
     for index, line in enumerate(lines):
-        if title := h2_title(line):
-            in_steps = title == "Шаги выполнения"
-        if in_steps and re.match(r"^\s*\d+\.\s+\*\*Действие:\*\*", line):
-            end = next((i for i in range(index + 1, len(lines))
-                        if re.match(r"^\s*(?:\d+[.)]|#{1,6})\s+", lines[i])), len(lines))
-            anchors = ANCHOR.findall(original[index])
-            # A marker that remains visible is an example inside a code span.
-            for literal in ANCHOR.findall(line):
-                if literal in anchors:
-                    anchors.remove(literal)
-            yield Action(index, anchors, "\n".join(lines[index:end]))
+        if index in document.headings and re.match(r"^ {0,3}#{1,2}(?:\s|$)", line):
+            in_steps = h2_title(line) == "Шаги выполнения"
+        if not in_steps or not re.match(r"^\s*\d+[.)]\s+", line):
+            continue
+        if index not in document.list_items or not re.match(r"^\s*\d+\.\s+\*\*Действие:\*\*", line):
+            if strict:
+                raise ValueError("unrecognized numbered step, review Шаги выполнения")
+            continue
+        anchors = []
+        for comment in document.item_comments.get(index, ()):
+            if match := ANCHOR.fullmatch(comment):
+                anchors.append(match[1])
+            elif strict and re.match(r"<!--\s*step\s*:", comment, re.I):
+                raise ValueError(f"malformed step marker on line {index + 1}")
+        yield Action(index, anchors, "\n".join(lines[index:_action_end(document, index)]))
 
 
 def step_fields(block: str) -> tuple[str, str, str]:
@@ -454,7 +473,7 @@ class SourceIndex:
             except ValueError as exc:
                 raise ValueError(f"unresolved surface point: {target} ({exc})") from exc
         else:
-            body = "\n".join(visible_body_lines(self.data[path].decode("utf-8-sig")))
+            body = "\n".join(Document(self.data[path].decode("utf-8-sig")).lines)
             anchor = r"^ {0,3}#{2,6}[ \t]+(?:\x60|\*\*)?"
             if len(re.findall(rf"{anchor}{re.escape(point)}(?:\x60|\*\*)?(?=[ \t:—–]|\.(?:\s|$)|$)", body, re.M)) != 1:
                 raise ValueError(f"unresolved surface point: {target}")
@@ -573,7 +592,7 @@ def check_coverage(baseline: Snapshot, after: Snapshot, route_text: str) -> list
             if (case in named or not case.startswith(("tc-acc-", "tc-int-", "tc-flt-"))
                     or not any(slug.encode() in data for slug in sources)):
                 continue
-            text = "\n".join(visible_body_lines(data.decode("utf-8-sig")))
+            text = "\n".join(Document(data.decode("utf-8-sig")).lines)
             touched = sources.intersection(re.findall(rf"{ARROW}({SLUG})(?![\w-])", text))
             if touched:
                 errors.append(f"{case}: missing Scope-fence verdict for {sorted(touched)}")

@@ -2,6 +2,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -634,7 +635,7 @@ class PlanWorkflowTests(unittest.TestCase):
         c.staged()
         c.write_route()
 
-    def prepare_page(self, *, direct=False, extra_fault=""):
+    def prepare_page(self, *, direct=False, extra_fault="", code_example=False):
         c = self.c
         c.fixture(open_release=False)
         alg = "02-specifications/03-algorithms/alg-page.md"
@@ -651,8 +652,54 @@ class PlanWorkflowTests(unittest.TestCase):
         c.write(cases / "tc-flt-page.md", "## Матрица отказов\n"
                 f"| FLT-003 | шаг 3 | business-reject | — | отказ 403 | -> {rule} | feasible | -> tc-int-page |\n"
                 + extra_fault)
+        if code_example:
+            self.indent_page_steps()
         self.start_release()
         return alg, rule, original, remaining
+
+    def publish_page(self):
+        c = self.c
+        c.start_review("fn-send, tc-int-page#limit")
+        c.write_review()
+        c.cli("record", "review")
+        c.cli("record", "approve", "--basis", "Delivery confirmed")
+        c.write(c.change / "tasks.md", "## 1. Доставка\n- [ ] Передать TP:D1\n")
+        c.cli("record", "tasks")
+        c.integrate()
+        c.publish()
+
+    def indent_page_steps(self):
+        case = self.c.specs / "02-specifications/08-test-cases/tc-int-page.md"
+        original = case.read_text(encoding="utf-8")
+        heading, steps = original.split("\n", 1)
+        self.c.write(case, heading + "\n\n" + textwrap.indent(steps, "    "))
+        return case, original
+
+    def test_external_step_in_indented_code_cannot_support_review(self):
+        c = self.c
+        self.prepare_page(code_example=True)
+        c.start_review("fn-send, tc-int-page#limit")
+        c.write_review()
+        for args in (("coverage", "--test-plan"), ("record", "review")):
+            with self.subTest(args=args):
+                self.assertIn("tc-int-page#limit", str(c.cli(*args, ok=False)))
+
+    def test_external_step_indented_after_sync_blocks_fresh_verification_and_certification(self):
+        c = self.c
+        self.prepare_page()
+        self.publish_page()
+        case, original = self.indent_page_steps()
+        c.commit("Turn the external case into an indented code example")
+        token = c.cli("begin", "verify")["report_inputs"]["verify"]
+        c.write_verification(token, "PASS", "Delivery evidence")
+        error = c.cli("record", "verify", "--verdict", "pass", ok=False)["error"]
+        self.assertIn("tc-int-page#limit", error)
+        c.cli("gate", "certify", ok=False)
+        c.cli("record", "certify", "--verdict", "pass", ok=False)
+        c.write(case, original)
+        c.commit("Restore the live step")
+        self.assertEqual(c.verified("pass")["next"], "certify")
+        self.assertEqual(c.certified()["next"], "release-complete")
 
     def test_legacy_matrix_cannot_silently_select_the_unlinked_spelling_of_a_duplicate(self):
         c = self.c
@@ -726,14 +773,7 @@ class PlanWorkflowTests(unittest.TestCase):
         alg, rule, _, _ = self.prepare_page(direct=True)
         owner = c.specs / alg
         original = owner.read_text(encoding="utf-8")
-        c.start_review("fn-send, tc-int-page#limit")
-        c.write_review()
-        c.cli("record", "review")
-        c.cli("record", "approve", "--basis", "Delivery confirmed")
-        c.write(c.change / "tasks.md", "## 1. Доставка\n- [ ] Передать TP:D1\n")
-        c.cli("record", "tasks")
-        c.integrate()
-        c.publish()
+        self.publish_page()
         c.write(owner, original.replace("status: draft", "status: deprecated"))
         c.commit("Retire the external algorithm, preserving rule 9")
         for verdict, label in (("pass", "PASS"), ("na", "N/A")):
@@ -814,14 +854,7 @@ class PlanWorkflowTests(unittest.TestCase):
         alg, _, _, _ = self.prepare_page()
         owner = c.specs / alg
         original = owner.read_text(encoding="utf-8")
-        c.start_review("fn-send, tc-int-page#limit")
-        c.write_review()
-        c.cli("record", "review")
-        c.cli("record", "approve", "--basis", "Delivery confirmed")
-        c.write(c.change / "tasks.md", "## 1. Доставка\n- [ ] Передать TP:D1\n")
-        c.cli("record", "tasks")
-        c.integrate()
-        c.publish()
+        self.publish_page()
         self.assertEqual(c.verified()["next"], "certify")
         c.cli("gate", "certify")
         for replacement in (original.replace("403", "409"), original.replace("9.", "10.")):

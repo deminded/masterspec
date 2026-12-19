@@ -12,10 +12,24 @@ from change_projection import body_start, require, visible_lines
 def parser():
     try:
         from markdown_it import MarkdownIt
+        from markdown_it.rules_inline import html_inline
     except ImportError as exc:
         requirements = Path(__file__).resolve().with_name("requirements.txt")
         raise ValueError(f'Markdown parser unavailable ({exc}). Run python -m pip install -r "{requirements}"') from exc
-    return MarkdownIt("commonmark").enable("table")
+
+    def located_html(state, silent):
+        # Inline tokens lack line maps, and a code span can swallow a line
+        # break. Capture the position while the original paragraph is available.
+        pos = state.pos
+        if not html_inline(state, silent):
+            return False
+        if not silent:
+            state.tokens[-1].meta["first_line"] = state.src.find("\n", 0, pos) == -1
+        return True
+
+    md = MarkdownIt("commonmark").enable("table")
+    md.inline.ruler.at("html_inline", located_html)
+    return md
 
 
 def inline_text(text: str, env=None, *, omit_links=False) -> str:
@@ -38,7 +52,8 @@ class Document:
         self.env = {}
         self.nested_tables = set()
         self.table_rows = set()
-        self.list_items = set()
+        self.list_items: dict[int, int] = {}  # start -> exclusive end
+        self.item_comments: dict[int, list[str]] = {}
         self.headings = set()
         # A fence can be indented relative to a list item or a quotation.
         # Remove code before looking for comments, checkboxes and headings.
@@ -46,7 +61,13 @@ class Document:
             if token.type == "heading_open" and not token.level:
                 self.headings.add(token.map[0])
             elif token.type == "list_item_open":
-                self.list_items.add(token.map[0])
+                begin, end = token.map
+                self.list_items[begin] = end
+            elif token.type == "inline" and token.map and token.map[0] in self.list_items:
+                self.item_comments[token.map[0]] = [
+                    child.content for child in token.children
+                    if child.type == "html_inline" and child.meta["first_line"] and child.content.startswith("<!--")
+                ]
             elif token.type == "table_open" and token.level:
                 self.nested_tables.add(token.map[0])
             elif token.type == "tr_open":

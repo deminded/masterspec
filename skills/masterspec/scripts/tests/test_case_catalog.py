@@ -132,6 +132,15 @@ class CaseCatalogTests(unittest.TestCase):
         data = self.edited(ACCEPTANCE, "-> " + KEY, "обработка завершена")
         self.assertIn("AC-02", " ".join(check_changes(self.data, data, "")))
 
+    def test_code_sample_does_not_add_a_duplicate_step_or_owner_to_inventory(self):
+        sample = ("## Шаги выполнения\n\n    1. **Действие:** Образец. <!-- step:equal -->\n"
+                  "       **Тестовые данные:** 1.\n       **Ожидаемый результат:** Отказ. -> fn-absent#AC-01\n")
+        data = self.edited(CHECKSUM, "## Шаги выполнения", sample)
+        case = CaseIndex(data).case(CHECKSUM)
+        self.assertEqual(case.errors, [])
+        self.assertEqual(case.steps, {"equal": ["fn-calculate-checksum#AC-01"]})
+        self.assertNotIn("fn-absent", case.sources)
+
     def test_local_criterion_id_does_not_substitute_for_another_function(self):
         path = TC_DIRS[0] + "tc-acc-checksum.md"
         original = self.data[path].decode().replace("criticality: low", "criticality: medium")

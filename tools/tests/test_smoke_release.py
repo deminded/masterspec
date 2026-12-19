@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -66,7 +67,9 @@ class ReleaseSmokeTests(unittest.TestCase):
             evidence = smoke.spec_evidence(project, change, scripts)
             self.assertIn("#zero, -2 → 0", evidence)
             self.assertIn("#nonnegative, 0 → 0, 2 → 2", evidence)
+            steps = tc.read_text(encoding="utf-8").split("## Шаги выполнения\n", 1)[1]
             for path, old, new, issue in (
+                (tc, steps, "\n" + textwrap.indent(steps, "    "), "Expected exactly one published step #zero"),
                 (tc, "Отображаются 0 и 2", "Отображаются 0 и 99", "R1"),
                 (tc, "Баланс 0 и 2", "Баланс 0 и 7", "R1"),
                 (tc, smoke.NEW_EXPECTED, smoke.OLD_EXPECTED, "B1"),

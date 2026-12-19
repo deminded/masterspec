@@ -1,11 +1,12 @@
 """Clause-level delta checks independent of code and workflow metadata."""
 from pathlib import Path
 import sys
+from textwrap import indent
 import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from norm_coverage import check_coverage, check_step, coverage_keys
+from norm_coverage import check_coverage, check_step, coverage_keys, resolvable_evidence
 sys.path.pop(0)
 
 
@@ -208,6 +209,41 @@ class CoverageTests(unittest.TestCase):
         for broken in (LINK.split("#")[0], FAULT, LINK.replace("validation", "other")):
             self.assertTrue(check_step({TC: (CASE + STEP).encode()}, broken))
 
+    def test_markdown_list_context_distinguishes_steps_from_code_at_the_same_indent(self):
+        heading = "## Шаги выполнения\n\n"
+        nested = "- Вариант отказа\n\n"
+        for prefix, padding in (("", "    "), ("", "\t"), (nested, "      ")):
+            with self.subTest(prefix=prefix, padding=padding):
+                text = heading + prefix + indent(STEP, padding)
+                self.assertEqual(resolvable_evidence(text), {})
+                self.assertIn("found 0", " ".join(check_step({TC: text.encode()}, LINK)))
+                self.assertIn(LINK, " ".join(check_coverage(BASE, {**AFTER, TC: text.encode()}, ROUTE)))
+        # A real nested step and a code sample can even have the same ID.
+        for prefix, padding in (("", "   "), (nested, "    ")):
+            with self.subTest(prefix=prefix, padding=padding):
+                text = heading + indent(STEP, "    ") + "\n" + prefix + indent(STEP, padding)
+                self.assertEqual(resolvable_evidence(text), {"invalid-page": [FAULT]})
+                self.assertEqual(check_coverage(BASE, {**AFTER, TC: text.encode()}, ROUTE), [])
+
+    def test_marker_must_be_an_inline_comment_on_the_action_line(self):
+        marker = "<!-- step:invalid-page -->"
+        for literal in (f'[ссылка](doc "{marker}")', f'<span title="{marker}">текст</span>',
+                        f"![{marker}](example.png)", f"`{marker}`", f"`{marker}\n   `",
+                        f"`{marker}\n   ` {marker}", "\\" + marker, "\n   " + marker):
+            with self.subTest(literal=literal):
+                text = CASE + STEP.replace(marker, literal)
+                self.assertIn("found 0", " ".join(check_step({TC: text.encode()}, LINK)))
+
+    def test_code_cannot_supply_a_missing_outcome_or_a_fault_link(self):
+        first, result = STEP.split("   - Обработчик")
+        code = "\n       Обработчик" + result
+        for neighbour in ("", "\nКомментарий вне шага.", "\n> Пример отказа. -> " + FAULT):
+            with self.subTest(neighbour=neighbour):
+                self.assertTrue(check_step({TC: (CASE + first + code + neighbour).encode()}, LINK))
+        actual = CASE + first + "   Отказ 403.\n" + code
+        self.assertEqual(resolvable_evidence(actual), {"invalid-page": []})
+        self.assertIn("missing fault reference", " ".join(check_coverage(BASE, {**AFTER, TC: actual.encode()}, ROUTE)))
+
     def test_only_real_data_exemptions_and_observable_results_are_valid_steps(self):
         test = CASE + STEP
         valid = test.replace("page_size=150", "N/A — проверяются настройки по умолчанию")
@@ -228,6 +264,13 @@ class CoverageTests(unittest.TestCase):
             with self.subTest(route=route):
                 self.assertIn("incomplete clause: " + KEY, " ".join(check_coverage(BASE, cases, route)))
         self.assertEqual(check_coverage(cases, cases, ""), [])
+
+    def test_indented_example_alone_does_not_make_an_unchanged_case_a_consumer(self):
+        case = ("## Шаги выполнения\n\n" + indent(STEP.replace(FAULT, KEY), "    ")).encode()
+        before = {ALG: BASE[ALG], TC: case}
+        after = {ALG: AFTER[ALG], TC: case}
+        route = f"## Покрытие норм\n| {KEY} | editorial | Исправлена опечатка. |\n"
+        self.assertEqual(check_coverage(before, after, route), [])
 
     def test_fault_matrix_requires_an_observable_outcome_and_resolvable_source(self):
         after = {**AFTER, TC: (CASE + STEP).encode()}

@@ -7,7 +7,8 @@ from pathlib import PurePosixPath
 import re
 
 from case_yaml import mapping
-from change_projection import header_text, visible_body_lines, h2_title
+from change_projection import header_text, h2_title
+from evidence_markdown import Document
 from norm_coverage import (
     ARROW, EVIDENCE, SLUG, STEP_ID, TC_DIRS, Action, actions, bad_references, step_fields, substantive,
 )
@@ -41,12 +42,12 @@ LOWER_LAYER = re.compile(rf"\b(?:cmp|scn|alg|api|data|lp|ui-view|tc-int|tc-flt|t
 OWNER = re.compile(rf"{ARROW}((?:fn|nfr|rules|cmp|scn|alg|api|data|lp|ui-view|tc-flt)-{SLUG})(?![\w-])")
 
 
-def sections(text: str) -> dict[str, list[str]]:
+def sections(text: str | Document) -> dict[str, list[str]]:
+    document = Document(text) if isinstance(text, str) else text
     groups = {"": []}
     title = ""
-    for line in visible_body_lines(text):
-        heading = h2_title(line)
-        if heading:
+    for i, line in enumerate(document.lines):
+        if i in document.headings and (heading := h2_title(line)):
             title = heading
             if title in groups and title in {"Проверяет", "Классификация", "Шаги выполнения", "Поверхности",
                                               "Ограничения воздействия"}:
@@ -61,24 +62,9 @@ def fields(acceptance: bool) -> tuple[str, ...]:
     return ("scope", "objectives", "path") if acceptance else tuple(TAXONOMY)
 
 
-def case_actions(text: str) -> list[Action]:
+def case_actions(text: str | Document) -> list[Action]:
     """Every visible numbered step must participate, even without an existing ID."""
-    items = list(actions(text))
-    original = text.splitlines()
-    numbered = []
-    in_steps = False
-    for i, line in enumerate(visible_body_lines(text)):
-        if title := h2_title(line):
-            in_steps = title == "Шаги выполнения"
-        if in_steps and re.match(r"^\s*\d+[.)]\s+", line):
-            numbered.append(i)
-    if numbered != [item.line for item in items]:
-        raise ValueError("unrecognized numbered step, review Шаги выполнения")
-    for item in items:
-        markers = re.findall(r"<!--\s*step\s*:", original[item.line], re.I)
-        if len(markers) != len(item.anchors):
-            raise ValueError(f"malformed step marker on line {item.line + 1}")
-    return items
+    return list(actions(text, strict=True))
 
 
 def classification(lines: list[str], acceptance: bool, errors: list[str]) -> dict:
@@ -262,9 +248,10 @@ def parse_case(path: str, data: bytes) -> Case:
         case.errors.append("case must have a canonical flat path and slug")
     try:
         text = data.decode("utf-8-sig")
-        body = "\n".join(visible_body_lines(text))
-        case.legacy = not any(h2_title(line) == "Классификация" for line in body.splitlines())
-        groups = sections(text)
+        document = Document(text)
+        body = "\n".join(document.lines)
+        case.legacy = not any(h2_title(document.lines[i]) == "Классификация" for i in document.headings)
+        groups = sections(document)
         meta = mapping(header_text(text))
     except ValueError as exc:
         case.errors.append(str(exc))
@@ -297,7 +284,7 @@ def parse_case(path: str, data: bytes) -> Case:
                        or "Поверхности" in groups or "Ограничения воздействия" in groups):
         case.errors.append("acceptance needs a participant-visible outcome, without internal diagnostics or spec references")
     try:
-        items = case_actions(text)
+        items = case_actions(document)
     except ValueError as exc:
         case.errors.append(str(exc))
         return case
