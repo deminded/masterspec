@@ -303,6 +303,31 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                     for facet in ("OE-SOURCES", "OE-SECURITY"):
                         self.assertIn(f"{facet} unresolved AC AC-03", out.getvalue())
 
+    def test_document_title_and_date_do_not_supply_an_acceptance_outcome(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "factory"
+            shutil.copytree(self.EXAMPLE, root)
+            path = root / self.FUNCTION
+            text = path.read_text(encoding="utf-8")
+            actual = next(line for line in text.splitlines() if line.startswith("- AC-03:"))
+            for pointer in (
+                "Ссылка на AC-03 в протоколе встречи от 12 мая.",
+                "- Ссылка на AC-03 в протоколе встречи от 12 мая.",
+                "AC-03 в протоколе встречи от 12 мая.",
+                "1) Ссылка на [AC-03](./meeting.md) в протоколе заседания рабочей группы № 5 от 12.05.2026.",
+                "- [ ] **AC-03** в разделе согласования требований к уведомлениям.",
+                "Ссылка на AC-03 в документе «Как ссылка открывает карточку» от 12 мая.",
+                "Ссылка на AC-03 в итоговом протоколе встречи от 12 мая.",
+                "Ссылка на AC-03 в протоколе встречи от 12 мая 2026 года.",
+                "Ссылка на AC-03 в приложении к протоколу встречи от 12 мая.",
+                "AC-03 в реестре требований от 12 мая.",
+            ):
+                with self.subTest(pointer=pointer), redirect_stdout(io.StringIO()) as out:
+                    path.write_text(text.replace(actual, "### AC-03\n" + pointer), encoding="utf-8")
+                    self.assertEqual(CHECKER.run(root, "req"), 1, out.getvalue())
+                    for facet in ("OE-SOURCES", "OE-SECURITY"):
+                        self.assertIn(f"{facet} unresolved AC AC-03", out.getvalue())
+
     def test_acceptance_link_behavior_is_distinct_from_a_list_of_pointers(self) -> None:
         original = (self.EXAMPLE / self.FUNCTION).read_text(encoding="utf-8")
         actual = next(line for line in original.splitlines() if line.startswith("- AC-03:"))
@@ -319,6 +344,11 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                     ("Ссылка на AC-03 открывает карточку критерия в новой вкладке.", True),
                     ("Ссылка на [AC-03](./check) открывает карточку критерия.", True),
                     ("Ссылка на AC-03 в карточке открывает выписку.", True),
+                    ("Ссылка на AC-03 в протоколе встречи от 12 мая открывает карточку.", True),
+                    ("Ссылка на AC-03 в карточке клиента недоступна без авторизации.", True),
+                    ("Ссылка на AC-03 в карточке клиента подсвечивается синим.", True),
+                    ("Ссылка на AC-03 в карточке клиента должна открывать PDF.", True),
+                    ("Ссылка на AC-03 в карточке приводит к ошибке 403.", True),
                     ("Ссылка на выписку открывает PDF.", True),
                 ):
                     with self.subTest(marker=marker, statement=statement):

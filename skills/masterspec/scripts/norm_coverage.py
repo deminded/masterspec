@@ -133,6 +133,25 @@ def clauses(slug: str, data: bytes, *, reject_duplicates: bool = False) -> dict[
     return result
 
 
+def _ac_location_only(tail: str) -> bool:
+    """A document title, revision or date can follow the location without a word limit."""
+    if re.fullmatch(r"выше|ниже|здесь|там же", tail.strip(DECORATION), re.I):
+        return True
+    if not re.match(r"(?:в|из|на|по)\s+(?:[\w-]+(?:[ое]м|[ое]й|[ыи]х|[ое]го)\s+)*"
+                    r"(?:протокол|документ|описани|раздел|журнал|карточк|отч[её]т|страниц"
+                    r"|приложени|реестр|спецификаци)\w*\b",
+                    tail.lstrip(DECORATION), re.I):
+        return False
+    # In "Ссылка на AC-03 в карточке открывает …" the location precedes
+    # the effect. Look for common present-tense predicates and link states
+    # outside the title, never infer an effect from the number of words.
+    outside_title = re.sub(r'«[^»]*»|“[^”]*”|"[^"]*"', "", tail)
+    return not re.search(
+        r"\b(?:[а-яё]+[аяуе][еёю]т(?:ся)?|приводит|переходит|содержит|выводит"
+        r"|(?:должн[аы]|может)\s+(?:не\s+)?[а-яё]+ть(?:ся)?"
+        r"|вед[еёу]т|(?:не)?(?:доступн|активн|видн|скрыт)[аы])\b", outside_title, re.I)
+
+
 def definition_error(key: str, statement: str) -> str | None:
     # A placeholder on the first line cannot be rescued by a later note.
     kind = "acceptance criterion" if key.startswith("fn-") else "clause"
@@ -154,10 +173,7 @@ def definition_error(key: str, statement: str) -> str | None:
             return message
         if pointer:
             tail = first[pointer.end():].strip()
-            location = re.fullmatch(r"выше|ниже|здесь|там же|(?:в|из|на)\s+"
-                                    r"(?:протокол|документ|описани|раздел|журнал|карточк|отч[её]т)\w*(?:\s+\S+)?",
-                                    tail.strip(DECORATION), re.I)
-            if not substantive(tail) or location or re.match(
+            if not substantive(tail) or _ac_location_only(tail) or re.match(
                     r"^(?:\.\d|(?:см\.?|смотри(?:те)?|see|refer to|ещ[её] предстоит|предстоит)\s+)", tail, re.I):
                 return message
     for line in map(_plain, statement.splitlines()):
