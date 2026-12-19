@@ -16,8 +16,8 @@ builder = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(builder)
 
 OPERATIONS = set("""
-    accept apply archive continue derive explore expose ff impl-plan import-from-openspec
-    init migrate new pack propose recover release review status sync testgen update verify
+    accept apply archive cases continue derive explore expose ff impl-plan import-from-openspec
+    init migrate new pack propose recover release review status sync test-plan testgen update verify
 """.split())
 
 

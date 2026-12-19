@@ -75,7 +75,8 @@ class VerifyDependencyPreflightTest(unittest.TestCase):
             nonexistent = Path(directory) / "not-a-factory"
             cases = [("req", "yaml"), ("spec", "yaml"), ("code", "yaml"),
                      ("spec", "jsonschema"), ("code", "jsonschema"),
-                     ("spec", "jsonschema_specifications"), ("spec", "referencing")]
+                     ("spec", "jsonschema_specifications"), ("spec", "referencing"),
+                     ("req", "markdown_it"), ("spec", "markdown_it"), ("code", "mdurl")]
             for layer, missing in cases:
                 with self.subTest(layer=layer, missing=missing):
                     self.assert_dependency_blocker(self.cli(nonexistent, layer, missing), missing)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import tempfile
@@ -14,6 +15,8 @@ import yaml
 
 SCHEMA = "masterspec-v4"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
+# Shipped masterspec-v4 before the test-plan step, with LF line endings.
+PREVIOUS_SCHEMA = "d47feebf3d5c767f0bf6da41fd322f757da51d3df29b9ab7f7ee01870df40ac8"
 
 
 def checked(root: Path, path: Path) -> Path:
@@ -112,6 +115,7 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
         raise ValueError("missing masterspec-v4 schema in installed extension")
     conflicts = []
     additions = {}
+    upgrades = {}
     for origin in sorted(source.rglob("*")):
         if origin.is_dir():
             continue
@@ -124,8 +128,18 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
         content = origin.read_bytes()
         if not dst.exists():
             additions[dst] = content
-        elif not dst.is_file() or dst.read_bytes().splitlines() != content.splitlines():
+        elif not dst.is_file():
             conflicts.append(f"local schema differs: {dst.relative_to(project).as_posix()}")
+        else:
+            local = dst.read_bytes()
+            if local.splitlines() == content.splitlines():
+                continue
+            if (dst == target / "schema.yaml" and
+                    hashlib.sha256(local.replace(b"\r\n", b"\n")).hexdigest() == PREVIOUS_SCHEMA):
+                newline = b"\r\n" if b"\r\n" in local else b"\n"
+                upgrades[dst] = (local, content.replace(b"\r\n", b"\n").replace(b"\n", newline))
+            else:
+                conflicts.append(f"local schema differs: {dst.relative_to(project).as_posix()}")
     previous = cfg.read_bytes() if cfg.exists() else None
     content, needs_consent = config_edit(previous) if previous is not None else (
         (ASSETS / "config.yaml").read_bytes(), False)
@@ -146,13 +160,14 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
         "schema": SCHEMA, "config": cfg.relative_to(project).as_posix(),
         "directories": [d.relative_to(project).as_posix() for d in changed_dirs],
         "add": [p.relative_to(project).as_posix() for p in additions],
+        "upgrade": [p.relative_to(project).as_posix() for p in upgrades],
         "config_diff": diff, "conflicts": conflicts, "unpinned_changes": unpinned,
         "status": "unchanged",
     }
     if conflicts:
         result["status"] = "conflict"
         return result
-    if not additions and not schema_change and not changed_dirs:
+    if not additions and not upgrades and not schema_change and not changed_dirs:
         return result
     if dry_run:
         result["status"] = "planned"
@@ -164,6 +179,8 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
     for dst, data in additions.items():
         dst.parent.mkdir(parents=True, exist_ok=True)
         install_file(dst, data, None)
+    for dst, (before, data) in upgrades.items():
+        install_file(dst, data, before)
     if schema_change:
         install_file(cfg, content, previous)
     result["status"] = "installed"
@@ -183,7 +200,7 @@ def install_file(dst: Path, content: bytes, before: bytes | None) -> None:
                 if dst.is_symlink() or dst.read_bytes() != content:
                     raise ValueError(f"file appeared during init: {dst}")
         elif dst.is_symlink() or dst.read_bytes() != before:
-            raise ValueError(f"config changed during init: {dst}")
+            raise ValueError(f"file changed during init: {dst}")
         else:
             os.chmod(name, dst.stat().st_mode)
             os.replace(name, dst)

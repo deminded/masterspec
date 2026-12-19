@@ -1,0 +1,1 @@
+Вызови /mspx-test-plan и используй шаблон templates/test-plan.md из скилла test-plan. В test-plan.md опиши проверки доработки по изменённым нормам, шагам кейсов и §8. Зарегистрируй план перед /mspx-review layer=change.

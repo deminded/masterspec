@@ -24,6 +24,14 @@ else:
 
 _CONTRACT_VALIDATION = None
 if yaml is not None:
+    scripts = str(Path(__file__).resolve().parent)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from case_index import CaseIndex, case_paths, read_snapshot
+    from case_model import classification, sections
+    from evidence_markdown import Document
+    from norm_coverage import actions, clauses, definition_error, step_fields
+
     _CONTRACT_SPEC = importlib.util.spec_from_file_location(
         "masterspec_contract_validation", Path(__file__).with_name("contract_validation.py")
     )
@@ -35,6 +43,11 @@ if yaml is not None:
 def dependency_error(scope: str) -> str | None:
     """Check the selected layer's runtime before reading factory artifacts."""
     error = _YAML_IMPORT_ERROR
+    if error is None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError as exc:
+            error = str(exc)
     if error is None and scope in ("spec", "code"):
         try:
             from jsonschema import validators
@@ -294,7 +307,10 @@ def fm(text: str, name: str) -> str:
 
 
 def artifact_type(text: str) -> str:
-    return frontmatter_value(text, "type")
+    value = fm(text.lstrip("\ufeff"), "type")
+    return {"tc-acc": "test-acceptance", "tc-int": "test-integration", "tc-flt": "test-fault-catalog"}.get(
+        value, value
+    )
 
 
 def matches_artifact(path: Path, text: str, kind: str) -> bool:
@@ -399,44 +415,6 @@ def section_lines(lines: list[str], heading: Heading, headings: list[Heading]) -
             end = following.line
             break
     return lines[heading.line + 1 : end]
-
-
-def acceptance_definitions(lines: list[str], headings: list[Heading]) -> set[str]:
-    """Read criterion definitions in the owning function, never incidental references."""
-    result: set[str] = set()
-    for heading in headings:
-        title = heading.title.replace("**", "").replace("__", "").strip(" `")
-        title = re.sub(r"^\d+[.)]\s+", "", title)
-        if not re.fullmatch(r"(?:Критерии при[её]мки|Acceptance criteria)(?:\s+\(AC\))?", title, re.I):
-            continue
-        body = section_lines(lines, heading, headings)
-        body_headings = headings_in(body)
-        for number, line in enumerate(body):
-            definition_heading = heading_of(line, number)
-            if definition_heading:
-                candidate = definition_heading.title
-            else:
-                candidate = bullet_body(line)
-                if candidate is None:
-                    candidate = re.sub(r"^\s*\d+[.)]\s+", "", line).strip()
-            candidate = candidate.replace("**", "").replace("__", "").replace("`", "")
-            match = re.match(rf"^({AC_ID})(?![\w-])(?:\s*[:.\u2014\u2013-]\s*|\s*$)(.*)$", candidate)
-            if not match:
-                continue
-            content = match.group(2)
-            if definition_heading:
-                content += "\n" + "\n".join(section_lines(body, definition_heading, body_headings))
-            elif not clean(content):
-                # A criterion may wrap onto indented continuation lines.
-                for following in body[number + 1 :]:
-                    if not following.strip():
-                        continue
-                    if not following[:1].isspace() or bullet_body(following) is not None:
-                        break
-                    content += "\n" + following.strip()
-            if clean(content):
-                result.add(match.group(1))
-    return result
 
 
 def scenario_section_apis(text: str, title: str) -> set[str]:
@@ -553,7 +531,13 @@ def parse_function(path: Path) -> tuple[str, list[Facet], list[str]]:
     io_kind, errors = classify_function(lines, path)
     criticality = criticality_of(text, path, errors)
     oe_headings = [heading for heading in headings if heading.level == 3 and oe_id(heading.title)]
-    defined_ac = acceptance_definitions(lines, headings)
+    defined_ac = set()
+    try:
+        for key, statement in clauses(slug, text.encode(), reject_duplicates=True).items():
+            if not definition_error(key, statement):
+                defined_ac.add(key.split("#")[1])
+    except ValueError as exc:
+        errors.append(f"{path}: {exc}")
     present = [oe_id(heading.title) for heading in oe_headings]
     internal_markers = sum(INTERNAL_ONLY in line for line in lines)
 
@@ -672,56 +656,28 @@ def markdown_files(root: Path, relative: str) -> list[Path]:
 def paths_of_type(root: Path, relative: str, kind: str) -> list[Path]:
     result: list[Path] = []
     for path in markdown_files(root, relative):
-        if artifact_type(path.read_text(encoding="utf-8")) == kind:
+        text = path.read_text(encoding="utf-8-sig")
+        if artifact_type(text) == kind and fm(text, "status") != "deprecated":
             result.append(path)
     return result
 
 
-def validate_step_contract(text: str, path: Path) -> list[str]:
-    """Validate the deterministic part of the industrial tc step contract."""
-    errors: list[str] = []
-    lines = markdown_lines(text)
-    headings = headings_in(lines)
-    steps_heading = next((h for h in headings if h.title == "Шаги выполнения"), None)
-    if steps_heading is None:
+def validate_step_contract(document: Document, path: Path) -> list[str]:
+    """Use the same fields as coverage, including in unmarked legacy cases."""
+    if "Шаги выполнения" not in document.sections.values():
         return [f"{path}: missing 'Шаги выполнения' section"]
-    body = section_lines(lines, steps_heading, headings)
-    starts = [
-        index
-        for index, line in enumerate(body)
-        if re.match(r"^\s*\d+\.\s+\*\*Действие:\*\*\s*\S", line)
-    ]
-    if not starts:
+    steps = list(actions(document))
+    if not steps:
         return [f"{path}: no executable steps with '**Действие:**'"]
-    starts.append(len(body))
-    for position, (start, end) in enumerate(zip(starts, starts[1:]), 1):
-        block = "\n".join(body[start:end])
-        action = re.search(r"\*\*Действие:\*\*\s*(.+)", block)
-        test_data = re.search(r"\*\*Тестовые данные:\*\*\s*(.*)", block)
-        expected = re.search(r"\*\*Ожидаемый результат:\*\*\s*(.*)", block)
-        if not action or not clean(action.group(1)):
-            errors.append(f"{path}: step {position} has empty action")
-        if not test_data or not clean(test_data.group(1)):
-            errors.append(f"{path}: step {position} has empty testData")
-        if test_data and re.match(r"^N/A\s*$", test_data.group(1), re.I):
-            errors.append(f"{path}: step {position} testData N/A has no reason")
-        if not expected:
-            errors.append(f"{path}: step {position} has no expectedResult")
-        else:
-            expected_value = clean(expected.group(1))
-            tail = block[expected.end() :]
-            if not expected_value:
-                expected_value = " ".join(
-                    clean(line)
-                    for line in tail.splitlines()
-                    if bullet_body(line) is not None and clean(line)
-                )
-            if not expected_value:
-                errors.append(f"{path}: step {position} has empty expectedResult")
-            elif GENERIC_EXPECTED.search(expected_value):
-                errors.append(
-                    f"{path}: step {position} expectedResult uses a generic phrase without an oracle"
-                )
+    errors = []
+    for position, step in enumerate(steps, 1):
+        try:
+            _, _, expected = step_fields(step.block)
+        except ValueError as exc:
+            errors.append(f"{path}: step {position}: {exc}")
+            continue
+        if GENERIC_EXPECTED.search(expected):
+            errors.append(f"{path}: step {position} expectedResult uses a generic phrase without an oracle")
     return errors
 
 
@@ -737,42 +693,58 @@ def describes_failure(description: str) -> bool:
     return bool(re.search(r"\b(?:ошиб\w*|отказ\w*|сбо(?:й|я|и|ев|ем|ям|ями|ях)|errors?|failures?)\b", description, re.I))
 
 
-def parse_test_cases(paths: list[Path]) -> tuple[list[TestCase], list[str]]:
+def parse_test_cases(paths: list[Path], evidence_functions: set[str] | None = None) -> tuple[list[TestCase], list[str]]:
     result: list[TestCase] = []
     errors: list[str] = []
     for path in paths:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
         kind = artifact_type(text)
         criticality = criticality_of(text, path, errors)
+        try:
+            document = Document(text)
+        except ValueError as exc:
+            errors.append(f"{path}: {exc}")
+            continue
+        visible = "\n".join(document.case_lines())
         result.append(
             TestCase(
                 slug=path.stem,
                 kind=kind,
                 criticality=criticality,
                 path=path,
-                function_refs=set(FN_REF.findall("\n".join(markdown_lines(text)))),
-                oe_refs=refs_in([path]),
-                scenario_refs=set(SCN_REF.findall("\n".join(markdown_lines(text)))),
-                fault_refs={(m.group(1), m.group("fault")) for m in FAULT_REF.finditer("\n".join(markdown_lines(text)))},
+                function_refs=set(FN_REF.findall(visible)),
+                oe_refs={(m.group(1), m.group("oe")) for m in OE_REF.finditer(visible)},
+                scenario_refs=set(SCN_REF.findall(visible)),
+                fault_refs={(m.group(1), m.group("fault")) for m in FAULT_REF.finditer(visible)},
             )
         )
-        errors.extend(validate_step_contract(text, path))
+        errors.extend(validate_step_contract(document, path))
 
-        visible = "\n".join(markdown_lines(text))
         descriptions = [heading.title for heading in headings_in(visible.splitlines())]
         descriptions.extend(
             parsed[1] for line in visible.splitlines() if (parsed := field_start(line, ("Путь",)))
         )
-        error_case = any(describes_failure(value) for value in descriptions) or any(
+        # A structured path supersedes legacy prose. Diagnostics belong to explicit
+        # requirements, not to every negative test or every word "failure" in a title.
+        try:
+            labels = sections(document).get("Классификация", [])
+        except ValueError as exc:
+            errors.append(f"{path}: {exc}")
+            labels = []
+        # The inventory reports classification errors. Legacy cases still
+        # describe the path in their heading or in the Путь field.
+        branch = classification(labels, path.stem.startswith("tc-acc-"), []).get("path") if labels else None
+        negative = (branch in ("fault", "rejection", "recovery") if branch else
+                    any(describes_failure(value) for value in descriptions))
+        error_case = negative or any(
             fault != "FLT-000" for _, fault in result[-1].fault_refs
         )
-        if error_case:
-            if not re.search(r"->\s*fn-[a-z0-9-]+/OE-EVIDENCE\b", visible):
-                errors.append(f"{path}: error/failure tc has no OE-EVIDENCE reference")
-            if not re.search(
-                r"(?im)^\s*\d+\.\s+\*\*Действие:\*\*.*(?:лог|журнал)", visible
-            ):
-                errors.append(f"{path}: error/failure tc has no separate log-check step")
+        if error_case and evidence_functions is None and not re.search(r"->\s*fn-[a-z0-9-]+/OE-EVIDENCE\b", visible):
+            errors.append(f"{path}: error/failure tc has no OE-EVIDENCE reference")
+        elif error_case and evidence_functions is not None:
+            for fn in sorted(evidence_functions & result[-1].function_refs):
+                if (fn, "OE-EVIDENCE") not in result[-1].oe_refs:
+                    errors.append(f"{path}: error/failure tc has no OE-EVIDENCE reference for {fn}")
     return result, errors
 
 
@@ -1299,7 +1271,8 @@ def _run(root: Path, scope: str) -> int:
     tc_acc_paths = paths_of_type(
         root, "01-requirements/08-test-cases", "test-acceptance"
     )
-    tc_acc, tc_errors = parse_test_cases(tc_acc_paths)
+    evidence_functions = {fn for fn, facet in applicable if facet == "OE-EVIDENCE"}
+    tc_acc, tc_errors = parse_test_cases(tc_acc_paths, evidence_functions)
     errors.extend(tc_errors)
     tc_refs = set().union(*(test.oe_refs for test in tc_acc)) if tc_acc else set()
     tc_refs &= resolved_acceptance
@@ -1351,7 +1324,7 @@ def _run(root: Path, scope: str) -> int:
         tc_int_paths = paths_of_type(
             root, "02-specifications/08-test-cases", "test-integration"
         )
-        tc_int, tc_int_errors = parse_test_cases(tc_int_paths)
+        tc_int, tc_int_errors = parse_test_cases(tc_int_paths, evidence_functions)
         errors.extend(tc_int_errors)
         for test in tc_int:
             for function in sorted(test.function_refs):
@@ -1407,6 +1380,23 @@ def _run(root: Path, scope: str) -> int:
         untraced = applicable - trace_refs
         for ref in sorted(untraced):
             errors.append(f"untraced in code: {ref[0]}/{ref[1]}")
+
+    # Keep the 3.0 linkage counters comparable. The new profile is gated once
+    # adopted. The separate inventory also shows legacy cases and missing steps.
+    try:
+        index = CaseIndex(read_snapshot(root, scope))
+        legacy = 0
+        for path in case_paths(index.data):
+            case = index.case(path)
+            if not case.active:
+                continue
+            if case.legacy:
+                legacy += 1
+            else:
+                errors.extend(f"{path}: {msg}" for msg in case.errors)
+        print(f"Case inventory: legacy={legacy} (OE metrics count links only; see /mspx-cases for steps)")
+    except (ValueError, OSError) as exc:
+        errors.append(f"case inventory: {exc}")
 
     print(
         "OE metrics: "

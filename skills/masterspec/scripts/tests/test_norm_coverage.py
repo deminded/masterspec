@@ -1,11 +1,12 @@
 """Clause-level delta checks independent of code and workflow metadata."""
 from pathlib import Path
 import sys
+from textwrap import indent
 import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from norm_coverage import check_coverage, check_step, coverage_keys
+from norm_coverage import check_coverage, check_step, coverage_keys, resolvable_evidence
 sys.path.pop(0)
 
 
@@ -44,6 +45,139 @@ AFTER = {**BASE, ALG: BASE[ALG].replace(b"1.", "1\n   и не больше 100."
 
 
 class CoverageTests(unittest.TestCase):
+    def test_ac_mention_inside_a_definition_preserves_following_thresholds(self):
+        for prefix, indent in (("### AC-01\n", ""), ("- AC-01: ", "  ")):
+            with self.subTest(prefix=prefix):
+                body = ("## Критерии приёмки\n" + prefix + "Оплата отклоняется при превышении лимита.\n"
+                        + indent + "AC-01 применяется к дебетовым картам.\n" + indent + "Лимит 10 рублей.\n")
+                before = {"fn-card.md": body.encode()}
+                after = {"fn-card.md": body.replace("10", "20").encode()}
+                self.assertEqual(coverage_keys(before, after), ["fn-card#AC-01"])
+                self.assertIn("fn-card#AC-01", " ".join(check_coverage(before, after, "")))
+
+    def test_numeric_thresholds_keep_their_sign_and_decimal_point(self):
+        for path, section, label, key in (
+            (ALG, "Правила", "7.", KEY),
+            ("scn-list.md", "Ветвления", "3.", "scn-list#branch-3"),
+            ("scn-list.md", "Ветвления", "В3.", "scn-list#branch-3"),
+            ("scn-list.md", "Ветвления", "В3)", "scn-list#branch-3"),
+            ("scn-list.md", "Ветвления", "B3", "scn-list#branch-3"),
+            ("rules-page.md", "Правила", "R-01", "rules-page#R-01"),
+            ("nfr-page.md", "НФТ", "NFR-1", "nfr-page#NFR-1"),
+            ("fn-card.md", "Критерии приёмки", "- AC-01:", "fn-card#AC-01"),
+        ):
+            for value in ("-5", "−5", "+5", ".5", "-0.5", "–5"):
+                with self.subTest(label=label, value=value):
+                    template = f"## {section}\n{label} {{}} °C — нижняя граница диапазона.\n"
+                    old = {path: template.format(value).encode()}
+                    new = {path: template.format(value[1:]).encode()}
+                    self.assertEqual(coverage_keys(old, new), [key])
+                    self.assertEqual(coverage_keys(new, old), [key])
+                    self.assertIn(key, check_coverage(old, new, "")[0])
+
+    def test_edited_legacy_acceptance_list_items_need_an_explicit_separator(self):
+        path, key = "fn-card.md", "fn-card#AC-01"
+        def doc(body):
+            return {path: f"## Критерии приёмки\n{body}\n".encode()}
+        for old, new in (("- AC-01 Лимит 10.", "- AC-01 Лимит 20."),
+                         ("- AC-01 Лимит\n  10 рублей.", "- AC-01 Лимит\n  20 рублей."),
+                         ("1. AC-01 -5 °C.", "1. AC-01 -8 °C."),
+                         ("- AC-01: Лимит 10.", "- AC-01: Лимит 10.\n- AC-01 Лимит 20.")):
+            with self.subTest(old=old):
+                self.assertEqual(coverage_keys(doc(old), doc(new)), [key])
+                route = f"## Покрытие норм\n| {key} | editorial | Только вёрстка. |\n"
+                self.assertIn("separator", " ".join(check_coverage(doc(old), doc(new), route)))
+                self.assertFalse(check_coverage(doc(new), doc(new + "\n## Примечание\nСправка."), ""))
+
+    def test_changed_duplicate_definitions_cannot_be_waived_by_a_mapping(self):
+        path = "fn-card.md"
+        key = "fn-card#AC-01"
+        text = "## Критерии приёмки\n- AC-01: Баланс карты равен 10.\n"
+        original = {path: text.encode()}
+        route = f"## Покрытие норм\n| {key} | editorial | Исправлена опечатка. |\n"
+        for duplicate in ("- AC-01:", "### AC-01", "- AC-01: Баланс карты равен 10."):
+            with self.subTest(duplicate=duplicate):
+                after = {path: (text + duplicate + "\n").encode()}
+                self.assertEqual(coverage_keys(original, after), [key])
+                self.assertIn("ambiguous clause: " + key, check_coverage(original, after, route))
+                self.assertIn("ambiguous clause: " + key, check_coverage({}, after, ""))
+                self.assertEqual(check_coverage(after, original, route), [])
+                unrelated = {path: after[path] + b"## Notes\nA new paragraph.\n"}
+                self.assertEqual(check_coverage(after, unrelated, ""), [])
+
+    def test_fault_sources_resolve_the_exact_projected_clause_even_for_a_legacy_step(self):
+        key9 = "alg-request-validation#rule-9"
+        route = ROUTE + f"| {key9} | removed | Исход перенесён в правило 7. | — |\n"
+        for source in (KEY, key9, "alg-request-validation/rule-9"):
+            matrix = BASE[CATALOG].replace(b"-> alg-request-validation", b"-> " + source.encode())
+            before = {**BASE, TC: (CASE + STEP).encode(), CATALOG: matrix}
+            after = {**before, ALG: "## Правила\n7. Размер от 1 до 100, иначе отказ 403.\n".encode()}
+            for mapping in (route, route.replace(FAULT, "—")):
+                with self.subTest(source=source, mapping=mapping):
+                    errors = check_coverage(before, after, mapping)
+                    if source == KEY and FAULT in mapping:
+                        self.assertEqual(errors, [])
+                    elif source == KEY:
+                        self.assertIn(FAULT, " ".join(errors))
+                    else:
+                        self.assertIn(FAULT, " ".join(errors))
+                        self.assertIn(source, " ".join(errors))
+
+    def test_fault_in_an_action_or_data_is_not_result_evidence_even_with_no_route_fault(self):
+        source = "alg-request-validation#rule-9"
+        matrix = BASE[CATALOG].replace(b"-> alg-request-validation", b"-> " + source.encode())
+        route = (ROUTE + f"| {source} | removed | Исход перенесён в правило 7. | — |\n"
+                 "## Scope-fence\n| tc-int-request-validation | Сценарий прежний. |\n"
+                 "| tc-flt-validation | Статус не менялся. |\n")
+        for field in ("Действие", "Тестовые данные"):
+            step = STEP.replace(f"-> {FAULT}", "").replace(f"**{field}:**", f"**{field}:** -> {FAULT}")
+            before = {**BASE, TC: (CASE + step).encode(), CATALOG: matrix}
+            after = {**before, ALG: "## Правила\n7. Размер от 1 до 100, иначе отказ 403.\n".encode()}
+            for mapping in (route, route.replace(FAULT, "—"), route.replace(" | " + FAULT, "")):
+                with self.subTest(field=field, mapping=mapping):
+                    errors = " ".join(check_coverage(before, after, mapping))
+                    self.assertIn(FAULT, errors)
+                    self.assertIn("result", errors)
+
+    def test_a_linked_fault_id_cannot_disguise_a_duplicate_in_a_legacy_catalog(self):
+        first = BASE[CATALOG].decode().splitlines()[1]
+        second = first.replace("403", "409").replace("-> alg-request-validation", "-> alg-absent#rule-5")
+        header = ("## Матрица отказов\n| fault-id | этап | класс | вход | исход | основание | статус | кейс |\n"
+                  "|---|---|---|---|---|---|---|---|\n")
+        for label in ("[FLT-003](./log.md)", "**[FLT-003](./log.md)**", "[`FLT-003`](#log)",
+                      "[FLT-003](./log(1).md)", "FLT&#45;003"):
+            for row in (second, second.strip("|")):
+                with self.subTest(label=label, row=row):
+                    matrix = (header + first + "\n" + row.replace("FLT-003", label) + "\n").encode()
+                    before = {**BASE, TC: (CASE + STEP).encode(), CATALOG: matrix}
+                    after = {**before, ALG: AFTER[ALG]}
+                    errors = check_coverage(before, after, ROUTE)
+                    self.assertIn("one feasible fault row", " ".join(errors))
+
+    def test_duplicate_fault_without_outer_pipes_is_still_ambiguous(self):
+        first = BASE[CATALOG].decode().splitlines()[1]
+        second = first.replace("403", "409").replace("-> alg-request-validation", "-> alg-absent#rule-5")
+        header = ("## Матрица отказов\n| fault-id | этап | класс | вход | исход | основание | статус | кейс |\n"
+                  "|---|---|---|---|---|---|---|---|\n")
+        for left, right in (("", "|"), ("|", ""), ("", ""), ("|", "|")):
+            with self.subTest(left=left, right=right):
+                row = left + first.strip("|") + right
+                matrix = header + row + "\n"
+                after = {**AFTER, TC: (CASE + STEP).encode(), CATALOG: matrix.encode()}
+                self.assertEqual(check_coverage(BASE, after, ROUTE), [])
+            for duplicate in (left + second.strip("|") + right, "FLT-003", second.replace("FLT-003", "**FLT-003**")):
+                with self.subTest(duplicate=duplicate):
+                    after[CATALOG] = (header + first + "\n" + duplicate + "\n").encode()
+                    self.assertIn("one feasible fault row", " ".join(check_coverage(BASE, after, ROUTE)))
+
+    def test_multiple_step_faults_must_each_have_a_route_row(self):
+        extra = FAULT.replace("003", "004")
+        after = {**AFTER, TC: (CASE + STEP + f"   - Превышение лимита. -> {extra}\n").encode(),
+                 CATALOG: BASE[CATALOG] + BASE[CATALOG].splitlines(keepends=True)[1].replace(b"003", b"004")}
+        self.assertIn(extra, " ".join(check_coverage(BASE, after, ROUTE)))
+        second = f"{KEY} | {LINK} | Превышение лимита | {extra}\n"
+        self.assertEqual(check_coverage(BASE, after, ROUTE + second), [])
+
     def test_existing_case_and_fault_references_do_not_cover_new_header_check(self):
         self.assertEqual(coverage_keys(BASE, AFTER), [KEY])
         errors = "\n".join(check_coverage(BASE, AFTER, ""))
@@ -67,12 +201,143 @@ class CoverageTests(unittest.TestCase):
         self.assertFalse(check_step({TC: (CASE + STEP.replace("2.", "12.")).encode()}, LINK))
         for bad in (STEP + STEP, "```\n" + STEP + "```\n", "## Примечание\n" + STEP,
                     STEP.replace("page_size=150", "N/A"), STEP.replace("**Ожидаемый результат:**", ""),
+                    STEP.replace("<!-- step:invalid-page -->", "`<!-- step:invalid-page -->`"),
                     STEP.split("Обработчик")[0], STEP.replace("invalid-page", "invalid-page-2"),
                     STEP.replace("<!-- step:", "<!-- step:other --> <!-- step:")):
             with self.subTest(bad=bad):
                 self.assertTrue(check_step({TC: (CASE + bad).encode()}, LINK))
         for broken in (LINK.split("#")[0], FAULT, LINK.replace("validation", "other")):
             self.assertTrue(check_step({TC: (CASE + STEP).encode()}, broken))
+
+    def test_markdown_list_context_distinguishes_steps_from_code_at_the_same_indent(self):
+        heading = "## Шаги выполнения\n\n"
+        nested = "- Вариант отказа\n\n"
+        for prefix, padding in (("", "    "), ("", "\t"), (nested, "      ")):
+            with self.subTest(prefix=prefix, padding=padding):
+                text = heading + prefix + indent(STEP, padding)
+                self.assertEqual(resolvable_evidence(text), {})
+                self.assertIn("found 0", " ".join(check_step({TC: text.encode()}, LINK)))
+                self.assertIn(LINK, " ".join(check_coverage(BASE, {**AFTER, TC: text.encode()}, ROUTE)))
+        # A real nested step and a code sample can even have the same ID.
+        for prefix, padding in (("", "   "), (nested, "    ")):
+            with self.subTest(prefix=prefix, padding=padding):
+                text = heading + indent(STEP, "    ") + "\n" + prefix + indent(STEP, padding)
+                self.assertEqual(resolvable_evidence(text), {"invalid-page": [FAULT]})
+                self.assertEqual(check_coverage(BASE, {**AFTER, TC: text.encode()}, ROUTE), [])
+
+    def test_marker_must_be_an_inline_comment_on_the_action_line(self):
+        marker = "<!-- step:invalid-page -->"
+        for literal in (f'[ссылка](doc "{marker}")', f'<span title="{marker}">текст</span>',
+                        f"![{marker}](example.png)", f"`{marker}`", f"`{marker}\n   `",
+                        f"`{marker}\n   ` {marker}", "\\" + marker, "\n   " + marker):
+            with self.subTest(literal=literal):
+                text = CASE + STEP.replace(marker, literal)
+                self.assertIn("found 0", " ".join(check_step({TC: text.encode()}, LINK)))
+
+    def test_step_section_ends_at_any_top_level_h1_or_h2(self):
+        for heading in ("## Постусловия", "# Итог", "Постусловия\n---", "Итог\n===",
+                        "После\nвыполнения\n-----", "##"):
+            with self.subTest(heading=heading):
+                text = CASE + "\n" + heading + "\n\n" + STEP
+                self.assertEqual(resolvable_evidence(text), {})
+                self.assertIn("found 0", " ".join(check_step({TC: text.encode()}, LINK)))
+        for heading in ("Шаги выполнения\n-----", "## Шаги выполнения ###\n\n### Отказ"):
+            self.assertEqual(resolvable_evidence(heading + "\n\n" + STEP), {"invalid-page": [FAULT]})
+
+    def test_setext_in_a_norm_does_not_hide_changes_on_continuation_lines(self):
+        body = "## Критерии приёмки\nAC-03: Результат.\nРазмер 10.\n------\n"
+        self.assertEqual(coverage_keys({"fn-card.md": body.encode()},
+                                       {"fn-card.md": body.replace("10", "20").encode()}), ["fn-card#AC-03"])
+
+    def test_result_requires_text_beyond_structure_placeholders_and_links(self):
+        first = CASE + STEP.partition("   - Обработчик")[0]
+        for tail in (f'\n   [архив]: ./old.md "Отказ 403. -> {FAULT} в версии 4.1"',
+                     f'   [Архив](./old.md "Отказ 403. -> {FAULT} в версии 4.1")',
+                     f'   [Архив](./old.md) -> {FAULT}', f"   > DEFERRED -> {FAULT}",
+                     f"   > - **DEFERRED** -> {FAULT}", f"   > „успешно“ -> {FAULT}",
+                     f"   > > TODO -> {FAULT}", f"   > успешно -> [{FAULT}](./old.md)",
+                     f"\n   Постусловия\n   ---\n\n   Отказ 403. -> {FAULT}",
+                     f"   2. Устаревший пункт -> {FAULT}"):
+            with self.subTest(tail=tail):
+                data = {**AFTER, TC: (first + tail).encode()}
+                self.assertEqual(resolvable_evidence(first + tail), {})
+                self.assertTrue(check_step(data, LINK))
+                self.assertTrue(check_coverage(BASE, data, ROUTE))
+
+    def test_fault_address_must_be_visible_in_the_same_result(self):
+        first = CASE + STEP.partition("   - Обработчик")[0] + "   Отказ 403. "
+        for hidden in (f'\n\n   [архив]: ./old.md "-> {FAULT} в версии 4.1"',
+                       f'[архив](./old.md "-> {FAULT} в версии 4.1")',
+                       f'<span title="-> {FAULT} в версии 4.1">Архив</span>',
+                       f"\n\n   <div><pre><code>-> {FAULT} </code></pre></div>",
+                       f"<div><pre><code>-> {FAULT} </code></pre></div>",
+                       f'<span hidden>-> {FAULT} </span>', f'<span hidden="hidden"><em>-> {FAULT} </em></span>',
+                       f"<script>-> {FAULT} </script>", f"<style>-> {FAULT} </style>",
+                       f"`код\n   403` <!-- -> {FAULT} --> `ещё\n   код`"):
+            with self.subTest(hidden=hidden):
+                self.assertEqual(resolvable_evidence(first + hidden), {"invalid-page": []})
+                errors = check_coverage(BASE, {**AFTER, TC: (first + hidden).encode()}, ROUTE)
+                self.assertIn("missing fault reference", " ".join(errors))
+        for visible in (f"-> `{FAULT}`", f"-> **[{FAULT}](./row.md)**", f"\n   - Причина\n     - → {FAULT}",
+                        f"\n   > Отказ 403. -> {FAULT}", f"`код\n   403` -> {FAULT} `ещё\n   код`"):
+            with self.subTest(visible=visible):
+                self.assertEqual(resolvable_evidence(first + visible), {"invalid-page": [FAULT]})
+
+    def test_html_code_cannot_supply_a_marker_but_an_adjacent_comment_can(self):
+        marker = "<!-- step:invalid-page -->"
+        for code in (f"<code>{marker}</code>", f'<CODE class="id"><b>{marker}</b></CODE>',
+                     f"<code><code>Текст</code>{marker}</code>"):
+            with self.subTest(code=code):
+                self.assertEqual(resolvable_evidence(CASE + STEP.replace(marker, code)), {})
+                self.assertEqual(resolvable_evidence(CASE + STEP.replace(marker, code + " " + marker)),
+                                 {"invalid-page": [FAULT]})
+
+    def test_code_cannot_supply_a_missing_outcome_or_a_fault_link(self):
+        first, result = STEP.split("   - Обработчик")
+        code = "\n       Обработчик" + result
+        for neighbour in ("", "\nКомментарий вне шага.", "\n> Пример отказа. -> " + FAULT):
+            with self.subTest(neighbour=neighbour):
+                self.assertTrue(check_step({TC: (CASE + first + code + neighbour).encode()}, LINK))
+        actual = CASE + first + "   Отказ 403.\n" + code
+        self.assertEqual(resolvable_evidence(actual), {"invalid-page": []})
+        self.assertIn("missing fault reference", " ".join(check_coverage(BASE, {**AFTER, TC: actual.encode()}, ROUTE)))
+
+    def test_only_real_data_exemptions_and_observable_results_are_valid_steps(self):
+        test = CASE + STEP
+        valid = test.replace("page_size=150", "N/A — проверяются настройки по умолчанию")
+        self.assertFalse(check_step({TC: valid.encode()}, LINK))
+        for value in ("N/A — ...", "N/A — <причина>", "**TODO**"):
+            with self.subTest(data=value):
+                self.assertTrue(check_step({TC: test.replace("page_size=150", value).encode()}, LINK))
+        for outcome in ("...", "«…»", "`DEFERRED`", f"-> {KEY} /", f"-> {KEY} и", f"-> {KEY},", "**успешно**"):
+            with self.subTest(outcome=outcome):
+                data = {TC: test.replace("Обработчик вернул 403.", outcome).encode()}
+                self.assertIn("not an observable result", " ".join(check_step(data, LINK)))
+        broken = test.replace("Обработчик вернул 403.", "") + "3) Устаревший пункт.\n"
+        self.assertIn("not an observable result", " ".join(check_step({TC: broken.encode()}, LINK)))
+
+    def test_editorial_and_legacy_links_cannot_complete_unfinished_rules(self):
+        cases = {**AFTER, TC: (CASE + STEP).encode(), ALG: "## Правила\n7. OPEN\n9. Вернуть результат.\n".encode()}
+        for route in (ROUTE, f"## Покрытие норм\n| {KEY} | editorial | Поправлен падеж |\n"):
+            with self.subTest(route=route):
+                self.assertIn("incomplete clause: " + KEY, " ".join(check_coverage(BASE, cases, route)))
+        self.assertEqual(check_coverage(cases, cases, ""), [])
+
+    def test_indented_example_alone_does_not_make_an_unchanged_case_a_consumer(self):
+        case = ("## Шаги выполнения\n\n" + indent(STEP.replace(FAULT, KEY), "    ")).encode()
+        before = {ALG: BASE[ALG], TC: case}
+        after = {ALG: AFTER[ALG], TC: case}
+        route = f"## Покрытие норм\n| {KEY} | editorial | Исправлена опечатка. |\n"
+        self.assertEqual(check_coverage(before, after, route), [])
+
+    def test_fault_matrix_requires_an_observable_outcome_and_resolvable_source(self):
+        after = {**AFTER, TC: (CASE + STEP).encode()}
+        for part, replacement in (("отказ 403", "—"), ("отказ 403", "-> alg-request-validation"),
+                                  ("-> alg-request-validation", "-> alg-absent"), ("-> alg-request-validation", "—")):
+            with self.subTest(replacement=replacement):
+                matrix = BASE[CATALOG].decode().replace(part, replacement).encode()
+                errors = check_coverage(BASE, {**after, CATALOG: matrix}, ROUTE)
+                self.assertIn(FAULT, " ".join(errors))
 
     def test_scope_and_explicit_editorial_rationale(self):
         route = f"""## Покрытие норм
@@ -122,6 +387,13 @@ class CoverageTests(unittest.TestCase):
                 after = source.replace("отказ".encode(), "ошибка 403".encode())
                 self.assertEqual(coverage_keys({fn: source}, {fn: after}), ["fn-card#AC-01"])
 
+    def test_wrapped_paragraph_changes_count_but_unrelated_siblings_do_not(self):
+        fn = "01-requirements/02-functions/fn-card.md"
+        original = "## Критерии приёмки\n- AC-01: Сумма\nи остаток равны 10.\n- Примечание 20.\n"
+        baseline = {fn: original.encode()}
+        self.assertEqual(coverage_keys(baseline, {fn: original.replace("10", "50").encode()}), ["fn-card#AC-01"])
+        self.assertEqual(coverage_keys(baseline, {fn: original.replace("20", "25").encode()}), [])
+
     def test_compact_table_cells_do_not_hide_rule_deltas(self):
         rules = "01-requirements/04-rules/rules-business.md"
         baseline = b"|Rule|Status|\n|---|---|\n|R-INPUT-02|403|\n"
@@ -161,4 +433,4 @@ class CoverageTests(unittest.TestCase):
     def test_every_clause_requires_evidence_even_if_another_is_covered(self):
         after = {**AFTER, TC: (CASE + STEP).encode(), ALG: AFTER[ALG] + b"10. Another condition."}
         self.assertIn("#rule-10", check_coverage(BASE, after, ROUTE)[0])
-        self.assertFalse(check_coverage(BASE, after, ROUTE + f"| alg-request-validation#rule-10 | {LINK} | 403 |\n"))
+        self.assertFalse(check_coverage(BASE, after, ROUTE + f"| alg-request-validation#rule-10 | {LINK} | 403 | {FAULT} |\n"))
