@@ -238,6 +238,16 @@ class CaseMigrationTests(unittest.TestCase):
         self.assertIn("итоговая сумма 0. -> " + key, payload)
         self.assertEqual(payload.count("<!-- step:"), 2)
 
+    def test_migration_adds_evidence_to_the_result_before_a_link_definition(self):
+        source = self.original.decode()
+        key = "fn-calculate-quote#AC-02"
+        definition = f'   [архив]: ./old.md "Пример -> {key} в версии 4.1"'
+        text = source.replace("## Постусловия", definition + "\n\n## Постусловия")
+        ids = step_ids(text)
+        self.assertEqual(ids, step_ids(source))
+        payload = case_migration.marked_body(text, ids, {list(ids.values())[-1]: [key]})
+        self.assertIn("итоговая сумма 0. -> " + key + "\n\n" + definition, payload)
+
     def test_ambiguous_or_malformed_steps_block_the_batch_without_partial_writes(self):
         for old, replacement in (("Запросите расчёт предложения.", "Запросите. <!-- step:same -->"),
                                  ("1. **Действие:**", "1. Произвольный шаг"),

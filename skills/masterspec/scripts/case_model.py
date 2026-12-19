@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 import re
 
 from case_yaml import mapping
-from change_projection import header_text, h2_title
+from change_projection import header_text
 from evidence_markdown import Document
 from norm_coverage import (
     ARROW, EVIDENCE, SLUG, STEP_ID, TC_DIRS, Action, actions, bad_references, step_fields, substantive,
@@ -46,9 +46,9 @@ def sections(text: str | Document) -> dict[str, list[str]]:
     document = Document(text) if isinstance(text, str) else text
     groups = {"": []}
     title = ""
-    for i, line in enumerate(document.lines):
-        if i in document.headings and (heading := h2_title(line)):
-            title = heading
+    for i, line in enumerate(document.case_lines()):
+        if i in document.sections:
+            title = document.sections[i]
             if title in groups and title in {"Проверяет", "Классификация", "Шаги выполнения", "Поверхности",
                                               "Ограничения воздействия"}:
                 raise ValueError(f"duplicate section: {title}")
@@ -249,8 +249,8 @@ def parse_case(path: str, data: bytes) -> Case:
     try:
         text = data.decode("utf-8-sig")
         document = Document(text)
-        body = "\n".join(document.lines)
-        case.legacy = not any(h2_title(document.lines[i]) == "Классификация" for i in document.headings)
+        body = "\n".join(document.case_lines())
+        case.legacy = "Классификация" not in document.sections.values()
         groups = sections(document)
         meta = mapping(header_text(text))
     except ValueError as exc:
@@ -277,7 +277,7 @@ def parse_case(path: str, data: bytes) -> Case:
         case.labels = classification(groups["Классификация"], acceptance, case.errors)
     if "MIGRATE-TODO" in text:
         case.errors.append("unresolved MIGRATE-TODO")
-    if IMPLEMENTATION.search(body) or re.search(r"(?m)^[ \t]{0,3}(?:\x60{3}|~{3})", text):
+    if IMPLEMENTATION.search("\n".join(document.lines)) or re.search(r"(?m)^[ \t]{0,3}(?:\x60{3}|~{3})", text):
         case.errors.append("move environment instructions or implementation out of the case")
     content = "\n".join(line for title, lines in groups.items() if title != "Классификация" for line in lines)
     if acceptance and (DIAGNOSTIC.search(content) or FIXTURE.search(content) or LOWER_LAYER.search(content)

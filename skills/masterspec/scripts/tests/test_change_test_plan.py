@@ -657,9 +657,9 @@ class PlanWorkflowTests(unittest.TestCase):
         self.start_release()
         return alg, rule, original, remaining
 
-    def publish_page(self):
+    def publish_page(self, basis="fn-send, tc-int-page#limit"):
         c = self.c
-        c.start_review("fn-send, tc-int-page#limit")
+        c.start_review(basis)
         c.write_review()
         c.cli("record", "review")
         c.cli("record", "approve", "--basis", "Delivery confirmed")
@@ -675,14 +675,66 @@ class PlanWorkflowTests(unittest.TestCase):
         self.c.write(case, heading + "\n\n" + textwrap.indent(steps, "    "))
         return case, original
 
-    def test_external_step_in_indented_code_cannot_support_review(self):
+    def invalid_page_steps(self):
+        case = self.c.specs / "02-specifications/08-test-cases/tc-int-page.md"
+        original = case.read_text(encoding="utf-8")
+        fault = "-> tc-flt-page/FLT-003"
+        result = "Отказ 403. " + fault
+        marker = "<!-- step:limit -->"
+        example = f"<div><pre><code>{fault} </code></pre></div>"
+        definition = f'[архив]: ./old.md "{result} в версии 4.1"'
+        return case, {
+            "setext postconditions": original.replace("\n1.", "\n\nПостусловия\n-----------\n\n1."),
+            "reference definition": original.replace(" " + result, "\n\n   " + definition),
+            "link title": original.replace(fault, f'[Архив](./old.md "{fault} в версии 4.1")'),
+            "wrapped example": original.replace(" " + fault, "\n\n   " + example),
+            "inline example": original.replace(fault, example),
+            "comment between spans": original.replace(fault, f"`один\n   ` <!-- {fault} --> `два\n   `"),
+            "quoted placeholder": original.replace(" Отказ 403.", "\n   > DEFERRED"),
+            "marker in HTML code": original.replace(marker, f"<code>{marker}</code>"),
+        }
+
+    def assert_page_review_blocked(self, basis):
         c = self.c
-        self.prepare_page(code_example=True)
-        c.start_review("fn-send, tc-int-page#limit")
+        c.start_review(basis)
         c.write_review()
         for args in (("coverage", "--test-plan"), ("record", "review")):
             with self.subTest(args=args):
                 self.assertIn("tc-int-page#limit", str(c.cli(*args, ok=False)))
+
+    def assert_page_verification_blocked(self):
+        c = self.c
+        self.assertEqual(c.cli("status")["checks"]["test_plan"], "stale")
+        token = c.cli("begin", "verify")["report_inputs"]["verify"]
+        c.write_verification(token, "PASS", "Delivery evidence")
+        error = c.cli("record", "verify", "--verdict", "pass", ok=False)["error"]
+        self.assertIn("tc-int-page#limit", error)
+        c.cli("gate", "certify", ok=False)
+        c.cli("record", "certify", "--verdict", "pass", ok=False)
+
+    def test_invalid_external_step_blocks_coverage_and_review(self):
+        c = self.c
+        self.prepare_page()
+        case, variants = self.invalid_page_steps()
+        for kind, body in variants.items():
+            with self.subTest(kind=kind):
+                c.write(case, body)
+                self.assert_page_review_blocked("fn-send, tc-int-page#limit, tc-flt-page/FLT-003")
+
+    def test_invalid_external_step_after_sync_blocks_fresh_verification(self):
+        c = self.c
+        self.prepare_page()
+        self.publish_page("fn-send, tc-int-page#limit, tc-flt-page/FLT-003")
+        case, variants = self.invalid_page_steps()
+        for kind, body in variants.items():
+            with self.subTest(kind=kind):
+                c.write(case, body)
+                c.commit(kind)
+                self.assert_page_verification_blocked()
+
+    def test_external_step_in_indented_code_cannot_support_review(self):
+        self.prepare_page(code_example=True)
+        self.assert_page_review_blocked("fn-send, tc-int-page#limit")
 
     def test_external_step_indented_after_sync_blocks_fresh_verification_and_certification(self):
         c = self.c
@@ -690,12 +742,7 @@ class PlanWorkflowTests(unittest.TestCase):
         self.publish_page()
         case, original = self.indent_page_steps()
         c.commit("Turn the external case into an indented code example")
-        token = c.cli("begin", "verify")["report_inputs"]["verify"]
-        c.write_verification(token, "PASS", "Delivery evidence")
-        error = c.cli("record", "verify", "--verdict", "pass", ok=False)["error"]
-        self.assertIn("tc-int-page#limit", error)
-        c.cli("gate", "certify", ok=False)
-        c.cli("record", "certify", "--verdict", "pass", ok=False)
+        self.assert_page_verification_blocked()
         c.write(case, original)
         c.commit("Restore the live step")
         self.assertEqual(c.verified("pass")["next"], "certify")

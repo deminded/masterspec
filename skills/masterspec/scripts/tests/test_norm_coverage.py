@@ -234,6 +234,64 @@ class CoverageTests(unittest.TestCase):
                 text = CASE + STEP.replace(marker, literal)
                 self.assertIn("found 0", " ".join(check_step({TC: text.encode()}, LINK)))
 
+    def test_step_section_ends_at_any_top_level_h1_or_h2(self):
+        for heading in ("## Постусловия", "# Итог", "Постусловия\n---", "Итог\n===",
+                        "После\nвыполнения\n-----", "##"):
+            with self.subTest(heading=heading):
+                text = CASE + "\n" + heading + "\n\n" + STEP
+                self.assertEqual(resolvable_evidence(text), {})
+                self.assertIn("found 0", " ".join(check_step({TC: text.encode()}, LINK)))
+        for heading in ("Шаги выполнения\n-----", "## Шаги выполнения ###\n\n### Отказ"):
+            self.assertEqual(resolvable_evidence(heading + "\n\n" + STEP), {"invalid-page": [FAULT]})
+
+    def test_setext_in_a_norm_does_not_hide_changes_on_continuation_lines(self):
+        body = "## Критерии приёмки\nAC-03: Результат.\nРазмер 10.\n------\n"
+        self.assertEqual(coverage_keys({"fn-card.md": body.encode()},
+                                       {"fn-card.md": body.replace("10", "20").encode()}), ["fn-card#AC-03"])
+
+    def test_result_requires_text_beyond_structure_placeholders_and_links(self):
+        first = CASE + STEP.partition("   - Обработчик")[0]
+        for tail in (f'\n   [архив]: ./old.md "Отказ 403. -> {FAULT} в версии 4.1"',
+                     f'   [Архив](./old.md "Отказ 403. -> {FAULT} в версии 4.1")',
+                     f'   [Архив](./old.md) -> {FAULT}', f"   > DEFERRED -> {FAULT}",
+                     f"   > - **DEFERRED** -> {FAULT}", f"   > „успешно“ -> {FAULT}",
+                     f"   > > TODO -> {FAULT}", f"   > успешно -> [{FAULT}](./old.md)",
+                     f"\n   Постусловия\n   ---\n\n   Отказ 403. -> {FAULT}",
+                     f"   2. Устаревший пункт -> {FAULT}"):
+            with self.subTest(tail=tail):
+                data = {**AFTER, TC: (first + tail).encode()}
+                self.assertEqual(resolvable_evidence(first + tail), {})
+                self.assertTrue(check_step(data, LINK))
+                self.assertTrue(check_coverage(BASE, data, ROUTE))
+
+    def test_fault_address_must_be_visible_in_the_same_result(self):
+        first = CASE + STEP.partition("   - Обработчик")[0] + "   Отказ 403. "
+        for hidden in (f'\n\n   [архив]: ./old.md "-> {FAULT} в версии 4.1"',
+                       f'[архив](./old.md "-> {FAULT} в версии 4.1")',
+                       f'<span title="-> {FAULT} в версии 4.1">Архив</span>',
+                       f"\n\n   <div><pre><code>-> {FAULT} </code></pre></div>",
+                       f"<div><pre><code>-> {FAULT} </code></pre></div>",
+                       f'<span hidden>-> {FAULT} </span>', f'<span hidden="hidden"><em>-> {FAULT} </em></span>',
+                       f"<script>-> {FAULT} </script>", f"<style>-> {FAULT} </style>",
+                       f"`код\n   403` <!-- -> {FAULT} --> `ещё\n   код`"):
+            with self.subTest(hidden=hidden):
+                self.assertEqual(resolvable_evidence(first + hidden), {"invalid-page": []})
+                errors = check_coverage(BASE, {**AFTER, TC: (first + hidden).encode()}, ROUTE)
+                self.assertIn("missing fault reference", " ".join(errors))
+        for visible in (f"-> `{FAULT}`", f"-> **[{FAULT}](./row.md)**", f"\n   - Причина\n     - → {FAULT}",
+                        f"\n   > Отказ 403. -> {FAULT}", f"`код\n   403` -> {FAULT} `ещё\n   код`"):
+            with self.subTest(visible=visible):
+                self.assertEqual(resolvable_evidence(first + visible), {"invalid-page": [FAULT]})
+
+    def test_html_code_cannot_supply_a_marker_but_an_adjacent_comment_can(self):
+        marker = "<!-- step:invalid-page -->"
+        for code in (f"<code>{marker}</code>", f'<CODE class="id"><b>{marker}</b></CODE>',
+                     f"<code><code>Текст</code>{marker}</code>"):
+            with self.subTest(code=code):
+                self.assertEqual(resolvable_evidence(CASE + STEP.replace(marker, code)), {})
+                self.assertEqual(resolvable_evidence(CASE + STEP.replace(marker, code + " " + marker)),
+                                 {"invalid-page": [FAULT]})
+
     def test_code_cannot_supply_a_missing_outcome_or_a_fault_link(self):
         first, result = STEP.split("   - Обработчик")
         code = "\n       Обработчик" + result

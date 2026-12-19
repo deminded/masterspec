@@ -12,7 +12,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 from case_catalog import catalogue, main, markdown
 from case_index import CaseIndex, check_changes, operations, read_snapshot
-from case_model import mapping, parse_case
+from case_model import mapping, parse_case, sections
 from norm_coverage import TC_DIRS, check_coverage, check_step, coverage_keys
 sys.path.pop(0)
 
@@ -72,6 +72,31 @@ class CaseCatalogTests(unittest.TestCase):
         self.assertIn(KEY, report["inventory"]["without_acceptance"])
         self.assertNotIn(KEY, report["inventory"]["without_step"])
         self.assertIn("нет приёмочного шага", markdown(report))
+
+    def test_inventory_and_step_resolution_share_setext_boundaries(self):
+        source = self.data[CHECKSUM].decode()
+        for header in ("Постусловия\n---", "Итог\n===", "После\nвыполнения\n---"):
+            with self.subTest(header=header):
+                text = source.replace("## Шаги выполнения", "## Шаги выполнения\n\n" + header + "\n")
+                self.assertFalse(sections(text)["Шаги выполнения"])
+                self.assertFalse(parse_case(CHECKSUM, text.encode()).steps)
+                self.assertTrue(check_step({CHECKSUM: text.encode()}, "tc-acc-checksum#equal"))
+        setext = source.replace("## Шаги выполнения", "Шаги выполнения\n---")
+        self.assertEqual(parse_case(CHECKSUM, setext.encode()).steps, {"equal": ["fn-calculate-checksum#AC-01"]})
+        with self.assertRaisesRegex(ValueError, "duplicate section"):
+            sections(source + "\nШаги выполнения\n---\n")
+
+    def test_unrelated_hidden_faults_do_not_change_case_sources_or_bindings(self):
+        original = self.data[FAULT].decode()
+        case = parse_case(FAULT, original.encode())
+        extra = "-> tc-flt-other/FLT-999 в версии 4.1"
+        for tail in (f' [архив](./old.md "{extra}")', f'\n\n   [архив]: ./old.md "{extra}"',
+                     f"\n\n   <div><pre><code>{extra}</code></pre></div>"):
+            with self.subTest(tail=tail):
+                edited = parse_case(FAULT, (original.rstrip() + tail).encode())
+                self.assertEqual(edited.sources, case.sources)
+                self.assertEqual(edited.steps, case.steps)
+                self.assertFalse(edited.errors)
 
     def test_acceptance_excludes_mechanics_but_allows_a_participant_audit(self):
         for phrase in ("-> scn-send-notification", "api-notification-channel", "Заглушку канала",

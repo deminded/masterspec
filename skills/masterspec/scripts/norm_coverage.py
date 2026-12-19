@@ -29,7 +29,7 @@ FAULT_SOURCE = re.compile(rf"{ARROW}((?:scn|alg|api)-{SLUG}(?:[#/][a-zA-Z0-9][a-
 EVIDENCE = re.compile(rf"{ARROW}({CLAUSE}|{FAULT}){END}")
 REFERENCE = re.compile(rf"{ARROW}([^\s|]+)")
 BDD = re.compile(r"^[-+*]\s+(?:Дано|Когда|Тогда|Если|И|Given|When|Then|And)\b\s*:?\s*", re.I)
-DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»“”\"'~"
+DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
 GENERIC_RESULT = re.compile(r"(?:(?:всё|все|система) )?(?:(?:работает|обработано) )?"
                             r"(?:успешно|корректно|как ожидается|как ожидалось|корректный результат)", re.I)
 TC_DIRS = ("01-requirements/08-test-cases/", "02-specifications/08-test-cases/")
@@ -221,10 +221,16 @@ def _test_case(after: Snapshot, slug: str) -> str:
     return after[path].decode("utf-8-sig")
 
 
+class StepBlock(NamedTuple):
+    text: str
+    prose: str
+
+
 class Action(NamedTuple):
     line: int
     anchors: list[str]
-    block: str
+    block: StepBlock
+    source: str  # Original layout for migration IDs and insertion offsets only.
 
 
 def _action_end(document: Document, start: int) -> int:
@@ -239,20 +245,18 @@ def _action_end(document: Document, start: int) -> int:
                and re.match(re.escape(field[1]) + r"[-+*]\s+", lines[end])):
             end = document.list_items[end]
     return next((i for i in range(start + 1, end)
-                 if re.match(r"^\s*(?:\d+[.)]|#{1,6})\s+", lines[i])), end)
+                 if i in document.nested_headings or re.match(r"^\s*\d+[.)]\s+", lines[i])), end)
 
 
 def actions(text: str | Document, *, strict: bool = False):
     """Resolve real list items. Inventory and migration also flag malformed neighbours."""
     document = Document(text) if isinstance(text, str) else text
     lines = document.lines
-    in_steps = False
     for index, line in enumerate(lines):
-        if index in document.headings and re.match(r"^ {0,3}#{1,2}(?:\s|$)", line):
-            in_steps = h2_title(line) == "Шаги выполнения"
-        if not in_steps or not re.match(r"^\s*\d+[.)]\s+", line):
+        if index not in document.step_lines or not re.match(r"^\s*\d+[.)]\s+", line):
             continue
-        if index not in document.list_items or not re.match(r"^\s*\d+\.\s+\*\*Действие:\*\*", line):
+        prefix = re.match(r"^\s*\d+\.\s+(?=\*\*Действие:\*\*)", line)
+        if index not in document.list_items or index not in document.paragraphs or not prefix:
             if strict:
                 raise ValueError("unrecognized numbered step, review Шаги выполнения")
             continue
@@ -262,10 +266,21 @@ def actions(text: str | Document, *, strict: bool = False):
                 anchors.append(match[1])
             elif strict and re.match(r"<!--\s*step\s*:", comment, re.I):
                 raise ValueError(f"malformed step marker on line {index + 1}")
-        yield Action(index, anchors, "\n".join(lines[index:_action_end(document, index)]))
+        # A list item's line range also includes invisible definitions, raw
+        # HTML and examples. Only its paragraphs can supply fields or links.
+        end = _action_end(document, index)
+        paragraphs = [document.paragraphs[i] for i in range(index, end) if i in document.paragraphs]
+        block = StepBlock(prefix[0] + "\n".join(p.text for p in paragraphs),
+                          prefix[0] + "\n".join(p.prose for p in paragraphs))
+        # A misindented numbered neighbour can be a lazy continuation in
+        # CommonMark. It must not finish the preceding step's paragraph.
+        if paragraphs[-1].end > end and (cut := re.search(r"\n[ \t]*\d+[.)]\s+", block.text)):
+            block = StepBlock(block.text[:cut.start()], block.prose[:cut.start()])
+        yield Action(index, anchors, block, "\n".join(lines[index:min(end, paragraphs[-1].end)]))
 
 
-def step_fields(block: str) -> tuple[str, str, str]:
+def step_fields(step: StepBlock) -> tuple[str, str, str]:
+    block = step.text
     if any(block.count(f"**{label}:**") != 1 for label in ("Действие", "Тестовые данные", "Ожидаемый результат")):
         raise ValueError("step needs an action, test data and an expected result exactly once")
     fields = re.fullmatch(r"\s*\d+\.\s+\*\*Действие:\*\*(.*?)\n[ \t]*"
@@ -278,10 +293,15 @@ def step_fields(block: str) -> tuple[str, str, str]:
     # Even an unclassified legacy case can carry a fault in its setup.
     # Only an explicit result reference is evidence for that fault.
     faults = set(re.findall(rf"(?<![\w-])({FAULT}){END}", block))
-    misplaced = faults.difference(EVIDENCE.findall(fields[3]))
+    references = list(EVIDENCE.finditer(fields[3]))
+    misplaced = faults.difference(match[1] for match in references)
     if misplaced:
         raise ValueError(f"{sorted(misplaced)}: missing fault reference on the linked step result")
-    if not substantive(fields[3], outcome=True):
+    # Mask the whole reference, including its arrow when the ID is linked.
+    observation = list(step.prose[fields.start(3):])
+    for match in references:
+        observation[match.start():match.end()] = " " * len(match[0])
+    if not substantive("".join(observation), outcome=True):
         raise ValueError("missing, generic or reference-only text is not an observable result")
     return fields[1].strip(), fields[2].strip(), fields[3].strip()
 
@@ -608,7 +628,7 @@ def check_coverage(baseline: Snapshot, after: Snapshot, route_text: str) -> list
             if (case in named or not case.startswith(("tc-acc-", "tc-int-", "tc-flt-"))
                     or not any(slug.encode() in data for slug in sources)):
                 continue
-            text = "\n".join(Document(data.decode("utf-8-sig")).lines)
+            text = "\n".join(Document(data.decode("utf-8-sig")).case_lines())
             touched = sources.intersection(re.findall(rf"{ARROW}({SLUG})(?![\w-])", text))
             if touched:
                 errors.append(f"{case}: missing Scope-fence verdict for {sorted(touched)}")

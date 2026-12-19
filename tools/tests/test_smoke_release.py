@@ -70,6 +70,10 @@ class ReleaseSmokeTests(unittest.TestCase):
             steps = tc.read_text(encoding="utf-8").split("## Шаги выполнения\n", 1)[1]
             for path, old, new, issue in (
                 (tc, steps, "\n" + textwrap.indent(steps, "    "), "Expected exactly one published step #zero"),
+                (tc, "## Шаги выполнения\n", "## Шаги выполнения\n\nПостусловия\n-----------\n\n",
+                 "Expected exactly one published step #zero"),
+                (tc, "2. **Действие:**", "Постусловия\n===========\n\n2. **Действие:**",
+                 "Expected exactly one published step #nonnegative"),
                 (tc, "Отображаются 0 и 2", "Отображаются 0 и 99", "R1"),
                 (tc, "Баланс 0 и 2", "Баланс 0 и 7", "R1"),
                 (tc, smoke.NEW_EXPECTED, smoke.OLD_EXPECTED, "B1"),

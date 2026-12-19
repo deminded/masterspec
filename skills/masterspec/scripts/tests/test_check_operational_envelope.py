@@ -434,6 +434,24 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
         )
         return CHECKER.parse_test_cases([path])[1]
 
+    def test_legacy_step_metrics_use_only_visible_case_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tc-acc-demo.md"
+            self.assertFalse(self._test_case_errors(directory, "Подача заявки"))
+            text = path.read_text(encoding="utf-8")
+            hidden = '\n\n   [архив]: ./old.md "Пример -> fn-other/OE-EVIDENCE в версии 4.1"'
+            path.write_text(text.rstrip() + hidden, encoding="utf-8")
+            cases, errors = CHECKER.parse_test_cases([path])
+            self.assertFalse(errors)
+            self.assertFalse(cases[0].oe_refs)
+            self.assertFalse(cases[0].function_refs)
+            for body in (text.replace("\n1.", "\n\nПостусловия\n---\n\n1."),
+                         text.replace(" показан заданный статус.", hidden),
+                         text.replace(" показан заданный статус.", "\n   > DEFERRED")):
+                with self.subTest(body=body):
+                    path.write_text(body, encoding="utf-8")
+                    self.assertTrue(CHECKER.parse_test_cases([path])[1])
+
     def test_explicit_absence_of_failure_does_not_require_error_oracles(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             for title in (

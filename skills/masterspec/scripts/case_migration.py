@@ -32,7 +32,7 @@ def step_ids(text: str) -> dict[int, str]:
         used.add(item.anchors[0])
     for item in items:
         if item.line not in ids:
-            body = re.sub(r"^\s*\d+\.\s*", "", item.block).strip()
+            body = re.sub(r"^\s*\d+\.\s*", "", item.source).strip()
             base = "s-" + sha256(body.encode()).hexdigest()[:10]
             marker = base
             serial = 1
@@ -59,7 +59,7 @@ def marked_body(text: str, ids: dict, evidence: dict) -> str:
                 f"{marker}: expected unique clause or FLT keys")
         additions = [key for key in keys if key not in EVIDENCE.findall(step_fields(action.block)[2])]
         if additions:
-            visible = action.block.splitlines()
+            visible = action.source.splitlines()
             offset = max(i for i, line in enumerate(visible) if line.strip())
             last = action.line + offset
             require(visible[offset] == lines[last], f"{marker}: add evidence next to markup manually")
