@@ -134,22 +134,32 @@ def clauses(slug: str, data: bytes, *, reject_duplicates: bool = False) -> dict[
 
 
 def _ac_location_only(tail: str) -> bool:
-    """A document title, revision or date can follow the location without a word limit."""
-    if re.fullmatch(r"выше|ниже|здесь|там же", tail.strip(DECORATION), re.I):
+    """Distinguish a citation from a predicate about the link at that location."""
+    # Neither a title nor an aside about the document describes the link.
+    # Keep the surrounding text, including any predicate after nested asides.
+    pairs = {"(": ")", "«": "»", "„": "“", "“": "”", '"': '"'}
+    closing, prose = [], []
+    for char in tail:
+        if closing and char == closing[-1]:
+            closing.pop()
+        elif char in pairs:
+            if not closing:
+                prose.append(" ")
+            closing.append(pairs[char])
+        elif not closing:
+            prose.append(char)
+    main = "".join(prose).strip(DECORATION)
+    if not main or re.fullmatch(r"выше|ниже|здесь|там же", main, re.I):
         return True
-    if not re.match(r"(?:в|из|на|по)\s+(?:[\w-]+(?:[ое]м|[ое]й|[ыи]х|[ое]го)\s+)*"
-                    r"(?:протокол|документ|описани|раздел|журнал|карточк|отч[её]т|страниц"
-                    r"|приложени|реестр|спецификаци)\w*\b",
-                    tail.lstrip(DECORATION), re.I):
+    # "в п. 3 протокола" and "в протоколе" locate the same reference.
+    # Match the preposition independently of the document name and numbering.
+    if not re.match(r"(?:в|во|из|на|по|от)\b|§|пп?\.|(?:под)?пункт\w*\b", main, re.I):
         return False
-    # In "Ссылка на AC-03 в карточке открывает …" the location precedes
-    # the effect. Look for common present-tense predicates and link states
-    # outside the title, never infer an effect from the number of words.
-    outside_title = re.sub(r'«[^»]*»|“[^”]*”|"[^"]*"', "", tail)
+    # A location may precede the effect, e.g. "в карточке переводит …".
     return not re.search(
-        r"\b(?:[а-яё]+[аяуе][еёю]т(?:ся)?|приводит|переходит|содержит|выводит"
+        r"\b(?:[а-яё]+[аяуе][еёю]т(?:ся)?|[а-яё]*(?:вод|ход|держ)ит"
         r"|(?:должн[аы]|может)\s+(?:не\s+)?[а-яё]+ть(?:ся)?"
-        r"|вед[еёу]т|(?:не)?(?:доступн|активн|видн|скрыт)[аы])\b", outside_title, re.I)
+        r"|вед[еёу]т|[а-яё]{3,}[лжчшщ][её]н[аы]|(?:не)?(?:доступн|активн|видн|скрыт)[аы])\b", main, re.I)
 
 
 def definition_error(key: str, statement: str) -> str | None:

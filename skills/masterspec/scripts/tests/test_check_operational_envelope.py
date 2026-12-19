@@ -328,6 +328,35 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                     for facet in ("OE-SOURCES", "OE-SECURITY"):
                         self.assertIn(f"{facet} unresolved AC AC-03", out.getvalue())
 
+    def test_numbered_locations_and_asides_do_not_describe_the_link_itself(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "factory"
+            shutil.copytree(self.EXAMPLE, root)
+            path = root / self.FUNCTION
+            text = path.read_text(encoding="utf-8")
+            actual = next(line for line in text.splitlines() if line.startswith("- AC-03:"))
+            for prefix in ("### AC-03\n", "- AC-03:\n  - "):
+                for tail, accepted in (
+                    ("в пункте 3 протокола встречи от 12 мая.", False),
+                    ("в п. 3 протокола встречи от 12 мая.", False),
+                    ("в § 3.2 приложения к протоколу № 5.", False),
+                    ("в протоколе встречи от 12 мая (копия доступна в архиве).", False),
+                    ("в протоколе встречи (копия (PDF) доступна в архиве).", False),
+                    ("в документе „Как ссылка открывает карточку“ от 12 мая.", False),
+                    ("в п. 3 отчёта «Ссылка выделена синим» (копия в архиве).", False),
+                    ("переводит пользователя на страницу оплаты.", True),
+                    ("в карточке клиента переводит пользователя на страницу оплаты.", True),
+                    ("в карточке клиента ведёт на страницу оплаты.", True),
+                    ("в карточке клиента выделена синим.", True),
+                    ("в п. 3 протокола (копия в архиве) открывает карточку.", True),
+                ):
+                    with self.subTest(prefix=prefix, tail=tail), redirect_stdout(io.StringIO()) as out:
+                        body = prefix + "Ссылка на AC-03 " + tail
+                        path.write_text(text.replace(actual, body), encoding="utf-8")
+                        self.assertEqual(CHECKER.run(root, "req"), 0 if accepted else 1, out.getvalue())
+                        for facet in ("OE-SOURCES", "OE-SECURITY"):
+                            self.assertEqual(f"{facet} unresolved AC AC-03" in out.getvalue(), not accepted)
+
     def test_acceptance_link_behavior_is_distinct_from_a_list_of_pointers(self) -> None:
         original = (self.EXAMPLE / self.FUNCTION).read_text(encoding="utf-8")
         actual = next(line for line in original.splitlines() if line.startswith("- AC-03:"))
