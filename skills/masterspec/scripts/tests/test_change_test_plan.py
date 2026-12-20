@@ -268,9 +268,9 @@ class PlanDocumentTests(unittest.TestCase):
 
     def test_a_removed_route_is_checked_against_the_owners_own_publication(self):
         key = "alg-page#rule-9"
-        before = {"alg-page.md": "## Правила\n9. Вернуть ответ.\n".encode()}
         removed = {"alg-page.md": "## Правила\n7. Выдать страницу.\n".encode()}
-        kept = {"alg-page.md": "## Правила\n9. Вернуть ответ и время.\n".encode()}
+        before = {"alg-page.md": removed["alg-page.md"] + "9. Вернуть ответ.\n".encode()}
+        kept = {"alg-page.md": removed["alg-page.md"] + "9. Вернуть ответ и время.\n".encode()}
         route = f"## Покрытие норм\n| {key} | removed | Снято по решению владельца. |\n"
         checks = plan.parse(fixtures.PLAN.replace("fn-send", key))
         for published in (before, kept):
@@ -279,6 +279,9 @@ class PlanDocumentTests(unittest.TestCase):
                     errors = plan.reference_errors(checks, "", before, final, route, published=published)
                     self.assertIn("removed", " ".join(errors))
         self.assertFalse(plan.reference_errors(checks, "", before, kept, route, published=removed))
+        also_changed = {"alg-page.md": removed["alg-page.md"].replace(b"7.", b"8.")}
+        errors = plan.reference_errors(checks, "", before, kept, route, published=also_changed)
+        self.assertIn("alg-page#rule-8", " ".join(errors))
 
     def test_removal_with_a_post_removal_step_uses_opposite_sides_of_the_delta(self):
         key, link = "alg-temperature#rule-9", "tc-int-card#zero"
@@ -1103,6 +1106,26 @@ status: draft
         self.assertIn(rule, state["reason"])
         c.cli("gate", "certify", ok=False)
         self.assertEqual(c.verified("fail")["next"], "verify")
+
+    def test_publication_recovers_an_unrouted_setext_norm_even_with_a_bare_owner_plan(self):
+        c = self.c
+        path, key = "01-requirements/03-nfr/nfr-window.md", "nfr-window#NFR-PERF-01"
+        original = ("---\ntype: nfr\nslug: nfr-window\nfactory: demo\nstatus: draft\n---\n"
+                    "## Сроки\n\nNFR-PERF-01: Не дольше 5 секунд.\n---\n").encode()
+        published = original.replace(b"5", b"8")
+        (c.specs / path).parent.mkdir(parents=True, exist_ok=True)
+        (c.specs / path).write_bytes(original)
+        receipt = {"baseline_sha": c.commit("Original deadline"), "before": {path: flow.digest(original)},
+                   "targets": {path: flow.digest(published)}}
+        (c.specs / path).write_bytes(published)
+        engine = flow.Workflow(c.root, "send")
+        engine.route_text = ""
+        before, own = engine.publication_delta({"send": receipt})
+        checks = plan.parse(fixtures.PLAN.replace("fn-send", "nfr-window"))
+        errors = plan.reference_errors(checks, "", before, {path: published}, "", published=own)
+        self.assertIn(key, " ".join(errors))
+        # A following package's edit cannot be attributed to this package.
+        self.assertFalse(plan.reference_errors(checks, "", before, {path: published}, "", published=before))
 
     def test_retirement_on_a_shared_owner_belongs_only_to_the_package_that_removed_the_rule(self):
         c = self.c

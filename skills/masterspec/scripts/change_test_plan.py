@@ -166,13 +166,21 @@ def reference_errors(checks, change, before, after, route, *, published=None):
     # In a release, only this package's own publication can justify a
     # retirement. Live references always resolve in the final tree.
     own_after = after if published is None else published
-    changes = clause_changes(before, own_after)
+    publication_errors = []
+    changes = clause_changes(before, own_after, publication_errors if published is not None else None)
     mappings = list(rows(route, "Покрытие норм"))
     removed = {row[0] for row in mappings if changes.get(row[0]) == "removed"}
     deleted = {p.rsplit("/", 1)[-1][:-3] for p in before.keys() - own_after.keys() if p.endswith(".md")}
     # Older changes have free-form §8 checklists. Only explicitly labelled
     # acceptance outcomes can be compared mechanically, not housekeeping items.
     has_criteria, named, errors = acceptance_criteria(change)
+    if published is not None:
+        # An older parser may have accepted a bare owner while missing a
+        # changed clause. Only this package's snapshot can create obligations.
+        mapped = {row[0] for row in mappings if len(row) in (3, 4) and substantive(row[2])}
+        errors.extend(publication_errors)
+        errors.extend(f"{key}: missing published clause in route-run / Покрытие норм"
+                      for key in sorted(changes.keys() - mapped))
     for row in mappings:
         if len(row) >= 2 and row[1] == "removed" and row[0] not in removed:
             errors.append(f"{row[0]}: expected removed in this package, found {changes.get(row[0], 'unchanged')}")

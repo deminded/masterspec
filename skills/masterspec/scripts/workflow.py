@@ -26,7 +26,7 @@ SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 from change_projection import SCOPE as scope, checked_review_plan, declared_review_sidecar
-from norm_coverage import rows as coverage_rows, step_dependencies
+from norm_coverage import NORM_PREFIXES, step_dependencies
 from route_run import inspect_route
 import change_test_plan
 import evidence_review
@@ -1007,15 +1007,17 @@ class Workflow:
         return inputs
 
     def publication_delta(self, receipts):
-        """Recover this package's retirements and case edits, even after later publications."""
+        """Recover this package's own norms, retirements and cases, including omitted mappings."""
         sync = receipts[self.name]
-        routed = {row[0].partition("#")[0] for row in coverage_rows(self.route_text, "Покрытие норм")}
         before, published = {}, {}
+        prefix = None
 
         def baseline(receipt, path):
+            nonlocal prefix
             sha = receipt["baseline_sha"]
             ensure(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha), "Invalid sync baseline revision")
-            prefix = os.fsdecode(git_output(self.root, "rev-parse", "--show-prefix")).rstrip("\r\n")
+            if prefix is None:
+                prefix = os.fsdecode(git_output(self.root, "rev-parse", "--show-prefix")).rstrip("\r\n")
             spec = f"{sha}:{prefix}openspec/specs/{path}"
             expected = receipt["before"][path]
             data = git_output(self.root, "cat-file", "--filters", spec)
@@ -1034,8 +1036,10 @@ class Workflow:
         for path, target in sync["targets"].items():
             if not path.endswith(".md"):
                 continue
-            is_case = Path(path).name.startswith(("tc-acc-", "tc-int-"))
-            if not is_case and (not sync["before"][path] or target is not None and Path(path).stem not in routed):
+            # A previous reader could miss an entire owner. Start from the
+            # sync journal, never from the route that we are about to check.
+            tracked = Path(path).name.startswith(("tc-acc-", "tc-int-", *NORM_PREFIXES))
+            if not tracked and (not sync["before"][path] or target is not None):
                 continue
             if sync["before"][path]:
                 before[path] = baseline(sync, path)
