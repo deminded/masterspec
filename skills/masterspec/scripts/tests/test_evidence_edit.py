@@ -144,6 +144,8 @@ class DraftTests(unittest.TestCase):
 
     def test_new_norms_and_dependent_observations_need_no_handwritten_profile(self):
         norm = self.add_shell(NFR, "nfr-other", "nfr", "## НФТ", "## SLA / SLO\n")
+        title = "# НФТ: регистрация отказа"
+        self.c.write(norm, norm.read_text(encoding="utf-8").replace("# Срок регистрации причины отказа", title))
         self.assertTrue(editor.read(self.root, "send", "nfr-other")["can_initialize"])
         other = "nfr-other#NFR-AUDIT-02"
         first = self.req("initialize", "nfr-other", norms=[dict(id="NFR-AUDIT-02", deadline_s=3),
@@ -151,6 +153,7 @@ class DraftTests(unittest.TestCase):
         result = self.submit(first)
         self.assertEqual(result["clauses"], {other: "added", "nfr-other#NFR-SYNC-03": "added"})
         self.assertEqual(result["after"][other], dict(deadline_s=3))
+        self.assertEqual(norm.read_text(encoding="utf-8").count(title), 1)
         self.assertTrue(norm.read_text(encoding="utf-8").endswith(
             "## НФТ NFR-AUDIT-02\n\ndeadline_s: 3\n\n## НФТ NFR-SYNC-03\n\ndeadline_s: 8\n"))
         self.assertTrue(editor.edit(self.root, "send", first, result["fingerprint"])["replay"])

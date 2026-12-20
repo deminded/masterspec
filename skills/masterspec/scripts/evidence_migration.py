@@ -69,7 +69,7 @@ def norm_sections(doc, slug, norms):
     # A sibling H2 would silently detach a rule from the section that
     # qualified it. Check the physical body, not just the recognized nodes.
     # Never infer whether a free-form heading is a condition.
-    allowed = {f"# {slug}", "# NFR", "# Нефункциональные требования"}
+    allowed = {f"# {slug}", "# НФТ", "# NFR", "# Нефункциональные требования"}
     title = False
     items = set(positions)
     for i in range(body_start(raw), len(raw)):

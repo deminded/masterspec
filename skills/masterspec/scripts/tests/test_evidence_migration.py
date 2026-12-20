@@ -65,7 +65,7 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(decode("nfr-demo", changes[NFR]).values,
                          {LIMIT: {"deadline_s": 5}, "nfr-demo#NFR-LAG-01": {"deadline_s": 8}})
         self.assertFalse(changes[NFR].endswith(b"\n"))
-        for title in ("# Нефункциональные требования", "# NFR", "# nfr-demo"):
+        for title in ("# Нефункциональные требования", "# НФТ", "# NFR", "# nfr-demo"):
             with self.subTest(title=title):
                 src = (header + title + "\n\n" + first).replace("\n", "\r\n").encode("utf-8-sig")
                 rows, changes = inventory({**data, NFR: src}, ["nfr-demo"])
@@ -83,7 +83,7 @@ class ConversionTests(unittest.TestCase):
         header = data[NFR].decode().split("# Срок")[0].replace("evidence: md-v1", "")
         first = "- NFR-AUDIT-01: deadline_s: 5\n"
         other = "- NFR-LAG-01: deadline_s: 8\n"
-        for extra in ("## Только для повторного запроса", "### Retries", "# Только для А",
+        for extra in ("## Только для повторного запроса", "### Retries", "# Только для А", "# НФТ: при отказе",
                       "Другие клиенты\n---", "# NFR\n\n# NFR", "Условие.", "<!-- retry -->",
                       "## НФТ", "> Условие", "## A\n\n### B", "<h2>On retry</h2>"):
             for body in (extra + "\n\n" + first, first + "\n" + extra + "\n",
