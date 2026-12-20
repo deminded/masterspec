@@ -7,7 +7,7 @@ from graphlib import CycleError, TopologicalSorter
 import re
 
 from case_yaml import mapping
-from change_projection import header_text, require
+from change_projection import body_start, header_text, require
 from evidence_markdown import Document, parser
 
 
@@ -177,7 +177,14 @@ def _blocks(document: Document, title: str, pattern: str, *, old_spacing=False):
     # Ordinary explanatory prose and links outside the blocks carry no evidence.
     marker = (r"(?:Действие:|Данные:|- [a-z0-9-]+(?: \(зависит от [^)]+\))?: .* -> )"
               if title == "Шаг" else r"deadline_s:")
+    first = next((i for i in range(body_start(lines), len(lines)) if lines[i].strip()), None)
     for i, line in enumerate(lines):
+        # tpl-nfr.md uses a document H1 distinct from an addressed H2.
+        # Do not exempt a misplaced rule ID, a field, or a later heading.
+        if (title == "НФТ" and i == first and document.headings.get(i) == 1
+                and re.fullmatch(r"# НФТ(?:: \S.*)?", line)
+                and not re.search(r"NFR-|deadline_s\s*:", line, re.I)):
+            continue
         if i not in owned and re.match(rf"^[ \t>]*(?:#{{1,6}}\s+(?i:{title})\b|{marker})", line):
             raise ValueError(f"md-v1 line {i + 1}: orphaned {title} field or heading. Use ## {title} <id>")
     require(seen, f"md-v1: missing top-level ## {title} <id>")

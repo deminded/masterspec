@@ -51,6 +51,18 @@ def updated(text):
 
 
 class ProfileTest(unittest.TestCase):
+    def test_nfr_template_title_is_not_an_orphaned_deadline(self):
+        text = DATA[NFR].decode("utf-8-sig")
+        old = "# Срок регистрации причины отказа"
+        self.assertIn(old, text)
+        for label in ("# НФТ", "# НФТ: регистрация отказа"):
+            with self.subTest(label=label):
+                self.assertEqual(clauses("nfr-demo", text.replace(old, label).encode()), {LIMIT: "deadline_s: 5"})
+        for label in ("# НФТ NFR-X", "# НФТ: NFR-X", "# НФТ: deadline_s: 9", "# Другое\n# НФТ: срок",
+                      "# НФТ: срок\n\ndeadline_s: 9", "### НФТ: срок"):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "line"):
+                deadlines(Document(text.replace(old, label)))
+
     def test_exact_rendering_is_checked_for_every_deadline_and_step(self):
         with patch("evidence_profile.render_deadline", return_value="deadline_s: 8"):
             with self.assertRaisesRegex(ValueError, "line 14: noncanonical"):
