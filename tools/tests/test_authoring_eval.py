@@ -9,10 +9,56 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parents[1] / "evals/evidence"
 sys.path.insert(0, str(HERE))
 import authoring as ev
+import blind_study as study
 sys.path.pop(0)
 
 
 class AuthoringEvalTests(unittest.TestCase):
+    def test_isolated_packets_are_balanced_and_cannot_hide_a_changed_prompt(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "study"
+            study.export(root)
+            scheduled = list(study.schedule())
+            self.assertEqual(len(scheduled), 48)
+            with self.assertRaisesRegex(ValueError, "completed attempts"):
+                study.collect(root)
+            for r in range(1, 4):
+                group = [(arm, key) for n, _, arm, key in scheduled if n == r]
+                self.assertEqual(sum(a == "command" for a, _ in group[:8]), 4)
+                self.assertEqual([k for _, k in group[:8]], [k for _, k in group[8:]])
+                self.assertEqual(set(group), {(arm, t.key) for arm in ev.ARMS for t in ev.tasks()})
+            for r, number, arm, key in scheduled:
+                folder = study.packet(root, r, number)
+                self.assertEqual({p.name for p in folder.iterdir()},
+                                 {"README.md", "documents.json", "tasks.json", "answers.json"})
+                self.assertEqual([t["id"] for t in ev.load(folder / "tasks.json")], [key])
+                ev.save(folder / "answers.json", {key: []})
+            self.assertEqual(len(study.collect(root)), 3)
+            ev.save(study.packet(root, 2, 2) / "tasks.json", [])
+            with self.assertRaisesRegex(ValueError, "Study input changed"):
+                study.collect(root)
+
+    def test_repeated_score_counts_pairs_retries_and_absent_attempts(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "study"
+            study.export(root)
+            for r, number, arm, key in study.schedule():
+                answers = []
+                if key == "T01" and (r, arm) != (2, "markdown"):
+                    task = ev.tasks()[0]
+                    answer = dict(payload=getattr(task, arm), decision="allow", review=list(task.required))
+                    if (r, arm) == (1, "command"):
+                        answers.append(dict(answer, payload=dict(task.command, deadline_s=0)))
+                    answers.append(answer)
+                ev.save(study.packet(root, r, number) / "answers.json", {key: answers})
+            report = study.evaluate(root)["summary"]
+        self.assertEqual(report["paired"]["first"], dict(both=1, command_only=1, markdown_only=1, neither=21))
+        self.assertEqual(report["paired"]["last"], dict(both=2, command_only=1, markdown_only=0, neither=21))
+        self.assertEqual(report["counts"]["command"]["correction_attempts"], 1)
+        self.assertEqual(report["counts"]["command"]["no_attempt"], 21)
+        self.assertEqual(report["counts"]["markdown"]["no_attempt"], 22)
+        self.assertEqual(report["counts"]["markdown"]["tasks"], 24)
+
     def test_paired_edits_probes_and_blind_spots_in_the_oracle(self):
         with ev.project() as pair:
             data, errors = ev.compare(pair)
