@@ -21,13 +21,15 @@ DEMO = KERNEL + "examples/evidence-md-v1/"
 PROFILE = [KERNEL + "references/evidence-md-v1.md", KERNEL + "scripts/evidence_profile.py",
            KERNEL + "scripts/evidence_review.py",
            *(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / DEMO).rglob("*.md")))]
+AUTHORING = [KERNEL + path for path in ("references/evidence-edit.md", "scripts/evidence_commands.py",
+                                       "scripts/evidence_edit.py", "scripts/evidence_migration.py")]
 
 
 def smoke_archive(path, *, missing=(), edits=None):
     files = {"commands/mspx-test-plan.md", "skills/test-plan/SKILL.md", "skills/test-plan/templates/test-plan.md",
              "skills/test-plan/examples/pagination.md", "skills/test-plan/examples/spec-only.md",
              "skills/init/assets/masterspec-v4/templates/test-plan.md", "skills/init/assets/masterspec-v4/schema.yaml",
-             KERNEL + "references/artifact-routing.md", *PROFILE}
+             KERNEL + "references/artifact-routing.md", *PROFILE, *AUTHORING}
     files.update(p.relative_to(ROOT).as_posix() for p in (ROOT / KERNEL / "scripts").glob("*.py"))
     with ZipFile(path, "w") as archive:
         for name in sorted(files.difference(missing)):
@@ -270,7 +272,7 @@ class ReleaseSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "missing.zip"
             self.assertEqual(len(PROFILE), 10)
-            for missing in (*required, *PROFILE):
+            for missing in (*required, *PROFILE, *AUTHORING):
                 with self.subTest(missing=missing):
                     smoke_archive(path, missing={missing})
                     with patch.object(sys, "argv", ["smoke_release.py", str(path)]), \

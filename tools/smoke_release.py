@@ -450,6 +450,102 @@ def exercise_cases(installed, project):
     expect(repeated["status"] == "unchanged" and not repeated["needs_review"], "Migration not idempotent")
 
 
+def prepare_authoring_demo(installed, project):
+    """Create a standalone local feature, starting with a pre-release legacy deadline."""
+    project.mkdir(parents=True)
+    kernel = installed / "skills/masterspec"
+    scripts = kernel / "scripts"
+    run(project, PY, installed / "skills/init/scripts/init_project.py", "--project", project)
+    specs = project / "openspec/specs"
+    shutil.copytree(kernel / "examples/evidence-md-v1", specs, dirs_exist_ok=True)
+    write(specs / "01-requirements/01-system/as-demo.md", "---\ntype: passport-as\nslug: as-demo\n---\n# Demo\n")
+    limit = specs / "01-requirements/03-nfr/nfr-demo.md"
+    replace(limit, "evidence: md-v1\n", "")
+    replace(limit, "## НФТ NFR-AUDIT-01\n\ndeadline_s: 5", "- NFR-AUDIT-01: deadline_s: 5")
+    run(project, "git", "init", "-q")
+    run(project, "git", "config", "core.autocrlf", "false")
+    run(project, "git", "config", "user.name", "Demo")
+    run(project, "git", "config", "user.email", "demo@example.invalid")
+    commit(project, "Sample before migration")
+    edit = [PY, scripts / "evidence_edit.py", "--root", project]
+    migrate = [*edit, "migrate", "--slug", "nfr-demo"]
+    proposal = json.loads(run(project, *migrate).stdout)
+    expect(proposal["changed"] == 1 and "deadline_s: 5" in proposal["files"][0]["diff"], str(proposal))
+    run(project, *migrate, "--apply", proposal["fingerprint"])
+    expect(json.loads(run(project, *migrate).stdout)["changed"] == 0, "Repeated migration changed the fixture")
+    commit(project, "Record deadline with the existing NFR address")
+    release = [PY, scripts / "release_flow.py", "--root", project]
+    run(project, *release, "start", "one")
+    commit(project, "Open demo release")
+    run(project, *release, "feature", "audit")
+    run(project, PY, scripts / "workflow.py", "--root", project, "new", "audit")
+    change = project / "openspec/changes/audit"
+    write(change / "proposal.md", "## Why\nСрок аудита отказа требуется изменить с 5 до 8 секунд.\n\n"
+          "## What Changes\nУточняется NFR-AUDIT-01 в nfr-demo.\n\n"
+          "## Impact\nПересмотру подлежит аудит в tc-int-demo.\n")
+    write(change / "change.md", """# Change: audit
+> **Статус**: Черновик
+> **Область**: spec-only
+
+## 1. Цель
+В nfr-demo допустить регистрацию причины на шестой секунде.
+
+## 2. Затронутые артефакты
+### 2.1. MODIFIED
+Нет изменений.
+### 2.2. ADDED
+Нет изменений.
+### 2.3. REMOVED
+Нет изменений.
+
+## 3. Обратная совместимость
+Ответ клиенту сохраняется. Изменение касается срока записи причины.
+
+## 4. MODIFIED
+Нет изменений.
+
+## 5. ADDED
+Нет изменений.
+
+## 6. REMOVED
+Нет изменений.
+
+## 7. Влияние на ссылки
+Шаг tc-int-demo#invalid-page использует срок nfr-demo#NFR-AUDIT-01.
+
+## 8. Критерии приёмки изменения
+- [ ] A1. Регистрация причины того же отказа за 8 секунд удовлетворяет сроку.
+- [ ] A2. При регистрации позже 8 секунд срок нарушен.
+""")
+    read = json.loads(run(project, *edit, "read", "audit", "nfr-demo").stdout)
+    target = "nfr-demo#NFR-AUDIT-01"
+    expect(read["records"] == {target: {"deadline_s": 5}}, "Unexpected initial deadline")
+    write(project / "request.json", json.dumps(dict(op="set_deadline", target=target, deadline_s=8,
+                                                    base_revision=read["base_revision"]), indent=2))
+
+
+def exercise_authoring(installed, project):
+    prepare_authoring_demo(installed, project)
+    change = project / "openspec/changes/audit/change.md"
+    source = project / "openspec/specs/01-requirements/03-nfr/nfr-demo.md"
+    old, baseline = sha(change), sha(source)
+    edit = [PY, installed / "skills/masterspec/scripts/evidence_edit.py", "--root", project]
+    args = [*edit, "edit", "audit", "--request", "request.json"]
+    preview = json.loads(run(project, *args).stdout)
+    audit = "tc-int-demo#invalid-page/audit"
+    expect(preview["impact"] == {audit: ["sources"]} and sha(change) == old, str(preview))
+    apply = [*args, "--apply", preview["fingerprint"]]
+    expect(json.loads(run(project, *apply).stdout)["status"] == "applied", "Failed to write draft")
+    written = sha(change)
+    repeat = json.loads(run(project, *apply).stdout)
+    expect(repeat.get("replay") and written == sha(change) != old and sha(source) == baseline, str(repeat))
+    read = json.loads(run(project, *edit, "read", "audit", "tc-int-demo").stdout)
+    write(project / "request.json", json.dumps(dict(op="set_observation", target=audit, depends_on=[],
+                                                    base_revision=read["base_revision"])))
+    blocked = json.loads(run(project, *args, expected=1).stderr)
+    expect(blocked["error"]["code"] == "would_drop" and sha(change) == written, str(blocked))
+
+
 def exercise(installed, project, route, openspec):
     project.mkdir()
     scripts = installed / "skills/masterspec/scripts"
@@ -632,8 +728,12 @@ def check_test_plan_artifacts(package):
         "skills/init/assets/masterspec-v4/templates/test-plan.md": ("/mspx-test-plan",),
         "skills/init/assets/masterspec-v4/schema.yaml": ("id: test-plan", "test-plan.md"),
         "skills/masterspec/references/evidence-md-v1.md": ("evidence: md-v1", "## Факты наблюдений", "elapsed_s="),
+        "skills/masterspec/references/evidence-edit.md": ("evidence-edit/v1", "## Миграция", "base_revision"),
         "skills/masterspec/scripts/evidence_profile.py": ("md-v1",),
         "skills/masterspec/scripts/evidence_review.py": ("review_required",),
+        "skills/masterspec/scripts/evidence_commands.py": ("evidence-edit/v1", "set_observation", "set_deadline"),
+        "skills/masterspec/scripts/evidence_edit.py": ("check_projection", "base_revision"),
+        "skills/masterspec/scripts/evidence_migration.py": ("case_sections", "norm_sections"),
     }
     # This list belongs to the release contract, not to the candidate archive.
     for path in ("01-requirements/02-functions/fn-list.md", "01-requirements/03-nfr/nfr-demo.md",
@@ -729,6 +829,8 @@ def main():
             package.extractall(installed)
         check_installed_examples(installed, temp)
         print("PASS md-v1: installed acceptance, response and dependent audit with a 5 s deadline", flush=True)
+        exercise_authoring(installed, temp / "authoring")
+        print("PASS structured authoring: migration, preview, draft write, replay and retained dependency", flush=True)
         exercise_cases(installed, temp / "migration")
         print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):
