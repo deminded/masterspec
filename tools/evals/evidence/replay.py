@@ -26,6 +26,11 @@ NFR_RESULTS = {
                     f"<tr><td>{AC_RESULT}</td><td></td></tr></table>"),
     "ordinal": f"\n\n   | № | Итог | Основание |\n   |---|---|---|\n   | 1 | | -> {LIMIT} -> fn-send#AC-01 |",
     "ellipsis": f" {AC_RESULT}\n   … -> {LIMIT}",
+    **{name: (f"\n\n   | {title} | Ожидаемый результат | Основание |\n   |---|---|---|\n"
+              f"   | {value} | | -> {LIMIT} -> fn-send#AC-01 |")
+       for name, title, value in (("test-id", "ID", "T1"), ("action", "Действие", "Запросите расчёт."),
+                                  ("metric", "Показатель", "Срок обработки"),
+                                  ("count", "Число записей", "43 000"))},
     "duration": (f"\n\n   | № | Итог | Основание |\n   |---|---|---|\n"
                  f"   | 1 | 30 минут | -> {LIMIT} -> fn-send#AC-01 |"),
 }
@@ -119,7 +124,7 @@ def check_status(c, kernel, name):
     require(run.returncode == 0, (run.stdout, run.stderr))
     actual = json.loads(run.stdout)
     require(before == tree(c), "reading status changed a completed release")
-    expected = "release-complete" if name in ("normal", "table", "duration") else "verify"
+    expected = "release-complete" if name in ("normal", "table", "duration", "count") else "verify"
     checks = actual["checks"]
     require(checks["sync"] == "pass" and actual["next"] == expected, actual)
     if expected == "verify":

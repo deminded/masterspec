@@ -37,16 +37,19 @@ class EvidenceEvalTest(unittest.TestCase):
     def test_formatting_preserves_expected_obligations_or_stops_for_the_expected_reason(self):
         result = markup.run()
         self.assertEqual(result["errors"][:5], [])
-        self.assertGreaterEqual(len(result["results"]), 817)
+        self.assertGreaterEqual(len(result["results"]), 1089)
+        families = {row["test"].split("/")[0] for row in result["results"]}
+        self.assertTrue({"metadata", "ordinal", "header", "ordinal-norm", "joined", "measurement"} <= families)
         self.assertEqual(set(result["counts"]), {"preserved", "refused"})
 
     def test_markup_evaluation_detects_disabled_production_checks_and_unrelated_errors(self):
         with patch.object(markup.norms, "clause_changes", return_value={}), \
                 patch.object(markup.case_index, "check_continuity", return_value=[]), \
+                patch("evidence_markdown.result_column", return_value=True), \
                 patch.object(markup.plan, "check_results", return_value=None):
             result = markup.run()
         missed = {r["test"].split("/")[0] for r in result["errors"] if r["status"] == "unsafe_green"}
-        self.assertTrue({"norm", "basis", "measurement", "verdict"}.issubset(missed), result["counts"])
+        self.assertTrue({"norm", "basis", "measurement", "verdict", "metadata", "ordinal"} <= missed, result["counts"])
         records = []
         with patch.object(markup.plan, "check_results", side_effect=ValueError("irrelevant")):
             markup.profile(lambda name, status, detail=None: records.append(status))

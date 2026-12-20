@@ -11,7 +11,7 @@ from change_projection import SCOPE, declared_review_sidecar, h2_title, header_t
 from evidence_markdown import Document, inline_text
 from evidence_profile import (
     ARROW, CLAUSE, DECORATION, FAULT, IDENTIFIER, SLUG, STEP_ID, Step, deadlines, plain as _plain, profile, steps,
-    pending_result, source_location, substantive,
+    VERDICT_TOKEN, pending_result, source_location, substantive,
 )
 
 
@@ -426,8 +426,9 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
             continue
         a, b = start - fields.start(3), end - fields.start(3)
         row = "".join(observation[a:b]).replace("\n", " ")
-        if EVIDENCE.search(block[start:end]) and not substantive(row, outcome=True):
-            raise ValueError("table row with a basis needs an observable result")
+        if EVIDENCE.search(block[start:end]) and not substantive(VERDICT_TOKEN.sub(" ", row), outcome=True):
+            raise ValueError("table row with a basis needs an observable result in Итог, Результат, "
+                             "Ожидаемый результат or a measurement column")
         observation[a:b] = row
     # Soft wraps are already joined. Each remaining boundary starts an
     # independent assertion, even when it contains only a reference.

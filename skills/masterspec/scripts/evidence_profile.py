@@ -25,6 +25,9 @@ DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
 GENERIC_RESULT = re.compile(r"\b(?:(?:всё|все|система)\s+)?(?:(?:работает|обработано)\s+)?"
                             r"(?:успешно|корректно|как\s+ожидается|как\s+ожидалось|корректный\s+результат)\b", re.I)
 OPEN_RESULT = re.compile(r"\b(?:TODO|TC-TODO|MIGRATE-TODO|TBD|OPEN|DEFERRED|placeholder)\b", re.I)
+VERDICT_TOKEN = re.compile(
+    r"\b(?:PASS(?:ED)?|OK|FAIL(?:ED)?|SUCCESS|OBSERVED|N/A|ОК|ПРОЙДЕН[АОЫ]?|УСПЕХ|[a-f0-9]{64})\b"
+    r"|https?://\S+", re.I)
 OPEN_VALUE = re.compile(r'\b(?:статус(?:а|е|ом|у)?|состояни[еяию]|status|state)\b'
                         r'[ \t]*(?:[:=—][ \t]*)?["«„“‘`\x27]?OPEN\b', re.I)
 

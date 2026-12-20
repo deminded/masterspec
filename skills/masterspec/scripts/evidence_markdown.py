@@ -83,10 +83,15 @@ class Paragraph(NamedTuple):
     rows: tuple[tuple[int, int], ...] = ()  # independent table rows and labels, in characters
 
 
-def ordinal_column(title: str) -> bool:
-    """A row locator cannot stand in for the result. Counts and codes can."""
+def result_column(title: str) -> bool:
+    """Only an explicit outcome or measurement column can support a row's references."""
     name = " ".join(title.casefold().strip(" .:").split())
-    return bool(re.fullmatch(r"(?:№|#|no|n|номер|п\s*/?\s*п)(?:\s*(?:п\s*/?\s*п|строки|шага|позиции))?", name))
+    return bool(re.fullmatch(
+        r"(?:(?:ожидаемый|фактический|expected|actual) )?(?:итог|исход|результат|ответ|статус|отказ|"
+        r"код(?: ответа| ошибки)?|http[- ](?:код|статус)|result|outcome|response|status|code|http status)"
+        r"|ожидание|ожидается|наблюдение|факт|expected|actual|(?:ожидаемое |фактическое )?значение"
+        r"|(?:число|количество|кол-во|count)(?: [\w-]+){0,3}"
+        r"|(?:срок|окно|длительность|время(?: ответа| обработки)?|duration|elapsed_s)(?:,? (?:мс|с|сек|мин|ms|s))?", name))
 
 
 class _HTML(HTMLParser):
@@ -102,7 +107,8 @@ class _HTML(HTMLParser):
         self.headers = 0
         self.columns = set()
         self.column = 0
-        self.ordinal = False
+        self.unmeasured = False
+        self.spanned = False
         self.cell_start = None
         self.fragment()
 
@@ -148,13 +154,15 @@ class _HTML(HTMLParser):
             return
         if tag == "table":
             self.columns.clear()
+            self.spanned = False
         if tag == "tr":
             self.finish_row()
             self.newline()
             self.column = 0
         if tag in ("td", "th"):
             self.cell_start = len(self.parts)
-            self.ordinal = self.column in self.columns
+            self.spanned |= any(attrs.get(attr, "1") != "1" for attr in ("rowspan", "colspan"))
+            self.unmeasured = self.spanned or self.column not in self.columns
             self.column += 1
         if tag == "td" and not self.hidden and not self.headers and self.row_start is None:
             self.row_start = len(self.parts)
@@ -174,9 +182,9 @@ class _HTML(HTMLParser):
 
     def handle_endtag(self, tag):
         if tag in ("th", "td") and self.cell_start is not None:
-            if self.headers and ordinal_column("".join(self.parts[self.cell_start:])):
+            if self.headers and result_column("".join(self.parts[self.cell_start:])):
                 self.columns.add(self.column - 1)
-            self.ordinal = False
+            self.unmeasured = False
             self.cell_start = None
         if tag == "code" and self.code_depth:
             self.code_depth -= 1
@@ -202,7 +210,7 @@ class _HTML(HTMLParser):
             # boundaries (<br>, cells and blocks) are emitted separately.
             data = data.replace("\n", " ")
             self.parts.append(data)
-            self.prose.append(" " * len(data) if self.links or self.headers or self.ordinal else data)
+            self.prose.append(" " * len(data) if self.links or self.headers or self.unmeasured else data)
 
     def block(self, token):
         self.fragment()
@@ -262,7 +270,7 @@ def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[s
                 parts[wrap] = prose[wrap] = "\n"
             wrap = None
         parts.append(value)
-        prose.append(" " * len(value) if linked or html.links or html.headers or html.ordinal else value)
+        prose.append(" " * len(value) if linked or html.links or html.headers or html.unmeasured else value)
     return html.paragraph(token.map[1]), comments
 
 
@@ -290,7 +298,7 @@ class Document:
         tokens = parser().parse("\n".join(lines) + "\n", self.env)
         step_start = None
         html = _HTML()
-        ordinals = set()
+        results = set()
         column = 0
         for i, token in enumerate(tokens):
             # Markdown blocks between raw HTML tags are still children of
@@ -344,11 +352,11 @@ class Document:
                 if cell in ("td_open", "th_open"):
                     column += 1
                 if cell == "th_open":
-                    if ordinal_column(paragraph.text):
-                        ordinals.add(column)
+                    if result_column(paragraph.text):
+                        results.add(column)
                     if "->" not in paragraph.text and "→" not in paragraph.text:
                         continue
-                if cell == "th_open" or cell == "td_open" and column in ordinals:
+                if cell == "th_open" or cell == "td_open" and column not in results:
                     paragraph = paragraph._replace(prose=" " * len(paragraph.text))
                 if cell in ("td_open", "th_open") and begin in self.paragraphs:
                     left = self.paragraphs[begin]
@@ -360,7 +368,7 @@ class Document:
                 if begin in self.list_items:
                     self.item_comments[begin] = comments
             elif token.type == "table_open":
-                ordinals.clear()
+                results.clear()
                 if token.level:
                     self.nested_tables.add(token.map[0])
             elif token.type == "tr_open" and not html.hidden:

@@ -63,9 +63,25 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(resolvable_evidence(start + result, unassigned=unassigned), {})
                 self.assertEqual(unassigned, {KEY, FAULT})
                 self.assertIn("observable result", " ".join(check_step({TC: (start + result).encode()}, LINK)))
-        for head, value in (("Число записей", "1"), ("Код", "403")):
+        for head, value in (("Число записей", "1"), ("Код", "403"), ("Срок", "30 минут"),
+                            ("Время ответа, мс", "350"), ("Ожидаемый результат", "Будет 42 записи.")):
             body = start + f"\n\n   | № | {head} | Основание |\n   |---|---|---|\n   | 1 | {value} | -> {KEY} |"
             self.assertEqual(resolvable_evidence(body), {"invalid-page": [KEY]})
+
+    def test_result_column_and_measurement_cannot_be_replaced_by_metadata(self):
+        start = CASE + STEP.partition("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
+        for label, value in (("ID", "T1"), ("Действие", "Запросите расчёт."), ("Показатель", "Срок обработки"),
+                             ("Мой столбец", "Тест 1"), ("Примечание", "См. протокол.")):
+            for outcome, valid in (("", False), ("PASS", False), ("30 минут", True)):
+                md = (f"| {label} | Ожидаемый результат | Основание |\n   |---|---|---|\n"
+                      f"   | {value} | {outcome} | -> {KEY} |")
+                html = (f"<table><tr><th>{label}</th><th>Ожидаемый результат</th><th>Основание</th></tr>"
+                        f"<tr><td>{value}</td><td>{outcome}</td><td> -> {KEY}</td></tr></table>")
+                for table in (md, html):
+                    with self.subTest(table=table):
+                        leftover = set()
+                        got = resolvable_evidence(start + "\n\n   " + table, unassigned=leftover)
+                        self.assertEqual((got, leftover), ({"invalid-page": [KEY]}, set()) if valid else ({}, {KEY}))
 
     def test_formatted_definition_prefix_keeps_the_key_and_the_exact_body(self):
         for slug, label, key in (
