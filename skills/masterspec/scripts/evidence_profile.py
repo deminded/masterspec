@@ -210,10 +210,11 @@ def _literal(value: str, line: int, *, data=False, outcome=False, prior=False):
             f"md-v1 line {line}: start each field or observation on its own line. "
             "Rewrite with the md-v1 template or editor.")
     tokens = parser().parseInline(value)[0].children
+    statement = VERDICT_TOKEN.sub(" ", value) if outcome and not prior else value
     require(value == value.strip() and not re.search(r"->|→|[`\\\x00-\x1f\x7f]", value)
             and all(token.type == "text" for token in tokens)
             and "".join(token.content for token in tokens) == value
-            and substantive(value, allow_na=data, outcome=outcome),
+            and substantive(statement, allow_na=data, outcome=outcome),
             f"md-v1 line {line}: expected one plain, non-placeholder value")
     return value
 

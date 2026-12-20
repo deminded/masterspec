@@ -68,6 +68,22 @@ class CoverageTests(unittest.TestCase):
             body = start + f"\n\n   | № | {head} | Основание |\n   |---|---|---|\n   | 1 | {value} | -> {KEY} |"
             self.assertEqual(resolvable_evidence(body), {"invalid-page": [KEY]})
 
+    def test_independent_cell_with_its_own_reference_needs_its_own_result(self):
+        start = CASE + STEP.partition("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
+        real = f"Отказ 403. -> {FAULT}"
+        for value in ("", "Успешно", "PASS", "ПРОЙДЕНО", "30 минут"):
+            for heading in ("Срок", "Результат", "Основание"):
+                linked = f"{value} -> {KEY}"
+                for table in (f"| Итог | {heading} |\n   |---|---|\n   | {real} | {linked} |",
+                              f"<table><tr><th>{heading}</th><th>Итог</th></tr>"
+                              f"<tr><td>{linked}</td><td>{real}</td></tr></table>"):
+                    with self.subTest(table=table):
+                        pending = set()
+                        valid = heading == "Основание" or value == "30 минут"
+                        links = resolvable_evidence(start + "\n\n   " + table, unassigned=pending)
+                        self.assertEqual(links, {"invalid-page": sorted([KEY, FAULT])} if valid else {})
+                        self.assertEqual(pending, set() if valid else {KEY, FAULT})
+
     def test_result_column_and_measurement_cannot_be_replaced_by_metadata(self):
         start = CASE + STEP.partition("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
         for label, value in (("ID", "T1"), ("Действие", "Запросите расчёт."), ("Показатель", "Срок обработки"),

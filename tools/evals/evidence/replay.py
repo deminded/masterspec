@@ -26,6 +26,10 @@ NFR_RESULTS = {
                     f"<tr><td>{AC_RESULT}</td><td></td></tr></table>"),
     "ordinal": f"\n\n   | № | Итог | Основание |\n   |---|---|---|\n   | 1 | | -> {LIMIT} -> fn-send#AC-01 |",
     "ellipsis": f" {AC_RESULT}\n   … -> {LIMIT}",
+    "empty-cell": f"\n\n   | Итог | Срок |\n   |---|---|\n   | {AC_RESULT} | -> {LIMIT} |",
+    "empty-html": (f"\n\n   <table><tr><th>Итог</th><th>Срок</th></tr>"
+                   f"<tr><td>{AC_RESULT}</td><td> -> {LIMIT}</td></tr></table>"),
+    "verdict": f"\n   - {AC_RESULT}\n   - PASS -> {LIMIT}",
     **{name: (f"\n\n   | {title} | Ожидаемый результат | Основание |\n   |---|---|---|\n"
               f"   | {value} | | -> {LIMIT} -> fn-send#AC-01 |")
        for name, title, value in (("test-id", "ID", "T1"), ("action", "Действие", "Запросите расчёт."),

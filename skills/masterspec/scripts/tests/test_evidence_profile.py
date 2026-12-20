@@ -88,6 +88,16 @@ class ProfileTest(unittest.TestCase):
                 self.assertTrue(check_changes(DATA, updated(TEXT.replace("HTTP 403", phrase)), ""))
                 self.assertFalse(plan._explanation(phrase))
 
+    def test_a_verdict_cannot_replace_an_observation_but_the_prior_value_can_be_repaired(self):
+        for value in ("PASS", "OK", "ПРОЙДЕНО", "PASS / SUCCESS"):
+            with self.subTest(value=value):
+                source = TEXT.replace("HTTP 403 из-за недопустимого размера страницы.", value)
+                self.assertNotEqual(source, TEXT)
+                with self.assertRaisesRegex(ValueError, "non-placeholder"):
+                    steps(Document(source))
+                self.assertEqual(steps(Document(source), old_spacing=True)[0].observations[0].expect, value)
+                self.assertFalse(check_changes(updated(source), DATA, ""))
+
     def test_old_joined_text_can_be_replaced_but_never_counted_as_a_current_result(self):
         for marker in ("- request_id:", "– status:", "• запрос:", "—request.ID："):
             with self.subTest(marker=marker):

@@ -80,7 +80,15 @@ class Paragraph(NamedTuple):
     end: int
     text: str
     prose: str  # Links and table headings masked at the same offsets as in text.
-    rows: tuple[tuple[int, int], ...] = ()  # independent table rows and labels, in characters
+    rows: tuple[tuple[int, int], ...] = ()  # assertion spans: labels, individual cells and whole rows
+
+
+def basis_column(title: str) -> bool:
+    """Only an explicit basis column shares the outcome of the whole row."""
+    return title.casefold().strip(" .:") in {
+        "основание", "основания", "норма", "нормы", "ссылка", "ссылки",
+        "basis", "bases", "source", "sources", "reference", "references", "refs",
+    }
 
 
 def result_column(title: str) -> bool:
@@ -106,6 +114,7 @@ class _HTML(HTMLParser):
         self.links = 0
         self.headers = 0
         self.columns = set()
+        self.bases = set()
         self.column = 0
         self.unmeasured = False
         self.spanned = False
@@ -134,7 +143,26 @@ class _HTML(HTMLParser):
             self.rows.append((self.row_start, len(self.parts)))
             self.row_start = None
 
+    def finish_cell(self):
+        if self.cell_start is None:
+            return
+        column = self.column - 1
+        if self.headers:
+            title = "".join(self.parts[self.cell_start:])
+            if result_column(title):
+                self.columns.add(column)
+            if basis_column(title):
+                self.bases.add(column)
+        elif self.spanned or column not in self.bases:
+            self.rows.append((self.cell_start, len(self.parts)))
+        self.cell_start = None
+        self.unmeasured = False
+
     def paragraph(self, end):
+        # Raw HTML can be interrupted by a Markdown block. Keep the column
+        # context across fragments but never lend an outcome across them.
+        if self.cell_start is not None and not self.headers and (self.spanned or self.column - 1 not in self.bases):
+            self.rows.append((self.cell_start, len(self.parts)))
         self.finish_row()
         if self.header_start is not None:
             self.rows.append((self.header_start, len(self.parts)))
@@ -154,12 +182,15 @@ class _HTML(HTMLParser):
             return
         if tag == "table":
             self.columns.clear()
+            self.bases.clear()
             self.spanned = False
         if tag == "tr":
+            self.finish_cell()
             self.finish_row()
             self.newline()
             self.column = 0
         if tag in ("td", "th"):
+            self.finish_cell()
             self.cell_start = len(self.parts)
             self.spanned |= any(attrs.get(attr, "1") != "1" for attr in ("rowspan", "colspan"))
             self.unmeasured = self.spanned or self.column not in self.columns
@@ -181,11 +212,8 @@ class _HTML(HTMLParser):
             self.hidden.append(tag)
 
     def handle_endtag(self, tag):
-        if tag in ("th", "td") and self.cell_start is not None:
-            if self.headers and result_column("".join(self.parts[self.cell_start:])):
-                self.columns.add(self.column - 1)
-            self.unmeasured = False
-            self.cell_start = None
+        if tag in ("th", "td"):
+            self.finish_cell()
         if tag == "code" and self.code_depth:
             self.code_depth -= 1
         if tag == "a" and self.links:
@@ -200,6 +228,7 @@ class _HTML(HTMLParser):
         if self.hidden and self.hidden[-1] == tag:
             self.hidden.pop()
         if tag in ("tr", "table"):
+            self.finish_cell()
             self.finish_row()
         if tag in ("div", "p", "li", "tr", "td", "th", "thead", "caption", "table"):
             self.newline()
@@ -299,6 +328,8 @@ class Document:
         step_start = None
         html = _HTML()
         results = set()
+        bases = set()
+        cells = []
         column = 0
         for i, token in enumerate(tokens):
             # Markdown blocks between raw HTML tags are still children of
@@ -354,25 +385,32 @@ class Document:
                 if cell == "th_open":
                     if result_column(paragraph.text):
                         results.add(column)
+                    if basis_column(paragraph.text):
+                        bases.add(column)
                     if "->" not in paragraph.text and "→" not in paragraph.text:
                         continue
                 if cell == "th_open" or cell == "td_open" and column not in results:
                     paragraph = paragraph._replace(prose=" " * len(paragraph.text))
-                if cell in ("td_open", "th_open") and begin in self.paragraphs:
-                    left = self.paragraphs[begin]
-                    paragraph = Paragraph(paragraph.end, left.text + "\n" + paragraph.text,
-                                          left.prose + "\n" + paragraph.prose)
                 if cell in ("td_open", "th_open"):
-                    paragraph = paragraph._replace(rows=((0, len(paragraph.text)),))
+                    left = self.paragraphs.get(begin)
+                    if cell == "td_open" and column not in bases:
+                        offset = len(left.text) + 1 if left else 0
+                        cells.append((offset, offset + len(paragraph.text)))
+                    if left:
+                        paragraph = Paragraph(paragraph.end, left.text + "\n" + paragraph.text,
+                                              left.prose + "\n" + paragraph.prose)
+                    paragraph = paragraph._replace(rows=(*cells, (0, len(paragraph.text))))
                 self.paragraphs[begin] = paragraph
                 if begin in self.list_items:
                     self.item_comments[begin] = comments
             elif token.type == "table_open":
                 results.clear()
+                bases.clear()
                 if token.level:
                     self.nested_tables.add(token.map[0])
             elif token.type == "tr_open" and not html.hidden:
                 column = 0
+                cells.clear()
                 self.table_rows.add(token.map[0])
             elif token.type in ("fence", "code_block"):
                 begin, end = token.map
