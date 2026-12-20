@@ -611,13 +611,54 @@ def check_test_plan_artifacts(package):
         "skills/test-plan/examples/spec-only.md": ("## Проверки",),
         "skills/init/assets/masterspec-v4/templates/test-plan.md": ("/mspx-test-plan",),
         "skills/init/assets/masterspec-v4/schema.yaml": ("id: test-plan", "test-plan.md"),
+        "skills/masterspec/references/evidence-md-v1.md": ("evidence: md-v1", "## Факты наблюдений", "elapsed_s="),
+        "skills/masterspec/scripts/evidence_profile.py": ("md-v1",),
+        "skills/masterspec/scripts/evidence_review.py": ("review_required",),
     }
+    # This list belongs to the release contract, not to the candidate archive.
+    for path in ("01-requirements/02-functions/fn-list.md", "01-requirements/03-nfr/nfr-demo.md",
+                 "01-requirements/08-test-cases/tc-acc-list.md", "02-specifications/02-scenarios/scn-validation.md",
+                 "02-specifications/03-algorithms/alg-page.md", "02-specifications/08-test-cases/tc-flt-validation.md",
+                 "02-specifications/08-test-cases/tc-int-demo.md"):
+        files["skills/masterspec/examples/evidence-md-v1/" + path] = ("slug: " + Path(path).stem,)
     for path, markers in files.items():
         expect(package.namelist().count(path) == 1, f"Missing or duplicate packaged file: {path}")
         body = package.read(path).decode("utf-8-sig")
         expect(all(marker in body for marker in markers), f"Incomplete packaged file: {path}")
         if path == "skills/test-plan/SKILL.md":
             expect(re.search(r"(?m)^name: test-plan\s*$", body), f"Invalid skill name in {path}")
+
+
+def check_evidence_example(installed):
+    """Run the shipped reader and compare its output with the example's fixed contract."""
+    kernel = installed / "skills/masterspec"
+    result = run(kernel / "scripts", PY, "-B", "-c", """
+import json, sys
+from pathlib import Path
+from case_index import read_snapshot
+from change_test_plan import Check
+from evidence_review import review
+snapshot = read_snapshot(Path(sys.argv[1]))
+checks = {key: Check((step,), "блокер", "Запросить список", "Получить отказ")
+          for key, step in (("T", "tc-int-demo#invalid-page"), ("A", "tc-acc-list#limit"))}
+view = review(snapshot, snapshot, checks, "")
+bindings = {key: [item["after"]["refs"], sorted(item["after"]["depends_on"])]
+            for key, item in view["observations"].items()}
+print(json.dumps(dict(errors=view["errors"], facts=view["facts"], bindings=bindings)))
+""", kernel / "examples/evidence-md-v1")
+    actual = json.loads(result.stdout)
+    reason = "tc-acc-list#limit/reason"
+    response = "tc-int-demo#invalid-page/response"
+    audit = "tc-int-demo#invalid-page/audit"
+    limit = "nfr-demo#NFR-AUDIT-01"
+    expected = {
+        "errors": [],
+        "bindings": {reason: [["fn-list#AC-06"], []], response: [["alg-page#rule-9", "tc-flt-validation/FLT-003"], []],
+                     audit: [[limit], ["response"]]},
+        "facts": {reason: {"checks": ["A"], "deadlines": {}}, response: {"checks": ["T"], "deadlines": {}},
+                  audit: {"checks": ["T"], "deadlines": {limit: 5}}},
+    }
+    expect(actual == expected, f"Unexpected installed md-v1 observations: {actual}")
 
 
 def main():
@@ -639,6 +680,8 @@ def main():
         write(filled, fixture_plan(installed))
         check_fixture_plan(installed / "skills/masterspec/scripts", filled,
                            examples / "pagination.md", examples / "spec-only.md")
+        check_evidence_example(installed)
+        print("PASS md-v1: installed acceptance, response and dependent audit with a 5 s deadline", flush=True)
         exercise_cases(installed, temp / "migration")
         print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):

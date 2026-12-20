@@ -101,6 +101,10 @@ python tools/evals/evidence/replay.py dist/mspx-4.2.0.zip --report transition.js
 python tools/evals/evidence/replay.py dist/mspx-4.2.0.zip --last-obligation --report lost-nfr.json
 ```
 
+- Перед запуском учебных проектов smoke проверяет руководство, модули профиля
+  и семь файлов примера `md-v1` в ZIP. Установленный из архива движок должен
+  вернуть адреса `reason`, `response` и `audit` с ожидаемыми основаниями, зависимостью
+  `audit` от `response` и пределом в 5 секунд только у `audit`.
 - Обычный smoke сопоставляет всю учебную публикацию с независимо записанными
   [эталонами](../../fixtures/credits-published). Разрешены переводы строк CRLF и LF
   и заранее заданный путь паспорта для каждого маршрута. На ветке реализации

@@ -16,6 +16,26 @@ SPEC = importlib.util.spec_from_file_location("smoke_release", ROOT / "tools/smo
 smoke = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(smoke)
 
+KERNEL = "skills/masterspec/"
+DEMO = KERNEL + "examples/evidence-md-v1/"
+PROFILE = [KERNEL + "references/evidence-md-v1.md", KERNEL + "scripts/evidence_profile.py",
+           KERNEL + "scripts/evidence_review.py",
+           *(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / DEMO).rglob("*.md")))]
+
+
+def smoke_archive(path, *, missing=(), edits=None):
+    files = {"commands/mspx-test-plan.md", "skills/test-plan/SKILL.md", "skills/test-plan/templates/test-plan.md",
+             "skills/test-plan/examples/pagination.md", "skills/test-plan/examples/spec-only.md",
+             "skills/init/assets/masterspec-v4/templates/test-plan.md", "skills/init/assets/masterspec-v4/schema.yaml",
+             KERNEL + "references/artifact-routing.md", *PROFILE}
+    files.update(p.relative_to(ROOT).as_posix() for p in (ROOT / KERNEL / "scripts").glob("*.py"))
+    with ZipFile(path, "w") as archive:
+        for name in sorted(files.difference(missing)):
+            if edits and name in edits:
+                archive.writestr(name, edits[name])
+            else:
+                archive.write(ROOT / name, name)
+
 
 class ReleaseSmokeTests(unittest.TestCase):
     def test_entire_publication_has_an_oracle_independent_of_the_installed_parser(self):
@@ -127,9 +147,6 @@ class ReleaseSmokeTests(unittest.TestCase):
 
     def test_shipped_parser_checks_the_real_template_before_any_fixture(self):
         template = "skills/test-plan/templates/test-plan.md"
-        required = ("commands/mspx-test-plan.md", "skills/test-plan/SKILL.md",
-                    "skills/test-plan/examples/pagination.md", "skills/test-plan/examples/spec-only.md",
-                    "skills/init/assets/masterspec-v4/templates/test-plan.md", "skills/init/assets/masterspec-v4/schema.yaml")
         original = (ROOT / template).read_text(encoding="utf-8")
         table = original[original.index("| ID"):original.index("## Восстановление")].strip()
         filled = smoke.fixture_plan(ROOT).split("### Нижняя граница")[1].split("## Восстановление")[0]
@@ -139,12 +156,7 @@ class ReleaseSmokeTests(unittest.TestCase):
                                  (table, wrong + "\n```md\n" + table + "\n```", "R1")):
             with self.subTest(change=new), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "changed.zip"
-                with ZipFile(path, "w") as archive:
-                    for name in required:
-                        archive.write(ROOT / name, name)
-                    for script in (ROOT / "skills/masterspec/scripts").glob("*.py"):
-                        archive.write(script, script.relative_to(ROOT).as_posix())
-                    archive.writestr(template, original.replace(old, new))
+                smoke_archive(path, edits={template: original.replace(old, new)})
                 with patch.object(sys, "argv", ["smoke_release.py", str(path)]), \
                         patch.object(smoke.shutil, "which", return_value="openspec"), \
                         patch.object(smoke, "exercise_cases") as cases, patch.object(smoke, "exercise") as exercise:
@@ -190,18 +202,35 @@ class ReleaseSmokeTests(unittest.TestCase):
                 self.assertEqual(verdicts, ["fail"])
                 self.assertNotIn("VERDICT: PASS", (change / "implementation-verification.md").read_text(encoding="utf-8"))
 
+    def test_smoke_checks_the_installed_observation_bindings_and_deadline(self):
+        nfr = DEMO + "01-requirements/03-nfr/nfr-demo.md"
+        case = DEMO + "02-specifications/08-test-cases/tc-int-demo.md"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "changed.zip"
+            for name, old, new in ((nfr, "deadline_s: 5", "deadline_s: 6"),
+                                   (case, " (зависит от response)", ""), (case, "- response:", "- reject:")):
+                text = (ROOT / name).read_text(encoding="utf-8").replace(old, new)
+                if new == "- reject:":
+                    text = text.replace("зависит от response", "зависит от reject")
+                with self.subTest(old=old), patch.object(sys, "argv", ["smoke_release.py", str(path)]), \
+                        patch.object(smoke.shutil, "which", return_value="openspec"), \
+                        patch.object(smoke, "exercise_cases") as cases, patch.object(smoke, "exercise") as exercise:
+                    smoke_archive(path, edits={name: text})
+                    with self.assertRaisesRegex(RuntimeError, "md-v1"):
+                        smoke.main()
+                    cases.assert_not_called()
+                    exercise.assert_not_called()
+
     def test_incomplete_archive_stops_before_running_fixture_projects(self):
         required = ("commands/mspx-test-plan.md", "skills/test-plan/SKILL.md",
                     "skills/test-plan/templates/test-plan.md", "skills/test-plan/examples/pagination.md",
                     "skills/test-plan/examples/spec-only.md", "skills/init/assets/masterspec-v4/templates/test-plan.md")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "missing.zip"
-            for missing in required:
+            self.assertEqual(len(PROFILE), 10)
+            for missing in (*required, *PROFILE):
                 with self.subTest(missing=missing):
-                    with ZipFile(path, "w") as archive:
-                        for name in (*required, "skills/init/assets/masterspec-v4/schema.yaml", "gigacode-extension.json"):
-                            if name != missing:
-                                archive.write(ROOT / name, name)
+                    smoke_archive(path, missing={missing})
                     with patch.object(sys, "argv", ["smoke_release.py", str(path)]), \
                             patch.object(smoke.shutil, "which", return_value="openspec"), \
                             patch.object(smoke, "exercise_cases") as cases, patch.object(smoke, "exercise") as exercise:
