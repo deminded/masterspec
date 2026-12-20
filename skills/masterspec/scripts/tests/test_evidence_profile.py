@@ -3,6 +3,7 @@ from itertools import combinations, permutations
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -50,6 +51,41 @@ def updated(text):
 
 
 class ProfileTest(unittest.TestCase):
+    def test_exact_rendering_is_checked_for_every_deadline_and_step(self):
+        with patch("evidence_profile.render_deadline", return_value="deadline_s: 8"):
+            with self.assertRaisesRegex(ValueError, "line 14: noncanonical"):
+                clauses("nfr-demo", DATA[NFR])
+        with patch("evidence_profile.render_observation", return_value="- unused: Нет проверки. -> —"):
+            with self.assertRaisesRegex(ValueError, "line 33: noncanonical"):
+                steps(Document(TEXT))
+        for source in (TEXT.replace("150\n", "150\r\n"),
+                       TEXT.replace("150\n", "150\u2028")):
+            with self.subTest(source=source[-240:]), self.assertRaisesRegex(ValueError, "noncanonical"):
+                steps(Document(source))
+
+    def test_literal_open_state_and_compound_words_are_not_reserved_markers(self):
+        for phrase in ("Метаданные: HTTP 403", "Взаимодействие: HTTP 403", "Присвоен статус OPEN.",
+                       "Заявка перешла в состояние «OPEN».", "Заявка перешла в статус OPEN."):
+            with self.subTest(phrase=phrase):
+                after = updated(TEXT.replace("HTTP 403", phrase))
+                self.assertFalse(check_changes(DATA, after, ""))
+                self.assertEqual(set(review.review(DATA, after, CHECKS, "")["review_required"]), {RESPONSE, AUDIT})
+                self.assertTrue(plan._explanation(phrase))
+        for phrase in ("OPEN", "Отказ. OPEN", "Присвоен статус OPEN. DEFERRED", "Метаданные: TODO"):
+            with self.subTest(phrase=phrase):
+                self.assertTrue(check_changes(DATA, updated(TEXT.replace("HTTP 403", phrase)), ""))
+                self.assertFalse(plan._explanation(phrase))
+
+    def test_old_joined_text_can_be_replaced_but_never_counted_as_a_current_result(self):
+        for marker in ("- request_id:", "– status:", "• запрос:", "—request.ID："):
+            with self.subTest(marker=marker):
+                damaged = updated(TEXT.replace("HTTP 403", "HTTP 403. " + marker + " Есть номер."))
+                with self.assertRaisesRegex(ValueError, "line 33:.*own line"):
+                    review.review(DATA, damaged, CHECKS, "")
+                fixed = review.review(damaged, DATA, CHECKS, "")
+                self.assertEqual(set(fixed["review_required"]), {RESPONSE, AUDIT})
+                self.assertEqual(fixed["case_ledger"][CASE]["before"]["steps"]["invalid-page"], [RULE, LIMIT, FAULT])
+
     def test_native_replace_roundtrip_cannot_swallow_the_next_section(self):
         text = TEXT + "\nПостусловия\n-------------\nСостояние восстановлено.\n"
         section = "## Шаг invalid-page"
@@ -181,6 +217,10 @@ class ProfileTest(unittest.TestCase):
         key = "tc-acc-list#limit/reason"
         for text, allowed in (
             ("В журнале аудита личного кабинета инициатор видит отказ", True),
+            ("В личном кабинете инициатор видит в журнале аудита отказ", True),
+            ("В журнале аудита, доступном клиенту, клиент видит отказ", True),
+            ("В журнале аудита, недоступном клиенту, записан отказ", False),
+            ("В журнале аудита, доступном клиенту, виден отказ. В метриках записан отказ", False),
             ("Пользователь видит в своём журнале аудита отказ", True),
             ("В доступном клиенту журнале аудита отображается отказ", True),
             ("В журнале аудита записан отказ", False),
@@ -203,6 +243,9 @@ class ProfileTest(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, rf"{NFR}.*line {number}\b"):
                     read()
         for text, number in ((TEXT.replace("evidence: md-v1", '"evidence": md-v2'), 9),
+                             (TEXT.replace("evidence: md-v1", "evidence: [md-v1"), 9),
+                             (TEXT.replace("## Шаг invalid-page", "## шаг invalid-page")
+                              .replace("Данные:", "**Данные:**"), 27),
                              (TEXT.replace("## Шаг invalid-page", "### Шаг invalid-page"), 27),
                              (TEXT.replace("slug: tc-int-demo", "slug: tc-int-other"), 3),
                              (TEXT.replace("evidence: md-v1", 'evidence: md-v1\n"evidence": md-v1'), 10),
@@ -405,11 +448,15 @@ class ObservationReviewTest(unittest.TestCase):
                 plan.check_results(RESULTS.replace("Оба исхода установлены", text), CHECKS)
                 with self.assertRaisesRegex(ValueError, "actual evidence"):
                     fact(text)
-        for text in ("`<status>OK</status>` получен", "`<status>403</status>`", "PASS<br/>Ответ 403"):
+        for text in ("`<status>OK</status>` получен", "`<status>403</status>`", "PASS<br/>Ответ 403",
+                     '`<response code="403"/>`', "`<empty/>` получен", "Получен `<empty/>`",
+                     "Заявка перешла в статус OPEN.", "SUCCESS<br>Получено 13 записей"):
             with self.subTest(literal=text):
                 plan.check_results(RESULTS.replace("Оба исхода установлены", text), CHECKS)
                 fact(text)
         for text in ("PASS<br>OK", "PASS<br /> **OK**", "OK, PASS", "OK<br>Успешно", "PASS; FAIL",
+                     "PASS<br>ПРОЙДЕНО", "PASS<br>PASSED", "PASS<br>SUCCESS", "ОК, ПРОЙДЕН", "SUCCESS<br>FAILED",
+                     '`<response code=/>`', '<response code="403"/>',
                      "PASS<br>OK<br/>[Протокол](run.md#42)", "OK и OK", "OK<br/>N/A", "`OK`. PASS"):
             with self.subTest(empty=text), self.assertRaisesRegex(ValueError, "actual evidence"):
                 fact(text)
@@ -425,13 +472,15 @@ class ObservationReviewTest(unittest.TestCase):
             plan.check_results(body, CHECKS, route="implementation", facts=facts)
 
         for value in ("0", "4,999", "5,000", "5.0.", "5,0, замер один", "5; запись найдена", "5. Причина верна.",
+                      "4.25. 100% записей сохранены.", "4,25. 100% записей сохранены.", "4.25. 1-я запись создана.",
+                      "4,25. 1‑й запрос.", "4.25. 100 % записей сохранены.",
                       "4.25. 1 запись по запросу 42.", "4,25. 1 запись", "4.25, 403 получен по запросу 42"):
             with self.subTest(value=value):
                 verify(value)
         for value in ("5,9", "5.9", "5,000000000000000000001", "5,9.1", "5.0,9", "5, 9", "5,",
                       "5..9", "5e2", "5 с, elapsed_s=4", "5[,9](result.md)", "5,9 с", "5,9, факт",
                       "5. 9", "5 , 9", "5 . 9", "5[,0](result.md)", "5,\u00a09", "5,0. 9", "5.0 9 с",
-                      "5.00001. 1 запись", "5,9, 403 получен", "5.0,<br>9"):
+                      "5.00001. 1 запись", "5,9, 403 получен", "5.0,<br>9", "5, 9%", "5.0. 9-0", "5.01. 1-я запись"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "elapsed_s"):
                 verify(value)
 
@@ -441,7 +490,11 @@ class ObservationReviewTest(unittest.TestCase):
         self.assertEqual(resolvable_evidence(text + "успешно<br>корректно"), {})
         self.assertTrue(check_step({CASE: (text + "Отказ<h2>Пример</h2> -> " + FAULT).encode()}, LINK))
         value = text + "Отклонено.\n\n   | Отказ | -> " + FAULT + " |\n   |---|---|\n   | 403 | Проверено |\n"
-        self.assertEqual(resolvable_evidence(value), {"invalid-page": [FAULT]})
+        pending = set()
+        self.assertEqual(resolvable_evidence(value, unassigned=pending), {})
+        self.assertEqual(pending, {FAULT})
+        linked = value.replace("-> " + FAULT, "Основание").replace("Проверено", "-> " + FAULT)
+        self.assertEqual(resolvable_evidence(linked), {"invalid-page": [FAULT]})
 
     def test_move_preserves_both_pairs_even_when_forward_dependency(self):
         first, second = TEXT.splitlines()[-2:]

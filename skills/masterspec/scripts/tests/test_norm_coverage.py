@@ -45,6 +45,28 @@ AFTER = {**BASE, ALG: BASE[ALG].replace(b"1.", "1\n   и не больше 100."
 
 
 class CoverageTests(unittest.TestCase):
+    def test_header_ordinal_and_separate_empty_assertions_carry_debt_but_cannot_cover(self):
+        start = CASE + STEP.partition("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
+        real = f"Отказ 403. -> {FAULT}"
+        for result in (
+            f"\n\n   | Итог | Срок -> {KEY} |\n   |---|---|\n   | {real} | |",
+            f"\n\n   <table><caption>Срок -> {KEY}</caption><tr><td>{real}</td></tr></table>",
+            f"\n\n   <table><tr><th>Срок -> {KEY}</th><td>{real}</td></tr></table>",
+            f"\n\n   | № | Итог | Основание |\n   |---|---|---|\n   | 1 | | -> {KEY} -> {FAULT} |",
+            f"\n\n   <table><tr><th>№</th><th>Итог</th></tr><tr><td>1</td><td> -> {KEY} -> {FAULT}</td></tr></table>",
+            *(f" {real}{gap}{pending} -> {KEY}" for gap in ("\n   - ", "<br>", "\n\n   ")
+              for pending in ("", "...", "…")),
+            f" {real}\n   … -> {KEY}",
+        ):
+            with self.subTest(result=result):
+                unassigned = set()
+                self.assertEqual(resolvable_evidence(start + result, unassigned=unassigned), {})
+                self.assertEqual(unassigned, {KEY, FAULT})
+                self.assertIn("observable result", " ".join(check_step({TC: (start + result).encode()}, LINK)))
+        for head, value in (("Число записей", "1"), ("Код", "403")):
+            body = start + f"\n\n   | № | {head} | Основание |\n   |---|---|---|\n   | 1 | {value} | -> {KEY} |"
+            self.assertEqual(resolvable_evidence(body), {"invalid-page": [KEY]})
+
     def test_formatted_definition_prefix_keeps_the_key_and_the_exact_body(self):
         for slug, label, key in (
             ("nfr-window", "## Сроки\n- **`NFR-PERF-01`:**", "NFR-PERF-01"),
@@ -67,6 +89,32 @@ class CoverageTests(unittest.TestCase):
             body = ("## Сроки\n\n- " + marker + ": 5 секунд.").encode()
             with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "nfr-window.md.*line 3"):
                 coverage_keys({"nfr-window.md": body}, {"nfr-window.md": body.replace(b"5", b"8")})
+
+    def test_only_the_baseline_can_recover_an_extra_blank_before_an_explicit_deadline(self):
+        path = "nfr-window.md"
+        raw = b"---\nslug: nfr-window\nevidence: md-v1\n---\n" + "## НФТ NFR-A\n\ndeadline_s: 5\n".encode()
+        spaced = raw.replace(b"\ndeadline", b"\n\ndeadline")
+        self.assertEqual(coverage_keys({path: spaced}, {path: raw}), [])
+        self.assertEqual(coverage_keys({path: spaced}, {path: raw.replace(b"5", b"8")}), ["nfr-window#NFR-A"])
+        with self.assertRaisesRegex(ValueError, "extra blank"):
+            coverage_keys({path: raw}, {path: spaced})
+        with self.assertRaisesRegex(ValueError, "positive deadline"):
+            coverage_keys({path: spaced.replace(b"5", b"0")}, {path: raw})
+
+    def test_adjacent_value_and_formatted_number_keep_the_literal_norm(self):
+        for slug, title, key in (("nfr-test", "Срок", "NFR-C"), ("rules-test", "Правила", "R-01"),
+                                 ("fn-test", "Критерии приёмки", "AC-01")):
+            path, address = slug + ".md", slug + "#" + key
+            for label in ("**1.** " + key, "`1.` **" + key + "**", "- `" + key + "`", "- **" + key + "**"):
+                with self.subTest(label=label):
+                    raw = f"## {title}\n{label}:-5,01 `client__id`.\n".encode()
+                    fixed = f"## {title}\n- {key}: -5,01 `client__id`.\n".encode()
+                    self.assertEqual(clauses(slug, raw), {address: "-5,01 `client__id`."})
+                    self.assertEqual(coverage_keys({path: raw}, {path: fixed}), [])
+                    self.assertEqual(coverage_keys({path: raw}, {path: raw.replace(b"-5", b"5")}), [address])
+            for label in ("~~1.~~ ", "<b>1.</b> ", "**1.**"):
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, "line 2"):
+                    clauses(slug, f"## {title}\n{label}{key}: 5".encode())
 
     def test_only_soft_wraps_within_one_paragraph_can_connect_a_reference(self):
         start = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:** Отказ 403."

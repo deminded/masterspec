@@ -25,6 +25,13 @@ DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
 GENERIC_RESULT = re.compile(r"\b(?:(?:всё|все|система)\s+)?(?:(?:работает|обработано)\s+)?"
                             r"(?:успешно|корректно|как\s+ожидается|как\s+ожидалось|корректный\s+результат)\b", re.I)
 OPEN_RESULT = re.compile(r"\b(?:TODO|TC-TODO|MIGRATE-TODO|TBD|OPEN|DEFERRED|placeholder)\b", re.I)
+OPEN_VALUE = re.compile(r'\b(?:статус(?:а|е|ом|у)?|состояни[еяию]|status|state)\b'
+                        r'[ \t]*(?:[:=—][ \t]*)?["«„“‘`\x27]?OPEN\b', re.I)
+
+
+def pending_result(value: str) -> bool:
+    """OPEN is a possible business value only when a state field names it."""
+    return bool(OPEN_RESULT.search(OPEN_VALUE.sub("status", value)))
 
 
 def plain(text: str) -> str:
@@ -38,7 +45,7 @@ def substantive(text: str, *, allow_na: bool = False, outcome: bool = False) -> 
     if allow_na:
         value = re.sub(r"^N/A\s*[—–:-]\s*", "", value, flags=re.I)
     if outcome:
-        if OPEN_RESULT.search(value):
+        if pending_result(value):
             return False
         # A series of stock phrases joined by punctuation is still empty.
         value = GENERIC_RESULT.sub(" ", value)
@@ -107,6 +114,34 @@ def profile(text: str, owner: str | None = None) -> str | None:
     return "md-v1"
 
 
+def render_deadline(seconds: int) -> str:
+    return f"deadline_s: {seconds}"
+
+
+def render_observation(name, expect, refs, depends_on):
+    tail = " (зависит от " + ", ".join(depends_on) + ")" if depends_on else ""
+    return f"- {name}{tail}: {expect} -> " + (" -> ".join(refs) if refs else "—")
+
+
+def render_step(action, data, observations):
+    return f"Действие: {action}\n\nДанные: {data}\n\n" + "\n".join(observations)
+
+
+def _canonical(source, start, raw, payload):
+    """Compare the actual UTF-8 block. The section editor preserves the heading gap
+    and the document's newline style. Blank lines between sections are outside it.
+    """
+    heading = source[start - 1]
+    newline = "\r\n" if heading.endswith("\r\n") else "\n"
+    gap = "\n" * (raw[0][0] - start)
+    expected = (heading.rstrip("\r\n") + gap + payload).replace("\n", newline)
+    actual = "".join(source[start - 1:raw[-1][0]]).removesuffix(newline)
+    if actual.encode() != expected.encode():
+        line = next((i for i, (a, b) in enumerate(zip(actual.splitlines(True), expected.splitlines(True)), start)
+                     if a != b), start)
+        raise ValueError(f"md-v1 line {line}: noncanonical block. Rewrite with the md-v1 template or editor.")
+
+
 def _blocks(document: Document, title: str, pattern: str, *, old_spacing=False):
     """Contiguous H2 blocks. No fallback to a different profile or a hidden heading."""
     lines = document.source.splitlines()
@@ -140,7 +175,7 @@ def _blocks(document: Document, title: str, pattern: str, *, old_spacing=False):
     marker = (r"(?:Действие:|Данные:|- [a-z0-9-]+(?: \(зависит от [^)]+\))?: .* -> )"
               if title == "Шаг" else r"deadline_s:")
     for i, line in enumerate(lines):
-        if i not in owned and re.match(rf"^[ \t>]*(?:#{{1,6}}\s+{title}\b|{marker})", line):
+        if i not in owned and re.match(rf"^[ \t>]*(?:#{{1,6}}\s+(?i:{title})\b|{marker})", line):
             raise ValueError(f"md-v1 line {i + 1}: orphaned {title} field or heading. Use ## {title} <id>")
     require(seen, f"md-v1: missing top-level ## {title} <id>")
 
@@ -149,15 +184,23 @@ ITEM = rf"- ({STEP_ID})(?: \(зависит от ({STEP_ID}(?:, {STEP_ID})*)\))?
 OBSERVATION = re.compile(ITEM + r" (.+)")
 # The reader accepts exactly ITEM. The guard must also catch a marker damaged
 # while pasting two lines together, even when spaces or a colon moved.
+# The forbidden *start* of a pasted item is deliberately wider than STEP_ID.
+# An invalid name or a typographic bullet must not turn a second field into prose.
+BULLET = r"[-+*•‣·‐‑‒–—−]"
 FIELD_MARKER = re.compile(
-    rf"(?:Действие|Данные)\s*:|(?:[-+*]\s+|(?<![a-z0-9])-){STEP_ID}\s*(?:\([^)]*\)\s*)?:", re.I)
+    r"(?:\b(?i:Действие|Данные)|(?<=[a-zа-яё0-9])(?:Действие|Данные))\s*:"
+    rf"|(?:(?<!\w){BULLET}\s*|{BULLET}\s+)[\w.-]+\s*(?:\([^)]*\)\s*)?[:：]")
 ADDRESS = re.compile(rf"{CLAUSE}|{FAULT}")
+PRIOR_MARKER = re.compile(
+    rf"(?:Действие|Данные)\s*:|(?:[-+*]\s+|(?<![a-z0-9])-){STEP_ID}\s*(?:\([^)]*\)\s*)?:", re.I)
 
 
-def _literal(value: str, line: int, *, data=False, outcome=False):
-    require(not FIELD_MARKER.search(value), f"md-v1 line {line}: start each field or observation on its own line")
+def _literal(value: str, line: int, *, data=False, outcome=False, prior=False):
+    require(not FIELD_MARKER.search(value) or prior and not PRIOR_MARKER.search(value),
+            f"md-v1 line {line}: start each field or observation on its own line. "
+            "Rewrite with the md-v1 template or editor.")
     tokens = parser().parseInline(value)[0].children
-    require(value == value.strip() and not re.search(r"->|→|[`\\\t]", value)
+    require(value == value.strip() and not re.search(r"->|→|[`\\\x00-\x1f\x7f]", value)
             and all(token.type == "text" for token in tokens)
             and "".join(token.content for token in tokens) == value
             and substantive(value, allow_na=data, outcome=outcome),
@@ -166,12 +209,13 @@ def _literal(value: str, line: int, *, data=False, outcome=False):
 
 
 def steps(document: Document, *, old_spacing=False) -> tuple[Step, ...]:
-    # Before the separator rule, an extra blank line was legal. Only the
-    # baseline reader may relax spacing. Never infer a missing marker or field.
+    # Only the baseline may retain extra blank lines and previously legal
+    # literal text. Never reconstruct an ID or split a pasted sentence.
     def separated(first, second):
         return second >= first + 2 if old_spacing else second == first + 2
 
     result = []
+    source = document.source.splitlines(keepends=True)
     for key, start, raw in _blocks(document, "Шаг", STEP_ID, old_spacing=old_spacing):
         require(len(raw) >= 3, f"md-v1 line {start}: {key} needs action, data and observations")
         (a, verb), (d, inputs) = raw[:2]
@@ -179,9 +223,9 @@ def steps(document: Document, *, old_spacing=False) -> tuple[Step, ...]:
         require(inputs.startswith("Данные: ") and separated(a, d),
                 f"md-v1 line {d}: expected Данные after exactly one blank line")
         require(separated(d, raw[2][0]), f"md-v1 line {raw[2][0]}: expected one blank line before observations")
-        action = _literal(verb.removeprefix("Действие: "), a)
-        data = _literal(inputs.removeprefix("Данные: "), d, data=True)
-        seen = {}
+        action = _literal(verb.removeprefix("Действие: "), a, prior=old_spacing)
+        data = _literal(inputs.removeprefix("Данные: "), d, data=True, prior=old_spacing)
+        seen, rendered = {}, []
         for number, line in raw[2:]:
             where = f"md-v1 line {number}: {key}"
             require(old_spacing or number == d + 2 + len(seen), f"{where}: extra blank line between observations")
@@ -195,8 +239,14 @@ def steps(document: Document, *, old_spacing=False) -> tuple[Step, ...]:
             edges = depends.split(", ") if depends else []
             require(len(set(refs)) == len(refs) and len(set(edges)) == len(edges),
                     f"{where}/{local}: duplicate address or dependency")
-            seen[local] = Observation(local, _literal(expected, number, outcome=True),
-                                      tuple(sorted(refs)) if refs != ["—"] else (), tuple(sorted(edges)), number)
+            _literal(expected, number, outcome=True, prior=old_spacing)
+            refs = refs if refs != ["—"] else []
+            # Keep display order for writing. Semantic comparisons use sorted addresses.
+            rendered.append(render_observation(local, expected, refs, edges))
+            seen[local] = Observation(local, expected,
+                                      tuple(sorted(refs)), tuple(sorted(edges)), number)
+        if not old_spacing:
+            _canonical(source, start, raw, render_step(action, data, rendered))
         step = Step(key, action, data, tuple(seen.values()), start)
         require(not step.references or all(o.refs for o in step.observations),
                 f"md-v1 line {start}: {key}: move supporting observations to a separate step")
@@ -205,10 +255,14 @@ def steps(document: Document, *, old_spacing=False) -> tuple[Step, ...]:
     return tuple(result)
 
 
-def deadlines(document: Document) -> dict[str, tuple[int, int]]:
+def deadlines(document: Document, *, old_spacing=False) -> dict[str, tuple[int, int]]:
     result = {}
-    for key, start, raw in _blocks(document, "НФТ", rf"NFR-{IDENTIFIER}"):
+    source = document.source.splitlines(keepends=True)
+    for key, start, raw in _blocks(document, "НФТ", rf"NFR-{IDENTIFIER}", old_spacing=old_spacing):
         deadline = re.fullmatch(r"deadline_s: ([1-9][0-9]*)", raw[0][1])
         require(len(raw) == 1 and deadline, f"md-v1 line {raw[-1][0]}: {key}: expected one positive deadline_s")
-        result[key] = (int(deadline[1]), raw[0][0])
+        seconds = int(deadline[1])
+        if not old_spacing:
+            _canonical(source, start, raw, render_deadline(seconds))
+        result[key] = (seconds, raw[0][0])
     return result

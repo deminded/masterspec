@@ -57,6 +57,27 @@ def clauses(record):
             forms.update(h1=("", "\n==="), h2=("", "\n---"))
         if slug.startswith(("alg-", "scn-")):
             forms = {"item": ("", "")}
+        else:
+            for marker in ("**1.**", "`1.`", "__2)__", "1."):
+                for wrap in ("", "**", "`"):
+                    test = f"ordinal-norm/{label}/{marker}/{wrap}"
+                    formatted = f"## {section}\n\n{marker} {wrap}{label}{wrap}:5 секунд.\n"
+                    repaired = f"## {section}\n\n- {label}: 5 секунд.\n"
+                    before = {path: formatted.encode()}
+                    try:
+                        repair = norms.clause_changes(before, {path: repaired.encode()})
+                        after = {path: formatted.replace(":5", ":8").encode()}
+                        changed = norms.clause_changes(before, after)
+                        errors = norms.check_coverage(before, after, "")
+                    except ValueError as exc:
+                        record(test, "unexpected_refusal", str(exc))
+                        continue
+                    if not repair and changed == {address: "modified"} and any(
+                            e.startswith(address + ": changed clause") for e in errors):
+                        record(test, "preserved")
+                    else:
+                        record(test, "wrong_refusal" if errors else "unsafe_green",
+                               {"repair": repair, "delta": changed, "errors": errors})
         for name, (prefix, tail) in forms.items():
             for style, title, supported in labels(label, sign):
                 test = f"norm/{label}/{name}/{style}"
@@ -118,9 +139,29 @@ def legacy(record):
         record(test, status, {"links": links, "errors": case.errors})
 
     for gap in (" ", "\n   ", "<br>", "\n   - ", "\n\n   ", "\n   > "):
-        for stub in ("TODO: проверить срок.", "DEFERRED", "**OPEN**", "`TBD`", "MIGRATE-TODO",
+        for stub in ("TODO: проверить срок.", "DEFERRED", "**OPEN**", "`TBD`", "MIGRATE-TODO", "...", "…",
                      "[DEFERRED](todo.md)", "<a href='task'>TODO</a>"):
             result(f"pending/{gap!r}/{stub}", f" Множества совпадают. -> {AC}{gap}{stub} -> {LIMIT}", False)
+    # A fully populated row for the AC must not lend its outcome to the NFR.
+    for state in ("состояние «OPEN»", "статус OPEN", 'статус "OPEN"'):
+        result(f"state/{state}", f" Заявка перешла в {state}. -> {AC} -> {LIMIT}", True)
+        result(f"pending/{state}", f" Заявка перешла в {state}. -> {AC} OPEN -> {LIMIT}", False)
+    for arrow in ("->", "→"):
+        basis = f"{arrow} {LIMIT}"
+        ac = f"Множества совпадают. -> {AC}"
+        result(f"header/md/{arrow}", f"\n\n   | Итог | Срок {basis} |\n   |---|---|\n   | {ac} | |", False)
+        for start, end in (("<tr><th>", "</th></tr>"), ("<thead><tr><td>", "</td></tr></thead>"),
+                           ("<caption>", "</caption>")):
+            result(f"header/html/{start}/{arrow}", f"\n\n   <table>{start}Срок {basis}{end}"
+                   f"<tr><td>{ac}</td></tr></table>", False)
+    for label in ("№", "№ п/п", "#", "Номер строки", "Код", "Число записей"):
+        for value in ("", "30 минут"):
+            valid = bool(value) or label in ("Код", "Число записей")
+            result(f"ordinal/md/{label}/{value}", f"\n\n   | {label} | Итог | Основание |\n   |---|---|---|\n"
+                   f"   | 1 | {value} | -> {LIMIT} -> {AC} |", valid)
+            result(f"ordinal/html/{label}/{value}", f"\n\n   <table><tr><th>{label}</th><th>Итог</th>"
+                   f"<th>Основание</th></tr><tr><td>1</td><td>{value}</td><td> -> {LIMIT} -> {AC}</td></tr></table>",
+                   valid)
     for title in ("", "**Таблица 1. Сверка**", "Результаты обработки", "`Сводка`"):
         preface = ("\n\n   " + title if title else "") + "\n\n   "
         for value, status, valid in (("", "", False), ("успешно", "корректно", False),
@@ -139,13 +180,15 @@ def legacy(record):
 
 def criteria(record):
     key = "fn-card#AC-03"
-    for locator in ("в разделе 3", "в протоколе встречи от 12 мая", "в п. 3 протокола"):
+    for locator in ("в разделе 3", "в протоколе встречи от 12 мая", "в п. 3 протокола",
+                    "на странице 3 протокола", "в таблице 3 протокола"):
         for detail in ("", ", стр. 3.", ", копия хранится в архиве.", " «Открывает карточку клиента»"):
             text = f"Ссылка на AC-03 {locator}{detail}"
             error = norms.definition_error(key, text)
             record("pointer/" + text, "refused" if error == "incomplete acceptance criterion: " + key
                    else ("wrong_refusal" if error else "unsafe_green"), error)
         for effect in (" открывает карточку клиента.", " (открывает карточку клиента).",
+                       " открывает «Карточку клиента».", " скачивает файл PDF.",
                        "\nоткрывает карточку клиента.", " открывает\nкарточку клиента.",
                        ". Результат: клиент видит параметры счёта."):
             text = f"Ссылка на AC-03 {locator}{effect}"
@@ -157,6 +200,10 @@ def profile_edits(record):
     data = case_index.read_snapshot(EXAMPLES / "evidence-md-v1")
     accept = "01-requirements/08-test-cases/tc-acc-list.md"
     for phrase, visible in (("В журнале аудита личного кабинета инициатор видит", True),
+                            ("В личном кабинете инициатор видит в журнале аудита", True),
+                            ("В журнале аудита, доступном клиенту, клиент видит", True),
+                            ("В журнале аудита, недоступном клиенту, указан", False),
+                            ("В журнале аудита личного кабинета инициатор видит отказ. В метриках указан", False),
                             ("Пользователь видит в своём журнале аудита", True),
                             ("В журнале аудита записан", False),
                             ("Во внутреннем журнале аудита инициатор видит", False)):
@@ -195,11 +242,12 @@ def profile_edits(record):
         record("repair/" + field, "unexpected_refusal" if errors or view["errors"] else (
             "preserved" if ok else "unsafe_green"), [ledger, errors, view["errors"]])
     for before, after, line in (("## Шаг ", "### Шаг ", 27), ("slug: tc-int-demo", "slug: tc-int-other", 3),
+                                ("## Шаг ", "## шаг ", 27), ("evidence: md-v1", "evidence: [md-v1", 9),
                                 ("evidence: md-v1", "evidence: md-v1\nevidence: md-v1", 10)):
         changed = {**data, path: source.replace(before, after).encode()}
         errors = case_index.check_changes(data, changed, "")
         located = any(path in e and f"line {line}" in e for e in errors)
-        record(f"location/{line}", "refused" if located else ("wrong_refusal" if errors else "unsafe_green"), errors)
+        record(f"location/{line}/{after!r}", "refused" if located else ("wrong_refusal" if errors else "unsafe_green"), errors)
 
 
 def profile(record):
@@ -208,18 +256,29 @@ def profile(record):
     path = "02-specifications/08-test-cases/tc-int-demo.md"
     for space in (" ", "  ", "\u2009", "\u00a0", ""):
         for gap in ("", " ", "   "):
-            for label in ("status", "status (зависит от response)"):
-                item = f"HTTP 403. -{space}{label}:{gap}Код 403."
+            for marker, label in (("-", "status"), ("-", "status (зависит от response)"),
+                                  ("-", "request_id"), ("–", "status"), ("•", "request_id"), ("—", "статус")):
+                item = f"HTTP 403. {marker}{space}{label}:{gap}Код 403."
                 edited = data[path].replace(b"HTTP 403", item.encode())
                 if edited == data[path]:
                     raise ValueError("missing response fixture")
                 case = case_index.CaseIndex({**data, path: edited}).case(path)
                 located = any("line 33" in e and "own line" in e for e in case.errors)
-                record(f"joined/{space!r}/{gap!r}/{label}", "refused" if located else (
+                record(f"joined/{space!r}/{gap!r}/{marker}/{label}", "refused" if located else (
                     "wrong_refusal" if case.errors else "unsafe_green"), case.errors)
 
     step = "tc-int-demo#invalid-page"
     checks = {"D1": plan.Check((step,), "блокер", "Запрос", "Отказ")}
+    for text in ("Метаданные: HTTP 403", "Взаимодействие: HTTP 403", "Присвоен статус OPEN."):
+        after = {**data, path: data[path].replace(b"HTTP 403", text.encode())}
+        try:
+            actual = evidence_review.review(data, after, checks, "")
+            required = actual["review_required"]
+            observed = actual["observations"][step + "/response"]["after"]["expect"]
+            ok = not actual["errors"] and observed.startswith(text) and set(required) == {step + "/response", step + "/audit"}
+            record("literal/" + text, "preserved" if ok else "unsafe_green", actual["errors"])
+        except ValueError as exc:
+            record("literal/" + text, "unexpected_refusal", str(exc))
     facts = evidence_review.review(data, data, checks, "")["facts"]
     if facts != {step + "/response": {"checks": ["D1"], "deadlines": {}},
                  step + "/audit": {"checks": ["D1"], "deadlines": {"nfr-demo#NFR-AUDIT-01": 5}}}:
@@ -246,14 +305,16 @@ def profile(record):
             record(test, "unsafe_green" if refusal else "preserved")
 
     for join in (" ", ", ", "<br>", "<BR />", " и ", "; "):
-        for status in ("OK", "FAIL", "PASS", "OBSERVED", "**OK**", "Успешно"):
+        for status in ("OK", "FAIL", "PASS", "OBSERVED", "**OK**", "Успешно", "ПРОЙДЕНО", "PASSED", "SUCCESS"):
             fact(f"verdict/{join!r}/{status}", "PASS" + join + status, "4", "actual evidence")
     for sep in (".", ","):
         for number, valid in (("4:25", True), ("5:00", True), ("5:01", False), ("5:000000000000000001", False)):
-            for tail in ("", ". 1 запись по запросу 42.", ", 403 получен.", "; измерено по журналу"):
+            for tail in ("", ". 1 запись по запросу 42.", ", 403 получен.", "; измерено по журналу",
+                         ". 100% записей сохранены.", ". 1-я запись создана."):
                 value = number.replace(":", sep) + tail
                 fact(f"measurement/{value}", "Отказ 403", value, None if valid else "expected elapsed_s")
-    for data in ("`<status>403</status>`", "`<status>OK</status>` получен", "Код 403.<br>Причина совпала."):
+    for data in ("`<status>403</status>`", "`<status>OK</status>` получен", "Код 403.<br>Причина совпала.",
+                 "`<empty/>` получен", '`<response code="403"/>`', "Заявка перешла в статус OPEN."):
         fact(f"literal/{data}", data, "4")
     for name in ("Успешно", "Протокол", "PASS"):
         link = f"[{name}](runs/42.md)"

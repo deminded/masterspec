@@ -30,13 +30,16 @@ ROLES = {"prepare", "control", "stimulate", "observe", "restore"}
 TARGET = re.compile(rf"{ARROW}((?:api|cmp|data|scn|ui-view|lp|fn|nfr|rules|alg)-{SLUG}"
                     r"(?:/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?)\x60?")
 INTERNAL = re.compile(r"\b(?:(?:внутренн|диагностическ)\w* (?:журнал|лог)\w*|лог(?:и|ах|ов|ам|е)?|"
-                      r"traces?|logs?|stacktrace|метрик[аиу]|трассировк[аиу])\b", re.I)
+                      r"traces?|logs?|stacktrace|(?:метрик|трассировк)(?:[аиуе]|ах|ам|ой|ами)?)\b", re.I)
 AUDIT = r"журнал\w*\s+аудита"
 DIAGNOSTIC = re.compile(rf"{INTERNAL.pattern}|\b{AUDIT}\b", re.I)
+PARTICIPANT = r"(?:пользователь|клиент|инициатор)"
+VISIBLE_TO = r"доступн\w+\s+(?:клиенту|инициатору|пользователю)"
 PUBLIC_AUDIT = re.compile(
     rf"\b(?:{AUDIT}\s+(?:личного кабинета|пользователя|клиента)|"
-    rf"доступн\w+\s+(?:клиенту|инициатору|пользователю)\s+{AUDIT}|"
-    rf"(?:пользователь|клиент|инициатор)\s+видит\s+в\s+сво[её]м\s+{AUDIT})\b", re.I)
+    rf"{VISIBLE_TO}\s+{AUDIT}|{AUDIT},?\s+{VISIBLE_TO}|"
+    rf"в\s+личном\s+кабинете\s+{PARTICIPANT}\s+видит\s+в\s+{AUDIT}|"
+    rf"{PARTICIPANT}\s+видит\s+в\s+сво[её]м\s+{AUDIT})\b", re.I)
 FIXTURE = re.compile(r"\b(?:(?:correlation[-_]?id|expected-event|time-window|fixture)\s*[:=]|"
                      r"(?:stub|live-e2e|production-like|synthetic|заглушк\w*|"
                      r"operationId|SQL|БД|gRPC|Kafka|HTTP|REST|endpoint|эндпоинт\w*)\b|"

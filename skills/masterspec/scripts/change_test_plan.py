@@ -278,15 +278,21 @@ def check_tasks(tasks: str | TaskDocument, checks):
             f"unknown {sorted(links - checks.keys())}")
 
 
+VERDICT_TOKEN = re.compile(
+    r"\b(?:PASS(?:ED)?|OK|FAIL(?:ED)?|SUCCESS|OBSERVED|N/A|ОК|ПРОЙДЕН[АОЫ]?|УСПЕХ|[a-f0-9]{64})\b"
+    r"|https?://\S+", re.I)
+XML_EMPTY = re.compile(
+    r"""<[a-zA-Z_][\w.:-]*(?:\s+[\w.:-]+\s*=\s*(?:"[^"]*"|'[^']*'))*\s*/>""")
+
+
 def _explanation(value):
     # Raw HTML was rejected when reading the cell. A visible XML payload
     # in code is data, unlike a template placeholder such as <факт>.
-    if re.match(r"<([a-zA-Z_][\w.:-]*)(?:\s[^>]*)?>.+?</\1>", value):
+    if XML_EMPTY.match(value) or re.match(r"<([a-zA-Z_][\w.:-]*)(?:\s[^>]*)?>.+?</\1>", value):
         return True
     # Neither repeating a verdict nor separating the verdicts with <br>
     # turns them into an observation. Ignore bare URLs and revision hashes.
-    value = re.sub(r"\b(?:PASS|OK|FAIL|OBSERVED|N/A|[a-f0-9]{64})\b|https?://\S+", " ", value, flags=re.I)
-    return substantive(value, outcome=True)
+    return substantive(VERDICT_TOKEN.sub(" ", value), outcome=True)
 
 
 def check_review(body, required):
@@ -314,7 +320,8 @@ def _measurement(value: str) -> str | None:
     if re.match(r"\s*(?:[.,]\s*)?\d", suffix):
         # A complete fraction followed by a sentence or a second named
         # quantity is unambiguous. A detached digit ("5, 9") is not.
-        if (match[1].isdigit() or not re.match(r"[.,]\s+\d+\s+[^\W\d_]", suffix)):
+        quantity = r"\d+(?:\s+[^\W\d_]|\s*[%‰](?=$|[\s.,;:!?])|[-‑–][^\W\d_]+\b)"
+        if match[1].isdigit() or not re.match(r"[.,]\s+" + quantity, suffix):
             return None
     return match[1]
 

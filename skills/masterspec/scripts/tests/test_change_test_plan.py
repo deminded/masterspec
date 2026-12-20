@@ -638,7 +638,7 @@ class PlanWorkflowTests(unittest.TestCase):
         c.staged()
         c.write_route()
 
-    def prepare_observations(self, *, history=False, extra_blanks=False):
+    def prepare_observations(self, *, history=False, extra_blanks=False, spaced_deadline=False):
         c = self.c
         c.fixture(open_release=False)
         example = Path(__file__).resolve().parents[2] / "examples/evidence-md-v1"
@@ -646,6 +646,8 @@ class PlanWorkflowTests(unittest.TestCase):
             body = path.read_text(encoding="utf-8")
             if extra_blanks and path.name == "tc-int-demo.md":
                 body = body.replace("\nДанные:", "\n\nДанные:").replace("\n- audit", "\n\n- audit")
+            if spaced_deadline and path.name == "nfr-demo.md":
+                body = body.replace("\ndeadline_s:", "\n\ndeadline_s:")
             if history and path.name == "tc-int-demo.md":
                 body = body.replace("\n\n## Шаг invalid-page",
                                     "\n| history | observe | -> nfr-demo/NFR-AUDIT-01 | Причина отказа |\n\n## Шаг invalid-page")
@@ -663,7 +665,10 @@ class PlanWorkflowTests(unittest.TestCase):
     def test_implementation_distinguishes_decimal_measurements_and_verdict_only_facts(self):
         self.verify_measured_fact("4.25. 1 запись по запросу 42.")
 
-    def verify_measured_fact(self, value):
+    def test_implementation_verifies_literal_xml_and_a_second_percentage(self):
+        self.verify_measured_fact("4.25. 100% записей сохранены.", '`<response code="403"/>`')
+
+    def verify_measured_fact(self, value, response="По запросу 42 получен 403 из-за размера"):
         c = self.c
         self.prepare_observations()
         step = "tc-int-demo#invalid-page"
@@ -693,10 +698,11 @@ class PlanWorkflowTests(unittest.TestCase):
             self.assertIn("elapsed_s", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
             c.cli("record", "certify", "--verdict", "pass", ok=False)
         measured = body.replace("elapsed_s=6", "elapsed_s=" + value)
-        c.write(report, measured.replace("По запросу 42 получен 403 из-за размера", "PASS<br>OK"))
-        self.assertIn("actual evidence", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
+        for verdict in ("OK", "ПРОЙДЕНО", "PASSED", "SUCCESS"):
+            c.write(report, measured.replace("По запросу 42 получен 403 из-за размера", "PASS<br>" + verdict))
+            self.assertIn("actual evidence", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
         c.cli("record", "certify", "--verdict", "pass", ok=False)
-        c.write(report, measured)
+        c.write(report, measured.replace("По запросу 42 получен 403 из-за размера", response))
         self.assertEqual(c.cli("record", "verify", "--verdict", "pass")["next"], "certify")
         c.commit("Verified a decimal measurement")
         self.assertEqual(c.certified()["next"], "release-complete")
@@ -787,7 +793,7 @@ class PlanWorkflowTests(unittest.TestCase):
         case.write_bytes(original)
         self.assertEqual(c.cli("status")["next"], "release-complete")
 
-    def prepare_drain(self, *, drop=True, previous_result=None):
+    def prepare_drain(self, *, drop=True, previous_result=None, proposed_result=None):
         c = self.c
         c.fixture(open_release=False)
         path = "02-specifications/08-test-cases/tc-int-drain.md"
@@ -829,6 +835,8 @@ status: draft
         c.commit("Release")
         flow.release.feature(c.root, "send")
         proposed = step if drop else step.replace("Сверьте", "Сопоставьте") + table
+        if proposed_result is not None:
+            proposed = step.partition("**Ожидаемый результат:**")[0] + "**Ожидаемый результат:**" + proposed_result
         c.staged(outcome=proposed)
         draft = c.change / "change.md"
         c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, path)
@@ -854,6 +862,25 @@ status: draft
             {"path": path, "before_sha256": old, "after_sha256": flow.file_hash(c.specs / path)}]}))
         c.cli("record", "sync")
         c.commit("Publish the revised steps")
+
+    def test_replace_section_can_repair_old_deadline_spacing_with_an_existing_consumer(self):
+        self.prepare_observations(spaced_deadline=True)
+        c = self.c
+        path = "01-requirements/03-nfr/nfr-demo.md"
+        limit = "nfr-demo#NFR-AUDIT-01"
+        step = "tc-int-demo#invalid-page"
+        c.staged(outcome="deadline_s: 5")
+        draft = c.change / "change.md"
+        c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, path)
+                .replace("function | fn-send", "nfr | nfr-demo").replace("## Delivery", "## НФТ NFR-AUDIT-01"))
+        c.write_route("nfr-demo")
+        c.start_review(f"{limit}, {step}, tc-flt-validation/FLT-003")
+        report = c.cli("coverage", "--test-plan")
+        self.assertEqual(report["clauses"], [])
+        self.assertFalse(report["evidence"]["review_required"])
+        self.assertEqual(report["evidence"]["facts"][step + "/audit"]["deadlines"], {limit: 5})
+        c.write_review()
+        self.assertEqual(c.cli("record", "review")["next"], "approval")
 
     def test_replace_section_can_repair_a_previously_legal_observation_list(self):
         self.prepare_observations(extra_blanks=True)
@@ -895,6 +922,15 @@ status: draft
                     link = result["evidence"]["case_ledger"][path]
                     self.assertIn("nfr-queue#NFR-PERF-01", link["before"]["steps"]["drain"])
                     self.assertNotIn("nfr-queue#NFR-PERF-01", link["after"]["steps"]["drain"])
+
+    def test_an_empty_nfr_cannot_borrow_the_ac_outcome_at_review(self):
+        path, _ = self.prepare_drain(proposed_result=(
+            "\n\n   | Итог | Срок -> nfr-queue#NFR-PERF-01 |\n   |---|---|\n"
+            "   | Множества совпадают. -> fn-send#AC-01 | |"))
+        report = self.c.cli("coverage", "--test-plan", ok=False)
+        self.assertIn("observable result", str(report["errors"]))
+        self.assertNotIn("drain", report["evidence"]["case_ledger"][path]["after"]["steps"])
+        self.assertIn("observable result", self.c.cli("record", "review", ok=False)["error"])
 
     def test_wrapping_the_original_result_cannot_waive_the_last_nfr_at_review(self):
         self.prepare_drain(previous_result="Сверка завершилась\n   успешно. ->\n   \u00a0nfr-queue#NFR-PERF-01")

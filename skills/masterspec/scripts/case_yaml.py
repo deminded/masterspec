@@ -30,6 +30,15 @@ def mapping(text: str, *, contract: bool = False, key_lines: dict | None = None,
 
     try:
         value = yaml.load(text, Loader=UniqueLoader)
+    except yaml.MarkedYAMLError as exc:
+        # PyYAML reports coordinates in the sliced front matter. Translate
+        # both ends (which can be the same mark) back to the physical file.
+        marks = (exc.context_mark, exc.problem_mark)
+        for mark in {id(m): m for m in marks if m is not None}.values():
+            mark.line += line_offset
+        at = exc.problem_mark or exc.context_mark
+        where = f"line {at.line + 1}: " if at else ""
+        raise ValueError(f"{where}invalid YAML: {exc}") from exc
     except (yaml.YAMLError, RecursionError) as exc:
         raise ValueError(f"invalid YAML: {exc}") from exc
     if not isinstance(value, dict):

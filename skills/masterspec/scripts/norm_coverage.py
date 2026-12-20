@@ -11,7 +11,7 @@ from change_projection import SCOPE, declared_review_sidecar, h2_title, header_t
 from evidence_markdown import Document, inline_text
 from evidence_profile import (
     ARROW, CLAUSE, DECORATION, FAULT, IDENTIFIER, SLUG, STEP_ID, Step, deadlines, plain as _plain, profile, steps,
-    OPEN_RESULT, source_location, substantive,
+    pending_result, source_location, substantive,
 )
 
 
@@ -51,7 +51,14 @@ def _clause_item(line: str, kind: str, number: int) -> str:
     if kind in ("rules", "nfr", "fn"):
         # Here a list number precedes the ID. In an algorithm or scenario
         # the number itself is the ID and the very next token is the value.
-        item = re.sub(r"^\d+[.)]\s+", "", item)
+        ordinal = re.match(r"[`*_\d.)]+\s+", item)
+        if ordinal and re.fullmatch(r"\d+[.)]", inline_text(ordinal[0].rstrip())):
+            item = item[ordinal.end():]
+        # The value can touch the colon. Render only the decorated ID,
+        # never the attached literal (including its own markup or sign).
+        decorated = re.match(rf"[`*_]+{LABELS[kind]}[`*_]+(?=[:|—–])", item)
+        if decorated and re.fullmatch(LABELS[kind], clean := inline_text(decorated[0])):
+            return clean + item[decorated.end():]
     head = re.match(r"[^\s|]+", item)
     if kind not in LABELS or not head or re.fullmatch(r"(?:[^\W_]|[.:)—–-])+", head[0]):
         return item
@@ -74,12 +81,15 @@ def _clause_item(line: str, kind: str, number: int) -> str:
         probe = inline_text(probe)
     probe = re.sub(r"^(?:>\s*|\[[ xX]\]\s+|[-+*]\s+|#{1,6}\s+|\|\s*)+", "", probe)
     suspect = re.sub(r"[`*_~\\]", "", probe).lstrip("[ ")
+    if kind in ("rules", "nfr", "fn"):
+        suspect = re.sub(r"^(?:\d+[.)]\s*)+", "", suspect)
     if re.match(label, suspect) and not re.match(rf"{label}(?=\s|$|{DELIMITER})", item):
         raise ValueError(f"line {number}: ambiguous {kind} label. Put the plain ID and separator before the text.")
     return item
 
 
-def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None) -> dict[str, list[str]]:
+def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None,
+                 *, baseline=False) -> dict[str, list[str]]:
     """Keep each occurrence, including an empty definition next to a valid one."""
     kind = slug.split("-", 1)[0]
     parts = {}
@@ -89,7 +99,7 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
     document = Document(data.decode("utf-8-sig"))
     if kind == "nfr" and profile(document.source, slug):
         return {f"{slug}#{key}": [f"deadline_s: {seconds}"]
-                for key, (seconds, _) in deadlines(document).items()}
+                for key, (seconds, _) in deadlines(document, old_spacing=baseline).items()}
     for pos, line in enumerate(document.lines):
         if pos in document.heading_tails:
             continue
@@ -163,9 +173,9 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
             for key, entries in parts.items()}
 
 
-def clauses(slug: str, data: bytes, *, reject_duplicates: bool = False) -> dict[str, str]:
+def clauses(slug: str, data: bytes, *, reject_duplicates: bool = False, baseline=False) -> dict[str, str]:
     result = {}
-    for key, entries in _definitions(slug, data).items():
+    for key, entries in _definitions(slug, data, baseline=baseline).items():
         if reject_duplicates and len(entries) > 1:
             raise ValueError(f"ambiguous clause: {key}")
         result[key] = "\n".join(entries)
@@ -182,14 +192,15 @@ def ac_opening(statement: str) -> str:
     return inline_text(first).strip()
 
 
-LOCATOR = (r"(?:§|пп?\.|(?:(?:под)?пункт|протокол|документ|реестр|раздел|приложени|отч[её]т)\w*\b)")
+LOCATOR = (r"(?:§|(?:пп?|стр|табл)\.|(?:(?:под)?пункт|протокол|документ|реестр|раздел|"
+           r"приложени|отч[её]т|страниц|таблиц)\w*\b)")
 LOCATION_START = re.compile(rf"(?:(?:в|во|из|на|по|от|согласно)\s+(?:[\w-]+\s+)?)?{LOCATOR}", re.I)
 QUOTED_TITLE = re.compile(r'«[^»]*»|„[^“]*“|“[^”]*”|"[^"]*"|\[[^]]*\]')
 # Legacy descriptions of a link's behaviour. An arbitrary extension of a
 # document locator is not positive evidence. New authors can always state the
 # outcome explicitly instead of teaching the reader more names of documents.
 LINK_EFFECT = re.compile(
-    r"\b(?:(?:открывает|открывать|вед[её]т|переводит|переносит|показывает|приводит|меняет|становится)"
+    r"\b(?:(?:открывает|открывать|скачивает|вед[её]т|переводит|переносит|показывает|приводит|меняет|становится)"
     r"\s+\w+|(?:не)?видна|недоступна|выделена|подч[её]ркнута|подсвечивается)\b", re.I)
 
 
@@ -200,7 +211,9 @@ def _citation(tail: str) -> bool:
         return True
     if not LOCATION_START.match(location):
         return False
-    text = QUOTED_TITLE.sub(" ", location)
+    # A title is an object of a verb, never the source of the verb.
+    # Keep "открывает «Карточку»" distinct from "в разделе «Открывает карточку»".
+    text = QUOTED_TITLE.sub(lambda m: "объект" if substantive(m[0][1:-1], outcome=True) else " ", location)
     if marker := re.search(r"\bРезультат\s*:", text, re.I):
         return not substantive(text[marker.end():], outcome=True)
     return not LINK_EFFECT.search(text)
@@ -248,7 +261,7 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
             continue
         old_invalid, new_invalid = {}, {}
         with source_location(path):
-            old = _definitions(slug, baseline.get(path, b""), old_invalid)
+            old = _definitions(slug, baseline.get(path, b""), old_invalid, baseline=True)
             new = _definitions(slug, data, new_invalid)
         for key in sorted(old.keys() | new.keys() | old_invalid.keys() | new_invalid.keys()):
             if old.get(key) != new.get(key) or old_invalid.get(key) != new_invalid.get(key):
@@ -286,6 +299,7 @@ class StepBlock(NamedTuple):
     text: str
     prose: str
     rows: tuple[tuple[int, int], ...] = ()
+    nested_bases: frozenset[int] = frozenset()
 
 
 class Action(NamedTuple):
@@ -347,19 +361,28 @@ def actions(text: str | Document, *, strict: bool = False, old_spacing=False):
         # A list item's line range also includes invisible definitions, raw
         # HTML and examples. Only its paragraphs can supply fields or links.
         end = _action_end(document, index)
-        paragraphs = [document.paragraphs[i] for i in range(index, end) if i in document.paragraphs]
+        paragraphs = []
+        nested_bases = set()
         rows = []
         offset = len(prefix[0])
-        for paragraph in paragraphs:
+        for i in range(index, end):
+            if i not in document.paragraphs:
+                continue
+            paragraph = document.paragraphs[i]
+            # A reference explicitly nested under a result item belongs to
+            # that parent. A sibling or a new paragraph gets no such credit.
+            if i in document.list_depth and document.list_depth[i] > document.list_depth[index] + 2:
+                nested_bases.add(offset)
+            paragraphs.append(paragraph)
             rows.extend((offset + a, offset + b) for a, b in paragraph.rows)
             offset += len(paragraph.text) + 1
         block = StepBlock(prefix[0] + "\n".join(p.text for p in paragraphs),
-                          prefix[0] + "\n".join(p.prose for p in paragraphs), tuple(rows))
+                          prefix[0] + "\n".join(p.prose for p in paragraphs), tuple(rows), frozenset(nested_bases))
         # A misindented numbered neighbour can be a lazy continuation in
         # CommonMark. It must not finish the preceding step's paragraph.
         if paragraphs[-1].end > end and (cut := re.search(r"\n[ \t]*\d+[.)]\s+", block.text)):
             block = StepBlock(block.text[:cut.start()], block.prose[:cut.start()],
-                              tuple((a, b) for a, b in rows if b <= cut.start()))
+                              tuple((a, b) for a, b in rows if b <= cut.start()), block.nested_bases)
         yield Action(index, anchors, block, "\n".join(lines[index:min(end, paragraphs[-1].end)]))
 
 
@@ -388,7 +411,9 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
         raise ValueError(f"{sorted(misplaced)}: missing fault reference on the linked step result")
     # A linked placeholder is still pending. Check visible labels before
     # masking link text, without reserving words inside a valid address.
-    if OPEN_RESULT.search(EVIDENCE.sub(" ", fields[3])):
+    # Test a detached ellipsis before masking its neighbour. An ellipsis
+    # attached to a reference is also legal sentence punctuation.
+    if pending_result(EVIDENCE.sub(" ", fields[3])) or re.search(r"(?<!\w)(?:…|\.{3,})(?!\w)", fields[3]):
         raise ValueError("a pending check is not an observable result: resolve it or move it to an open question")
     # Mask the whole reference, including its arrow when the ID is linked.
     observation = list(step.prose[fields.start(3):])
@@ -404,10 +429,20 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
         if EVIDENCE.search(block[start:end]) and not substantive(row, outcome=True):
             raise ValueError("table row with a basis needs an observable result")
         observation[a:b] = row
-    # Do not let a second placeholder turn the first one into a sentence.
-    # Pure address continuations are allowed in old steps with a real outcome.
-    parts = [s for s in "".join(observation).splitlines() if s.strip(DECORATION)]
-    if not parts or any(not substantive(s, outcome=True) for s in parts):
+    # Soft wraps are already joined. Each remaining boundary starts an
+    # independent assertion, even when it contains only a reference.
+    visible = "".join(observation)
+    found = False
+    pos = 0
+    for part in visible.split("\n"):
+        end = pos + len(part)
+        standalone = fields.start(3) + pos not in step.nested_bases
+        if part.strip(DECORATION) or (standalone and EVIDENCE.search(fields[3][pos:end])):
+            if not substantive(part, outcome=True):
+                raise ValueError("missing, generic or reference-only text is not an observable result")
+            found = True
+        pos = end + 1
+    if not found:
         raise ValueError("missing, generic or reference-only text is not an observable result")
     return fields[1].strip(), fields[2].strip(), fields[3].strip()
 
@@ -540,8 +575,9 @@ def fault_sources(after: Snapshot, ref: str, tc: str) -> list[str]:
 class SourceIndex:
     """Resolve the same projected definitions for the route, case inventory and surfaces."""
 
-    def __init__(self, snapshot: Snapshot):
+    def __init__(self, snapshot: Snapshot, *, baseline=False):
         self.data = snapshot
+        self.baseline = baseline
         self.paths = {}
         self.duplicates = set()
         for name in snapshot:
@@ -590,7 +626,7 @@ class SourceIndex:
         if slug not in self._clauses:
             path = self.source(slug)
             with source_location(path):
-                self._clauses[slug] = clauses(slug, self.data[path], reject_duplicates=True)
+                self._clauses[slug] = clauses(slug, self.data[path], reject_duplicates=True, baseline=self.baseline)
         return self._clauses[slug]
 
     def active_source(self, ref: str, factory: str | None = None, *, kind: str = "source") -> dict:

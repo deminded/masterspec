@@ -1,4 +1,4 @@
-"""Replay PR #51 R8 cases on old and candidate code in disposable repositories.
+"""Replay saved-release scenarios on old and candidate code in disposable repositories.
 
 Run python -B replay.py PATH-TO-EXTENSION.zip --report result.json inside a trusted checkout.
 The original c1f0cbf must be available to git archive. Never use an untrusted extension.
@@ -17,6 +17,18 @@ import zipfile
 
 BASELINE = "c1f0cbfd065a3a7df675cbff42dc58b5a09e6de9"
 R8 = "9b9c77b00ba882def7b925474b0166340ec3c63d"
+R11 = "cb7e90046dee4214ae5784e278fa5ffdf76b8d9f"
+LIMIT = "nfr-queue#NFR-PERF-01"
+AC_RESULT = "Множества совпадают. -> fn-send#AC-01"
+NFR_RESULTS = {
+    "header": f"\n\n   | Итог | Срок -> {LIMIT} |\n   |---|---|\n   | {AC_RESULT} | |",
+    "html-header": (f"\n\n   <table><thead><tr><th>Итог</th><th>Срок -> {LIMIT}</th></tr></thead>"
+                    f"<tr><td>{AC_RESULT}</td><td></td></tr></table>"),
+    "ordinal": f"\n\n   | № | Итог | Основание |\n   |---|---|---|\n   | 1 | | -> {LIMIT} -> fn-send#AC-01 |",
+    "ellipsis": f" {AC_RESULT}\n   … -> {LIMIT}",
+    "duration": (f"\n\n   | № | Итог | Основание |\n   |---|---|---|\n"
+                 f"   | 1 | 30 минут | -> {LIMIT} -> fn-send#AC-01 |"),
+}
 LINK = "tc-int-demo#invalid-page"
 FAULT = "tc-flt-validation/FLT-003"
 PATH = "02-specifications/08-test-cases/tc-int-demo.md"
@@ -59,8 +71,8 @@ def replay(suite, kernel, name):
     c = suite.fixtures.WorkflowTest()
     scenario.c = c
     try:
-        if name == "last-obligation":
-            scenario.publish_case(*scenario.prepare_drain())
+        if name == "last-obligation" or name in NFR_RESULTS:
+            scenario.publish_case(*scenario.prepare_drain(proposed_result=NFR_RESULTS.get(name)))
             return check_status(c, kernel, name)
         c.fixture(open_release=False)
         demo = Path(__file__).resolve().parents[3] / "skills/masterspec/examples/evidence-md-v1"
@@ -107,13 +119,15 @@ def check_status(c, kernel, name):
     require(run.returncode == 0, (run.stdout, run.stderr))
     actual = json.loads(run.stdout)
     require(before == tree(c), "reading status changed a completed release")
-    expected = "release-complete" if name in ("normal", "table") else "verify"
+    expected = "release-complete" if name in ("normal", "table", "duration") else "verify"
     checks = actual["checks"]
     require(checks["sync"] == "pass" and actual["next"] == expected, actual)
     if expected == "verify":
         require(all(checks[k] == "stale" for k in ("test_plan", "verify", "certify")), actual)
     if name == "last-obligation":
         require("nfr-queue#NFR-PERF-01: lost the last test step" in actual["reason"], actual)
+    if name in NFR_RESULTS and expected == "verify":
+        require("observable result" in actual["reason"], actual)
     return dict(previous=old["next"], current=actual["next"], history_unchanged=True,
                 checks=checks, reason=actual["reason"])
 
@@ -125,12 +139,14 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--cases", nargs="+", choices=list(CASES), default=list(CASES))
     group.add_argument("--last-obligation", action="store_true", help="replay the R8-1 release on 9b9c77b")
+    group.add_argument("--nfr-results", action="store_true", help="replay R11-2 releases on cb7e900")
     args = parser.parse_args()
     start = time.perf_counter()
     os.environ.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
                       GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     root = Path(__file__).resolve().parents[3]
-    baseline = R8 if args.last_obligation else BASELINE
+    baseline = R8 if args.last_obligation else R11 if args.nfr_results else BASELINE
+    names = ["last-obligation"] if args.last_obligation else NFR_RESULTS if args.nfr_results else args.cases
     report = dict(baseline=baseline, sha256=hashlib.sha256(args.extension.read_bytes()).hexdigest(), cases={})
     with tempfile.TemporaryDirectory(prefix="mspx-transition-") as tmp:
         temp = Path(tmp)
@@ -141,7 +157,7 @@ def main():
             z.extractall(temp / "candidate")
         kernel = temp / "candidate/skills/masterspec/scripts/workflow.py"
         scripts = temp / "old/skills/masterspec/scripts"
-        if args.last_obligation:
+        if args.last_obligation or args.nfr_results:
             # Supply only the new fixture driver, leaving all baseline
             # production code and its validators untouched.
             driver = "tests/test_change_test_plan.py"
@@ -149,7 +165,7 @@ def main():
         sys.path.insert(0, str(scripts / "tests"))
         import test_change_test_plan as suite
         require(Path(suite.flow.__file__).resolve().is_relative_to(scripts), "unexpected baseline")
-        for name in (["last-obligation"] if args.last_obligation else args.cases):
+        for name in names:
             try:
                 result = replay(suite, kernel, name)
             except Exception as exc:
