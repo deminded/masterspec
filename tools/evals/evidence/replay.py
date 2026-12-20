@@ -60,7 +60,7 @@ def replay(suite, kernel, name):
     scenario.c = c
     try:
         if name == "last-obligation":
-            scenario.publish_drain(*scenario.prepare_drain())
+            scenario.publish_case(*scenario.prepare_drain())
             return check_status(c, kernel, name)
         c.fixture(open_release=False)
         demo = Path(__file__).resolve().parents[3] / "skills/masterspec/examples/evidence-md-v1"

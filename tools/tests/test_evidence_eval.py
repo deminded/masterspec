@@ -15,6 +15,25 @@ matrix_spec.loader.exec_module(markup)
 
 
 class EvidenceEvalTest(unittest.TestCase):
+    def test_last_obligation_replay_reaches_the_real_review_gate_without_the_old_git_objects(self):
+        root = Path(__file__).resolve().parents[2]
+
+        def load(name, path):
+            spec = spec_from_file_location(name, root / path)
+            module = module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        replay = load("evidence_replay", "tools/evals/evidence/replay.py")
+        suite = load("plan_fixture", "skills/masterspec/scripts/tests/test_change_test_plan.py")
+        # The historical driver expects a successful review on 9b9c77b.
+        # With today's kernel that very request must fail at the NFR gate,
+        # before a receipt can be created or read.
+        with patch.object(replay, "check_status") as receipt:
+            with self.assertRaisesRegex(AssertionError, "nfr-queue#NFR-PERF-01: lost the last test step"):
+                replay.replay(suite, None, "last-obligation")
+            receipt.assert_not_called()
+
     def test_formatting_preserves_expected_obligations_or_stops_for_the_expected_reason(self):
         result = markup.run()
         self.assertEqual(result["errors"][:5], [])
