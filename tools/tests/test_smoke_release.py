@@ -243,6 +243,27 @@ class ReleaseSmokeTests(unittest.TestCase):
                 self.assertEqual(verdicts, ["fail"])
                 self.assertNotIn("VERDICT: PASS", (change / "implementation-verification.md").read_text(encoding="utf-8"))
 
+    def test_authoring_demo_detects_an_incorrect_request_and_incorrect_persisted_value(self):
+        prepare, run = smoke.prepare_authoring_demo, smoke.run
+
+        def change_request(installed, project):
+            prepare(installed, project)
+            smoke.replace(project / "request.json", '"deadline_s": 8', '"deadline_s": 9')
+
+        def change_written_value(project, *args, **kwargs):
+            result = run(project, *args, **kwargs)
+            if "edit" in args and "--apply" in args:
+                smoke.replace(project / "openspec/changes/audit/change.md", "deadline_s: 8", "deadline_s: 9")
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (patch.object(smoke, "prepare_authoring_demo", side_effect=change_request),
+                  self.assertRaisesRegex(RuntimeError, "Expected demo preview 5 -> 8 seconds")):
+                smoke.exercise_authoring(ROOT, Path(tmp) / "request")
+            with (patch.object(smoke, "run", side_effect=change_written_value),
+                  self.assertRaisesRegex(RuntimeError, "Expected 8 seconds in the installed draft")):
+                smoke.exercise_authoring(ROOT, Path(tmp) / "written")
+
     def test_smoke_checks_the_installed_observation_bindings_and_deadline(self):
         nfr = DEMO + "01-requirements/03-nfr/nfr-demo.md"
         case = DEMO + "02-specifications/08-test-cases/tc-int-demo.md"

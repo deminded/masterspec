@@ -536,12 +536,22 @@ def exercise_authoring(installed, project):
     args = [*edit, "edit", "audit", "--request", "request.json"]
     preview = json.loads(run(project, *args).stdout)
     audit = "tc-int-demo#invalid-page/audit"
+    target = "nfr-demo#NFR-AUDIT-01"
+    expect(preview["target"] == target and preview["before"] == {"deadline_s": 5}
+           and preview["after"] == {"deadline_s": 8}, f"Expected demo preview 5 -> 8 seconds: {preview}")
     expect(preview["impact"] == {audit: ["sources"]} and sha(change) == old, str(preview))
     apply = [*args, "--apply", preview["fingerprint"]]
-    expect(json.loads(run(project, *apply).stdout)["status"] == "applied", "Failed to write draft")
+    applied = json.loads(run(project, *apply).stdout)
+    expect(applied == dict(preview, status="applied"), f"Applied draft differs from preview: {applied}")
     written = sha(change)
+    actual = json.loads(run(project, *edit, "read", "audit", "nfr-demo").stdout)
+    expect(actual["records"] == {target: {"deadline_s": 8}}
+           and actual["base_revision"] == preview["after_revision"]
+           and change.read_text(encoding="utf-8").splitlines().count("deadline_s: 8") == 1,
+           f"Expected 8 seconds in the installed draft: {actual}")
     repeat = json.loads(run(project, *apply).stdout)
-    expect(repeat.get("replay") and written == sha(change) != old and sha(source) == baseline, str(repeat))
+    expect(repeat.get("replay") and repeat["base_revision"] == actual["base_revision"]
+           and written == sha(change) != old and sha(source) == baseline, str(repeat))
     expect(run(project, "git", "status", "--porcelain").stdout.splitlines() == [" M openspec/changes/audit/change.md"],
            "Expected only the demo draft in the working tree")
     read = json.loads(run(project, *edit, "read", "audit", "tc-int-demo").stdout)
