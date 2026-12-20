@@ -37,6 +37,7 @@ def labels(label, separator):
         ("soft-hyphen", label[0] + "\u00ad" + label[1:]), ("narrow", label + "\u200b"),
         ("checkbox", "[ ] " + label), ("quoted", "> " + label),
         ("quoted-item", "> - **" + label + "**"), ("joiner", label + "\u2060"),
+        ("code-tag", f"`<b>{label}</b>`"), ("escaped-tag", f"&lt;b&gt;{label}&lt;/b&gt;"),
     ):
         yield kind, variant + separator, False
 

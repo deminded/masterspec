@@ -910,8 +910,8 @@ status: draft
         import case_index
         read = case_index.previous_evidence
 
-        def lossy(index, path):
-            view = read(index, path)
+        def lossy(index, path, **options):
+            view = read(index, path, **options)
             if path.endswith("tc-int-drain.md"):
                 view["steps"] = {"drain": ["fn-send#AC-01"]}
             return view

@@ -68,6 +68,10 @@ def _clause_item(line: str, kind: str, number: int) -> str:
     # address or to compare thresholds. Formatting controls (e.g. a soft
     # hyphen from a clipboard) can occur inside an otherwise ordinary ID.
     probe = "".join(c for c in inline_text(item) if unicodedata.category(c) != "Cf")
+    # A pasted code span or escaped markup can leave literal tags around
+    # the identifier. Inspect them only for rejection, never for parsing.
+    if "<" in probe or "&" in probe:
+        probe = inline_text(probe)
     probe = re.sub(r"^(?:>\s*|\[[ xX]\]\s+|[-+*]\s+|#{1,6}\s+|\|\s*)+", "", probe)
     suspect = re.sub(r"[`*_~\\]", "", probe).lstrip("[ ")
     if re.match(label, suspect) and not re.match(rf"{label}(?=\s|$|{DELIMITER})", item):
@@ -385,7 +389,7 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
     # A linked placeholder is still pending. Check visible labels before
     # masking link text, without reserving words inside a valid address.
     if OPEN_RESULT.search(EVIDENCE.sub(" ", fields[3])):
-        raise ValueError("pending check in an observable result: resolve it or move it to an open question")
+        raise ValueError("a pending check is not an observable result: resolve it or move it to an open question")
     # Mask the whole reference, including its arrow when the ID is linked.
     observation = list(step.prose[fields.start(3):])
     for match in references:

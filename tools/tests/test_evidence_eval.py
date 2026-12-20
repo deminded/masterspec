@@ -18,7 +18,7 @@ class EvidenceEvalTest(unittest.TestCase):
     def test_formatting_preserves_expected_obligations_or_stops_for_the_expected_reason(self):
         result = markup.run()
         self.assertEqual(result["errors"][:5], [])
-        self.assertGreaterEqual(len(result["results"]), 785)
+        self.assertGreaterEqual(len(result["results"]), 817)
         self.assertEqual(set(result["counts"]), {"preserved", "refused"})
 
     def test_markup_evaluation_detects_disabled_production_checks_and_unrelated_errors(self):
