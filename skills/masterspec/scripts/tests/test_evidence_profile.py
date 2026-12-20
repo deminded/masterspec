@@ -282,6 +282,9 @@ class ObservationReviewTest(unittest.TestCase):
         path = "01-requirements/02-functions/fn-card.md"
         check = {"D1": plan.Check((key,), "блокер", "Перейдите по ссылке", "Цвет изменился")}
         for text in ("в меню становится красной.", "в документе становится красной.",
+                     "в разделе 3 открывает карточку клиента.", "в документе «Заказы» открывает карточку.",
+                     "в протоколе встречи от 12 мая, при нажатии открывает карточку клиента.",
+                     "в разделе 3.2 документа «Заказы» видна только владельцу.",
                      "в карточке клиента меняет цвет на красный."):
             data = {path: (prefix + "- AC-01: Ссылка на AC-01 " + text).encode()}
             result = review.review(data, data, check, "")
@@ -292,6 +295,9 @@ class ObservationReviewTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "AC-01"):
                 review.published(data, check, "", {})
         for text in ("[Архив](old.md)", "Ссылка на AC-01 в протоколе встречи от 12 мая, копия приложена.",
+                     "Ссылка на AC-01 в протоколе заседания комиссии.",
+                     "Ссылка на AC-01 — раздел 3 протокола встречи от 12 мая.",
+                     "Ссылка на AC-01 в п. 3 протокола встречи от 12 мая [копия доступна в архиве].",
                      "Ссылка на AC-01 согласно пункту 3 протокола.", "\n<div hidden>\n\nЕсть запись.\n\n</div>"):
             data = (prefix + "### AC-01\n" + text).encode()
             self.assertIsNotNone(definition_error(key, clauses("fn-card", data)[key]), text)
@@ -425,6 +431,20 @@ class ObservationReviewTest(unittest.TestCase):
             changed = {**DATA, path: DATA[path].replace(old.encode(), new.encode())}
             with self.subTest(path=path):
                 self.assertEqual(set(review.review(DATA, changed, CHECKS, "")["review_required"]), {RESPONSE, AUDIT})
+
+    def test_literal_change_invalidates_the_result_and_its_dependent_after_publication(self):
+        for old, new in ((b"`client__id`", b"`clientid`"), (b"`10**2`", b"`102`")):
+            with self.subTest(old=old):
+                before = {**DATA, ALG: DATA[ALG].replace(b"100", old)}
+                after = {**DATA, ALG: DATA[ALG].replace(b"100", new)}
+                prior = review.review(before, before, CHECKS, "")["revisions"]
+                changed = review.review(before, after, CHECKS, "")
+                self.assertEqual(coverage_keys(before, after), [RULE])
+                self.assertEqual(set(changed["review_required"]), {RESPONSE, AUDIT})
+                self.assertEqual(changed["observations"][AUDIT]["changes"], ["depends_on"])
+                with self.assertRaisesRegex(ValueError, "audit"):
+                    review.published(after, CHECKS, "", prior)
+                self.assertEqual(review.published(after, CHECKS, "", changed["revisions"]), changed["facts"])
 
     def test_change_via_catalog_only_is_discovered_without_a_direct_link(self):
         baseline = updated(TEXT.replace("-> alg-page/rule-9", "-> fn-list").replace(" -> " + RULE, ""))

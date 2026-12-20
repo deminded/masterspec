@@ -318,6 +318,36 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(coverage_keys({"fn-card.md": body.encode()},
                                        {"fn-card.md": body.replace("10", "20").encode()}), ["fn-card#AC-03"])
 
+    def test_setext_rule_and_nfr_titles_own_their_values_and_own_body_only(self):
+        for slug, label in (("nfr-window", "NFR-PERF-01"), ("rules-window", "R-01")):
+            path, key = slug + ".md", slug + "#" + label
+            for underline in ("---", "==="):
+                for title in (f"{label}: Не дольше 5 секунд.", f"**{label}**: Не дольше\n5 секунд.",
+                              f"`{label}`"):
+                    with self.subTest(slug=slug, underline=underline, title=title):
+                        value = (f"## Сроки\n\n{title}\n{underline}\n\nПредел 7 секунд.\n\n"
+                                 f"Примечание\n{underline}\n\nПример 99.\n").encode()
+                        self.assertEqual(list(clauses(slug, value)), [key])
+                        for old in (b"5", b"7"):
+                            if old in value:
+                                changed = {path: value.replace(old, b"8")}
+                                self.assertEqual(coverage_keys({path: value}, changed), [key])
+                                self.assertIn(key, " ".join(check_coverage({path: value}, changed, "")))
+                        self.assertFalse(coverage_keys({path: value}, {path: value.replace(b"99", b"98")}))
+
+    def test_literals_survive_label_markup_and_clause_comparison(self):
+        for slug, start, label in (("alg-page", "## Правила\n9. ", "rule-9"),
+                                   ("rules-page", "| `R-01` | ", "R-01"),
+                                   ("fn-page", "## Критерии приёмки\n- **AC-01**: ", "AC-01"),
+                                   ("nfr-page", "### **NFR-01:** ", "NFR-01")):
+            for old, new in (("`client__id`", "`clientid`"), ("`10**2`", "`102`"),
+                             ("``a`b__c``", "``a`bc``"), ("client__id", "clientid"), ("`a  b`", "`a b`")):
+                with self.subTest(slug=slug, old=old):
+                    body = start + "Применить " + old + "."
+                    path, key = slug + ".md", slug + "#" + label
+                    self.assertIn(old, clauses(slug, body.encode())[key])
+                    self.assertEqual(coverage_keys({path: body.encode()}, {path: body.replace(old, new).encode()}), [key])
+
     def test_result_requires_text_beyond_structure_placeholders_and_links(self):
         first = CASE + STEP.partition("   - Обработчик")[0]
         for tail in (f'\n   [архив]: ./old.md "Отказ 403. -> {FAULT} в версии 4.1"',

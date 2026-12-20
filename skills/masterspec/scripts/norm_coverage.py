@@ -36,6 +36,13 @@ def bad_references(text: str):
             yield token[1]
 
 
+def _clause_item(line: str) -> str:
+    """Unwrap only a leading label. The rest, including code literals, identifies the norm."""
+    item = re.sub(r"^(?:(?:#{1,6}|[-+*])\s+|\|\s*)", "", line.strip())
+    return re.sub(r"^(?:\d+[.)]\s+)?(?:\*\*|__|`)+[a-zA-ZВ0-9-]+[.):]?(?:\*\*|__|`)*",
+                  lambda match: _plain(match[0]), item)
+
+
 def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None) -> dict[str, list[str]]:
     """Keep each occurrence, including an empty definition next to a valid one."""
     kind = slug.split("-", 1)[0]
@@ -53,18 +60,24 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
         if not line.strip():
             paragraph_break = True
             continue
-        # A Setext heading owns its title, including the first line. An AC
-        # paragraph underlined by a legacy separator still owns its thresholds.
-        if pos in document.sections and not (kind == "fn" and re.match(r"^(?:AC-|A\d)", _plain(line))
-                                               and pos + 1 in document.heading_tails):
-            title = document.sections[pos]
-            section = re.sub(r"^\d+[.)]\s+", "", _plain(title)).casefold()
+        # A section boundary always ends the preceding clause. A Markdown
+        # heading can also start a new one. Setext uses its whole title and
+        # excludes just the underline, including in an H1.
+        heading = document.headings.get(pos, 0)
+        if pos in document.sections:
             current = None
-            if pos + 1 in document.heading_tails or not title:
+            if not heading:  # HTML or hidden heading
+                section = None
                 continue
-        elif pos in document.sections:
-            line = " ".join(document.lines[pos:document.heading_end[pos] - 1])
-        item = re.sub(r"^(?:(?:#{1,6}|[-+*])\s+|\|\s*)", "", _plain(line))
+            setext = pos + 1 in document.heading_tails
+            if setext:
+                line = " ".join(document.lines[pos:document.heading_end[pos] - 1])
+            # Old AC paragraphs sometimes end immediately above a separator.
+            if not (setext and kind == "fn" and re.match(r"^(?:AC-|A\d)", _clause_item(line))):
+                section = re.sub(r"^\d+[.)]\s+", "", document.sections[pos]).casefold()
+                if kind not in ("rules", "nfr"):
+                    continue
+        item = _clause_item(line)
         clause = None
         destination = parts
         if kind == "alg" and section == "правила":
@@ -91,15 +104,14 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
                     current = None
                     continue
                 destination, clause, match = malformed, bare[1], bare
-        heading = re.match(r"^ {0,3}(#{1,6})\s", line)
         if clause:
             current = [item[match.end():]]
             destination.setdefault(slug + "#" + clause, []).append(current)
-            clause_level = len(heading[1]) if heading else 0
+            clause_level = heading
             indent = len(line) - len(line.lstrip())
             paragraph_break = False
             continue
-        elif heading and (not clause_level or len(heading[1]) <= clause_level):
+        elif heading and (not clause_level or heading <= clause_level):
             current = None
         elif current and not clause_level and len(line) - len(line.lstrip()) <= indent:
             # Markdown permits wrapping an existing paragraph without indent.
@@ -110,7 +122,7 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
         if current:
             current.append(line)
         paragraph_break = False
-    return {key: ["\n".join(" ".join(line.split()) for line in lines if line.strip()) for lines in entries]
+    return {key: ["\n".join(line.strip() for line in lines if line.strip()) for lines in entries]
             for key, entries in parts.items()}
 
 
@@ -133,24 +145,28 @@ def ac_opening(statement: str) -> str:
     return inline_text(first).strip()
 
 
+LOCATOR = (r"(?:§|пп?\.|(?:(?:под)?пункт|протокол|документ|реестр|раздел|приложени|отч[её]т)\w*\b)")
+LOCATION_START = re.compile(rf"(?:(?:в|во|из|на|по|от|согласно)\s+(?:[\w-]+\s+)?)?{LOCATOR}", re.I)
+LOCATION_PART = re.compile(
+    rf"{LOCATOR}|[\s.,;:№!?–—-]+|\d+|«[^»]*»|„[^“]*“|“[^”]*”|\"[^\"]*\""
+    r"|\((?:[^()]|\([^()]*\))*\)|\[[^]]*\]"
+    r"|(?:от|к|встречи|заседания|совещания|комиссии|рабочей группы|согласования|требований(?: к [\w-]+)?|"
+    r"января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|года|г|"
+    r"копия (?:приложена|(?:доступна )?в архиве))\b", re.I)
+
+
 def _citation(tail: str) -> bool:
-    """Recognize source locators. A syntactically complete sentence still needs review."""
-    location = tail.split(",", 1)[0].strip().rstrip(".!?")
+    """Reject only a complete locator. Text following it still needs a human decision."""
+    location = tail.lstrip(" \t:—–-").rstrip(".!?")
     if not location or re.fullmatch(r"выше|ниже|здесь|там же", location, re.I):
         return True
-    locator = re.match(r"^(?:(?:в|во|из|на|по|от|согласно)\s+)?"
-                       r"(?:§|пп?\.|(?:под)?пункт\w*\b|(?:\w+\s+)?"
-                       r"(?:протокол|документ|реестр|раздел|приложени|отч[её]т)\w*\b)", location, re.I)
-    if not locator:
+    head = LOCATION_START.match(location)
+    if not head:
         return False
-    # A date or a closed parenthetical note can end the locator. Free text
-    # beyond that boundary is for the reviewer, regardless of verb or tense.
-    date = re.search(r"\bот\s+\d+(?:\.\d+)*\s*(?:[а-яё]+(?:\s+\d{4}(?:\s+года)?)?)?", location, re.I)
-    boundary = max(date.end() if date else 0, location.rfind(")") + 1)
-    if boundary:
-        return not substantive(location[boundary:])
-    suffix = location[locator.end():].strip()
-    return (not suffix or bool(re.match(r"^(?:[№§\d«„]|встречи$|согласования\b)", suffix, re.I)))
+    pos = head.end()
+    while part := LOCATION_PART.match(location, pos):
+        pos = part.end()
+    return pos == len(location)
 
 
 def definition_error(key: str, statement: str) -> str | None:

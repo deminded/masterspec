@@ -188,7 +188,7 @@ class Document:
         self.list_items: dict[int, int] = {}  # start -> exclusive end
         self.list_depth: dict[int, int] = {}
         self.item_comments: dict[int, list[str]] = {}
-        self.headings = set()
+        self.headings: dict[int, int] = {}  # first title line -> level, including Setext
         self.sections: dict[int, str] = {}  # top-level H1 resets the current H2
         self.heading_end: dict[int, int] = {}
         self.heading_tails = set()
@@ -227,7 +227,7 @@ class Document:
             elif token.type == "heading_open":
                 begin, end = token.map
                 if not html.hidden:
-                    self.headings.add(begin)
+                    self.headings[begin] = int(token.tag[1:])
                 self.heading_end[begin] = end
                 if token.tag in ("h1", "h2"):
                     # The inline content excludes both ATX and Setext delimiters.
