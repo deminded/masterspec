@@ -21,6 +21,9 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_extension
+
 
 FN = "01-requirements/02-functions/fn-credits.md"
 TC = "01-requirements/08-test-cases/tc-acc-credits.md"
@@ -601,8 +604,25 @@ route_input: "{route_input}"
     action("status", next_step="release-complete")
 
 
+def check_fingerprint(package):
+    """Compare the full package to the trusted build inputs before extracting any code."""
+    root = Path(__file__).resolve().parents[1]
+    _, paths = build_extension.inventory(root)
+    expected = {name: (mode, hashlib.sha256(data).hexdigest())
+                for name, data, mode in build_extension.payload(root, paths)}
+    actual = {}
+    for entry in package.infolist():
+        name = entry.filename
+        expect(name not in actual, f"Duplicate file in package fingerprint: {name}")
+        actual[name] = (entry.external_attr >> 16, hashlib.sha256(package.read(entry)).hexdigest())
+    changed = sorted(name for name in expected.keys() | actual.keys() if expected.get(name) != actual.get(name))
+    expect(not changed, f"Package fingerprint differs from this checkout: {', '.join(changed)}")
+    manifest = json.dumps(actual, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(manifest).hexdigest()
+
+
 def check_test_plan_artifacts(package):
-    """Exercise the actual archive, even when it came from a different checkout."""
+    """Check the release contract independently of the source inventory."""
     files = {
         "commands/mspx-test-plan.md": ("`mspx:test-plan`",),
         "skills/test-plan/SKILL.md": ("templates/test-plan.md", "examples/pagination.md", "examples/spec-only.md"),
@@ -632,11 +652,11 @@ def check_test_plan_artifacts(package):
 def check_evidence_example(installed):
     """Run the shipped reader and compare its output with the example's fixed contract."""
     kernel = installed / "skills/masterspec"
-    result = run(kernel / "scripts", PY, "-B", "-c", """
+    result = run(kernel / "scripts", PY, "-B", "-c", r"""
 import json, sys
 from pathlib import Path
 from case_index import read_snapshot
-from change_test_plan import Check
+from change_test_plan import Check, check_results
 from evidence_review import review
 snapshot = read_snapshot(Path(sys.argv[1]))
 checks = {key: Check((step,), "блокер", "Запросить список", "Получить отказ")
@@ -644,7 +664,28 @@ checks = {key: Check((step,), "блокер", "Запросить список",
 view = review(snapshot, snapshot, checks, "")
 bindings = {key: [item["after"]["refs"], sorted(item["after"]["depends_on"])]
             for key, item in view["observations"].items()}
-print(json.dumps(dict(errors=view["errors"], facts=view["facts"], bindings=bindings)))
+def probe(value, observation):
+    body = f'''## Результаты тест-плана
+| ID | Результат | Свидетельство |
+|---|---|---|
+| T | PASS | Запрос отклонён |
+| A | PASS | Клиент видит причину |
+
+## Факты наблюдений
+| Проверка | Наблюдение | Источник | Результат | Факт |
+|---|---|---|---|---|
+| T | tc-int-demo#invalid-page/response | исполнение | PASS | {observation} |
+| T | tc-int-demo#invalid-page/audit | исполнение | PASS | Причина записана, elapsed_s={value} |
+| A | tc-acc-list#limit/reason | исполнение | PASS | Видна причина отказа |
+'''
+    try:
+        check_results(body, checks, facts=view["facts"], route="implementation")
+    except ValueError as exc:
+        return next((item for item in ("expected elapsed_s", "actual evidence") if item in str(exc)), str(exc))
+    return "accepted"
+
+probes = [probe("5,0", "Отказ 403"), probe("5,9", "Отказ 403"), probe("4", "PASS<br>OK")]
+print(json.dumps(dict(errors=view["errors"], facts=view["facts"], bindings=bindings, probes=probes)))
 """, kernel / "examples/evidence-md-v1")
     actual = json.loads(result.stdout)
     reason = "tc-acc-list#limit/reason"
@@ -653,12 +694,22 @@ print(json.dumps(dict(errors=view["errors"], facts=view["facts"], bindings=bindi
     limit = "nfr-demo#NFR-AUDIT-01"
     expected = {
         "errors": [],
+        "probes": ["accepted", "expected elapsed_s", "actual evidence"],
         "bindings": {reason: [["fn-list#AC-06"], []], response: [["alg-page#rule-9", "tc-flt-validation/FLT-003"], []],
                      audit: [[limit], ["response"]]},
         "facts": {reason: {"checks": ["A"], "deadlines": {}}, response: {"checks": ["T"], "deadlines": {}},
                   audit: {"checks": ["T"], "deadlines": {limit: 5}}},
     }
     expect(actual == expected, f"Unexpected installed md-v1 observations: {actual}")
+
+
+def check_installed_examples(installed, temp):
+    examples = installed / "skills/test-plan/examples"
+    filled = temp / "test-plan.md"
+    write(filled, fixture_plan(installed))
+    check_fixture_plan(installed / "skills/masterspec/scripts", filled,
+                       examples / "pagination.md", examples / "spec-only.md")
+    check_evidence_example(installed)
 
 
 def main():
@@ -673,14 +724,10 @@ def main():
         installed = temp / "extension"
         with ZipFile(args.zip) as package:
             check_test_plan_artifacts(package)
+            fingerprint = check_fingerprint(package)
+            print(f"PASS package fingerprint SHA256={fingerprint}", flush=True)
             package.extractall(installed)
-        # Fail before exercising projects if template and parser disagree.
-        examples = installed / "skills/test-plan/examples"
-        filled = temp / "test-plan.md"
-        write(filled, fixture_plan(installed))
-        check_fixture_plan(installed / "skills/masterspec/scripts", filled,
-                           examples / "pagination.md", examples / "spec-only.md")
-        check_evidence_example(installed)
+        check_installed_examples(installed, temp)
         print("PASS md-v1: installed acceptance, response and dependent audit with a 5 s deadline", flush=True)
         exercise_cases(installed, temp / "migration")
         print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)

@@ -8,7 +8,7 @@ import tempfile
 import textwrap
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_STORED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +38,48 @@ def smoke_archive(path, *, missing=(), edits=None):
 
 
 class ReleaseSmokeTests(unittest.TestCase):
+    def test_fingerprint_compares_all_installed_files_to_the_checkout_before_execution(self):
+        scenario = DEMO + "02-specifications/02-scenarios/scn-validation.md"
+        guide = KERNEL + "references/evidence-md-v1.md"
+        parser = KERNEL + "scripts/change_test_plan.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "changed.zip"
+            source = smoke.build_extension.build(ROOT, Path(tmp) / "current.zip")
+            with ZipFile(source) as original:
+                digest = smoke.check_fingerprint(original)
+                self.assertRegex(digest, "^[0-9a-f]{64}$")
+                files = [(entry, original.read(entry)) for entry in original.infolist()]
+            for name, edit in (
+                (None, None),  # Compression and order are not part of the installed payload.
+                (scenario, lambda data: data.split(b"\n---\n", 1)[0] + b"\n---\n"),
+                (guide, lambda data: data.split("- Для `implementation` приложи".encode())[0]),
+                (parser, lambda data: data.replace(b'elapsed.replace(",", ".")', b'elapsed.split(",")[0]')),
+                ("CHANGELOG.md", lambda data: None),
+                ("extra.py", None),
+            ):
+                with self.subTest(name=name), ZipFile(path, "w") as package:
+                    for entry, data in reversed(files):
+                        if entry.filename == name:
+                            changed = edit(data)
+                            self.assertNotEqual(changed, data)
+                            if changed is None:
+                                continue
+                            data = changed
+                        package.writestr(entry, data, compress_type=ZIP_STORED)
+                    if name == "extra.py":
+                        package.writestr(name, b"")
+                if not name:
+                    with ZipFile(path) as package:
+                        self.assertEqual(smoke.check_fingerprint(package), digest)
+                    continue
+                with self.subTest(name=name), patch.object(sys, "argv", ["smoke_release.py", str(path)]), \
+                        patch.object(smoke.shutil, "which", return_value="openspec"), \
+                        patch.object(ZipFile, "extractall") as extract, patch.object(smoke, "run") as run:
+                    with self.assertRaisesRegex(RuntimeError, "fingerprint.*" + name):
+                        smoke.main()
+                    extract.assert_not_called()
+                    run.assert_not_called()
+
     def test_entire_publication_has_an_oracle_independent_of_the_installed_parser(self):
         for route, passport in (("implementation", "01-requirements/01-system/as-billing.md"),
                                 ("spec-only", "01-requirements/01-system/asn-factory.md")):
@@ -157,13 +199,10 @@ class ReleaseSmokeTests(unittest.TestCase):
             with self.subTest(change=new), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "changed.zip"
                 smoke_archive(path, edits={template: original.replace(old, new)})
-                with patch.object(sys, "argv", ["smoke_release.py", str(path)]), \
-                        patch.object(smoke.shutil, "which", return_value="openspec"), \
-                        patch.object(smoke, "exercise_cases") as cases, patch.object(smoke, "exercise") as exercise:
-                    with self.assertRaisesRegex(RuntimeError, reason):
-                        smoke.main()
-                    cases.assert_not_called()
-                    exercise.assert_not_called()
+                with ZipFile(path) as package:
+                    package.extractall(Path(tmp) / "extension")
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    smoke.check_installed_examples(Path(tmp) / "extension", Path(tmp))
 
     def test_evidence_contains_the_observed_value_not_the_baseline_literal(self):
         run = subprocess.CompletedProcess([], 1, "test_ac01 [-2, -7]\ntest_ac01 [0, 0]\ntest_ac01 [2, 2]\n",
@@ -205,21 +244,24 @@ class ReleaseSmokeTests(unittest.TestCase):
     def test_smoke_checks_the_installed_observation_bindings_and_deadline(self):
         nfr = DEMO + "01-requirements/03-nfr/nfr-demo.md"
         case = DEMO + "02-specifications/08-test-cases/tc-int-demo.md"
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "changed.zip"
-            for name, old, new in ((nfr, "deadline_s: 5", "deadline_s: 6"),
-                                   (case, " (зависит от response)", ""), (case, "- response:", "- reject:")):
-                text = (ROOT / name).read_text(encoding="utf-8").replace(old, new)
+        parser = KERNEL + "scripts/change_test_plan.py"
+        smoke.check_evidence_example(ROOT)
+        for name, old, new in ((nfr, "deadline_s: 5", "deadline_s: 6"),
+                               (case, " (зависит от response)", ""), (case, "- response:", "- reject:"),
+                               (parser, 'elapsed.replace(",", ".")', 'elapsed.split(",")[0]'),
+                               (parser, "and _explanation(cell.prose)", "and bool(cell.prose)")):
+            with self.subTest(old=old), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "changed.zip"
+                original = (ROOT / name).read_text(encoding="utf-8")
+                self.assertIn(old, original)
+                text = original.replace(old, new)
                 if new == "- reject:":
                     text = text.replace("зависит от response", "зависит от reject")
-                with self.subTest(old=old), patch.object(sys, "argv", ["smoke_release.py", str(path)]), \
-                        patch.object(smoke.shutil, "which", return_value="openspec"), \
-                        patch.object(smoke, "exercise_cases") as cases, patch.object(smoke, "exercise") as exercise:
-                    smoke_archive(path, edits={name: text})
-                    with self.assertRaisesRegex(RuntimeError, "md-v1"):
-                        smoke.main()
-                    cases.assert_not_called()
-                    exercise.assert_not_called()
+                smoke_archive(path, edits={name: text})
+                with ZipFile(path) as package:
+                    package.extractall(Path(tmp) / "extension")
+                with self.assertRaisesRegex(RuntimeError, "Unexpected installed md-v1 observations"):
+                    smoke.check_evidence_example(Path(tmp) / "extension")
 
     def test_incomplete_archive_stops_before_running_fixture_projects(self):
         required = ("commands/mspx-test-plan.md", "skills/test-plan/SKILL.md",

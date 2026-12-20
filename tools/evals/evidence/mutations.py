@@ -66,6 +66,7 @@ def main():
         installed = Path(tmp) / "extension"
         with ZipFile(args.extension) as package:
             smoke.check_test_plan_artifacts(package)
+            report["fingerprint"] = smoke.check_fingerprint(package)
             package.extractall(installed)
         for route in ("spec-only", "implementation"):
             for variant in ("table", "hidden"):
