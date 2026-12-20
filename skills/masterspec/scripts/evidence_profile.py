@@ -17,12 +17,14 @@ IDENTIFIER = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
 FAULT = rf"tc-flt-{SLUG}/FLT-[A-Z0-9]+(?:-[A-Z0-9]+)*"
 # A Markdown soft wrap is folded by the inline reader. Never cross hard
 # breaks, list items, paragraphs or cells to assemble a new reference.
-ARROW = r"(?:->|→)[ \t\u00a0\u202f]*`?"
+# All Unicode space separators, but never a newline or a structural break.
+ARROW = r"(?:->|→)[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]*`?"
 CLAUSE = (rf"(?:fn-{SLUG}#(?:AC-{IDENTIFIER}|A[0-9]+)|nfr-{SLUG}#NFR-{IDENTIFIER}|"
           rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#branch-[0-9]+)")
 DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
 GENERIC_RESULT = re.compile(r"\b(?:(?:всё|все|система)\s+)?(?:(?:работает|обработано)\s+)?"
                             r"(?:успешно|корректно|как\s+ожидается|как\s+ожидалось|корректный\s+результат)\b", re.I)
+OPEN_RESULT = re.compile(r"\b(?:TODO|TC-TODO|MIGRATE-TODO|TBD|OPEN|DEFERRED|placeholder)\b", re.I)
 
 
 def plain(text: str) -> str:
@@ -36,6 +38,8 @@ def substantive(text: str, *, allow_na: bool = False, outcome: bool = False) -> 
     if allow_na:
         value = re.sub(r"^N/A\s*[—–:-]\s*", "", value, flags=re.I)
     if outcome:
+        if OPEN_RESULT.search(value):
+            return False
         # A series of stock phrases joined by punctuation is still empty.
         value = GENERIC_RESULT.sub(" ", value)
         value = re.sub(r"\b(?:и|или|and|or)\b", " ", value, flags=re.I).strip(DECORATION)

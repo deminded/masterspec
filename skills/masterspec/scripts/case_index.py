@@ -309,9 +309,9 @@ def check_changes(before: Snapshot, after: Snapshot, route: str) -> list[str]:
         case = index.case(path)
         if case.active:
             if before.get(path) != after[path]:
-                errors.extend(f"{case.slug}: {error}" for error in case.errors)
+                errors.extend(f"{path}: {error}" for error in case.errors)
             elif not case.legacy and case.errors:
-                errors.extend(f"{case.slug}: {error}" for error in case.errors if error not in previous.case(path).errors)
+                errors.extend(f"{path}: {error}" for error in case.errors if error not in previous.case(path).errors)
     for path, data in after.items():
         if not path.startswith(TC_DIRS[1] + "tc-flt-") or not path.endswith(".md"):
             continue

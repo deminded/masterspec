@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import cache
 from html.parser import HTMLParser
+from itertools import accumulate
 from pathlib import Path
 import re
 from typing import NamedTuple
@@ -75,6 +76,13 @@ def report_cell(text, env) -> ReportCell:
     return ReportCell("".join(visible).strip(), "".join(prose).strip(), receipt)
 
 
+class Paragraph(NamedTuple):
+    end: int
+    text: str
+    prose: str  # Links and table headings masked at the same offsets as in text.
+    rows: tuple[tuple[int, int], ...] = ()  # body row spans, in characters
+
+
 class _HTML(HTMLParser):
     """Keep the visibility of a container across Markdown block boundaries."""
 
@@ -86,9 +94,34 @@ class _HTML(HTMLParser):
         self.code_depth = 0
         self.links = 0
         self.headers = 0
+        self.fragment()
+
+    def fragment(self):
+        # Container visibility carries over between blocks. The projection
+        # and the row coordinates belong to this fragment only.
         self.boundary = False
         self.parts = []
         self.prose = []
+        self.rows = []
+        self.row_start = None
+
+    def newline(self):
+        if not self.hidden:
+            self.parts.append("\n")
+            self.prose.append("\n")
+
+    def finish_row(self):
+        if self.row_start is not None:
+            self.rows.append((self.row_start, len(self.parts)))
+            self.row_start = None
+
+    def paragraph(self, end):
+        self.finish_row()
+        rows = ()
+        if self.rows:
+            offsets = list(accumulate(map(len, self.parts), initial=0))
+            rows = tuple((offsets[a], offsets[b]) for a, b in self.rows)
+        return Paragraph(end, "".join(self.parts), "".join(self.prose), rows)
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -96,8 +129,13 @@ class _HTML(HTMLParser):
             self.boundary = True
         if tag in self.VOID:
             if tag in ("br", "hr"):
-                self.handle_data("\n")
+                self.newline()
             return
+        if tag == "tr":
+            self.finish_row()
+            self.newline()
+        if tag == "td" and not self.hidden and not self.headers and self.row_start is None:
+            self.row_start = len(self.parts)
         if tag == "code":
             self.code_depth += 1
         if tag == "a":
@@ -119,26 +157,23 @@ class _HTML(HTMLParser):
             self.headers -= 1
         if self.hidden and self.hidden[-1] == tag:
             self.hidden.pop()
-        if tag in ("div", "p", "li", "tr", "td", "th", "thead", "caption"):
-            self.handle_data("\n")
+        if tag in ("tr", "table"):
+            self.finish_row()
+        if tag in ("div", "p", "li", "tr", "td", "th", "thead", "caption", "table"):
+            self.newline()
 
     def handle_data(self, data):
         if not self.hidden:
+            # In ordinary HTML text a source wrap is a space. Structural
+            # boundaries (<br>, cells and blocks) are emitted separately.
+            data = data.replace("\n", " ")
             self.parts.append(data)
             self.prose.append(" " * len(data) if self.links or self.headers else data)
 
     def block(self, token):
-        self.parts.clear()
-        self.prose.clear()
-        self.boundary = False
+        self.fragment()
         self.feed(token.content)
-        return Paragraph(token.map[1], "".join(self.parts), "".join(self.prose))
-
-
-class Paragraph(NamedTuple):
-    end: int
-    text: str
-    prose: str  # Links and table headings masked at the same offsets as in text.
+        return self.paragraph(token.map[1])
 
 
 def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[str]]:
@@ -148,8 +183,9 @@ def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[s
     Links supply their visible labels for address resolution, but a link
     alone cannot be the observation. Keep only the field labels in bold.
     """
-    parts, prose, comments = [], [], []
     html = html or _HTML()
+    html.fragment()
+    parts, prose, comments = html.parts, html.prose, []
     linked = False
     wrap = None
     children = token.children
@@ -159,9 +195,6 @@ def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[s
                 if not html.hidden and not html.code_depth and child.meta["first_line"]:
                     comments.append(child.content)
             elif re.match(r"</?[a-zA-Z]", child.content):
-                if not html.hidden and re.match(r"</?(?:br|hr|td|th|tr)(?=[\s/>])", child.content, re.I):
-                    parts.append("\n")
-                    prose.append("\n")
                 if re.match(r"<h[12](?=[\s/>])", child.content, re.I):
                     raise ValueError(f"line {token.map[0] + 1}: put the HTML heading in its own block")
                 html.feed(child.content)
@@ -196,7 +229,7 @@ def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[s
             wrap = None
         parts.append(value)
         prose.append(" " * len(value) if linked or html.links or html.headers else value)
-    return Paragraph(token.map[1], "".join(parts), "".join(prose)), comments
+    return html.paragraph(token.map[1]), comments
 
 
 class Document:
@@ -280,6 +313,8 @@ class Document:
                     left = self.paragraphs[begin]
                     paragraph = Paragraph(paragraph.end, left.text + "\n" + paragraph.text,
                                           left.prose + "\n" + paragraph.prose)
+                if cell == "td_open":
+                    paragraph = paragraph._replace(rows=((0, len(paragraph.text)),))
                 self.paragraphs[begin] = paragraph
                 if begin in self.list_items:
                     self.item_comments[begin] = comments

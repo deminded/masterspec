@@ -208,6 +208,7 @@ class ProfileTest(unittest.TestCase):
                              (TEXT.replace("evidence: md-v1", 'evidence: md-v1\n"evidence": md-v1'), 10),
                              (TEXT.replace("Данные: ", "Данные: Данные: "), 31)):
             after = updated("\ufeff" + text.replace("\n", "\r\n"))
+            self.assertRegex(" ".join(check_changes(DATA, after, "")), rf"{CASE}.*line {number}\b")
             self.assertRegex(" ".join(check_step(after, LINK)), rf"{CASE}.*line {number}\b")
             with self.assertRaisesRegex(ValueError, rf"{CASE}.*line {number}\b"):
                 review.review(DATA, after, CHECKS, "")

@@ -4,13 +4,14 @@ from __future__ import annotations
 import re
 from pathlib import PurePosixPath
 from typing import NamedTuple
+import unicodedata
 
 from case_yaml import mapping, operations
 from change_projection import SCOPE, declared_review_sidecar, h2_title, header_text
 from evidence_markdown import Document, inline_text
 from evidence_profile import (
     ARROW, CLAUSE, DECORATION, FAULT, IDENTIFIER, SLUG, STEP_ID, Step, deadlines, plain as _plain, profile, steps,
-    source_location, substantive,
+    OPEN_RESULT, source_location, substantive,
 )
 
 
@@ -52,7 +53,7 @@ def _clause_item(line: str, kind: str, number: int) -> str:
         # the number itself is the ID and the very next token is the value.
         item = re.sub(r"^\d+[.)]\s+", "", item)
     head = re.match(r"[^\s|]+", item)
-    if kind not in LABELS or not head or not re.search(r"[`*_~<\[\]&\\]", head[0]):
+    if kind not in LABELS or not head or re.fullmatch(r"(?:[^\W_]|[.:)—–-])+", head[0]):
         return item
     # Emphasis and code can close on opposite sides of the separator.
     # Do not peel markers from the whole statement or count a link as a definition.
@@ -63,8 +64,13 @@ def _clause_item(line: str, kind: str, number: int) -> str:
         return visible + item[head.end():]
     # A damaged prefix, HTML or a link may still display a real ID. Refuse
     # it at the source instead of treating the edit as an empty delta.
-    suspect = re.sub(r"[`*_~\\]", "", inline_text(item)).lstrip("[ ")
-    if not re.match(label, item) and re.match(label, suspect):
+    # This lossy projection is only a tripwire. Never use it to create an
+    # address or to compare thresholds. Formatting controls (e.g. a soft
+    # hyphen from a clipboard) can occur inside an otherwise ordinary ID.
+    probe = "".join(c for c in inline_text(item) if unicodedata.category(c) != "Cf")
+    probe = re.sub(r"^(?:>\s*|\[[ xX]\]\s+|[-+*]\s+|#{1,6}\s+|\|\s*)+", "", probe)
+    suspect = re.sub(r"[`*_~\\]", "", probe).lstrip("[ ")
+    if re.match(label, suspect) and not re.match(rf"{label}(?=\s|$|{DELIMITER})", item):
         raise ValueError(f"line {number}: ambiguous {kind} label. Put the plain ID and separator before the text.")
     return item
 
@@ -275,6 +281,7 @@ def _test_case(after: Snapshot, slug: str) -> str:
 class StepBlock(NamedTuple):
     text: str
     prose: str
+    rows: tuple[tuple[int, int], ...] = ()
 
 
 class Action(NamedTuple):
@@ -337,12 +344,18 @@ def actions(text: str | Document, *, strict: bool = False, old_spacing=False):
         # HTML and examples. Only its paragraphs can supply fields or links.
         end = _action_end(document, index)
         paragraphs = [document.paragraphs[i] for i in range(index, end) if i in document.paragraphs]
+        rows = []
+        offset = len(prefix[0])
+        for paragraph in paragraphs:
+            rows.extend((offset + a, offset + b) for a, b in paragraph.rows)
+            offset += len(paragraph.text) + 1
         block = StepBlock(prefix[0] + "\n".join(p.text for p in paragraphs),
-                          prefix[0] + "\n".join(p.prose for p in paragraphs))
+                          prefix[0] + "\n".join(p.prose for p in paragraphs), tuple(rows))
         # A misindented numbered neighbour can be a lazy continuation in
         # CommonMark. It must not finish the preceding step's paragraph.
         if paragraphs[-1].end > end and (cut := re.search(r"\n[ \t]*\d+[.)]\s+", block.text)):
-            block = StepBlock(block.text[:cut.start()], block.prose[:cut.start()])
+            block = StepBlock(block.text[:cut.start()], block.prose[:cut.start()],
+                              tuple((a, b) for a, b in rows if b <= cut.start()))
         yield Action(index, anchors, block, "\n".join(lines[index:min(end, paragraphs[-1].end)]))
 
 
@@ -369,10 +382,24 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
     misplaced = faults.difference(match[1] for match in references)
     if misplaced:
         raise ValueError(f"{sorted(misplaced)}: missing fault reference on the linked step result")
+    # A linked placeholder is still pending. Check visible labels before
+    # masking link text, without reserving words inside a valid address.
+    if OPEN_RESULT.search(EVIDENCE.sub(" ", fields[3])):
+        raise ValueError("pending check in an observable result: resolve it or move it to an open question")
     # Mask the whole reference, including its arrow when the ID is linked.
     observation = list(step.prose[fields.start(3):])
     for match in references:
         observation[match.start():match.end()] = " " * len(match[0])
+    # A body row is one assertion. A quantity can qualify a generic status
+    # in that row, but a caption or a neighbouring row cannot fill it.
+    for start, end in step.rows:
+        if start < fields.start(3):
+            continue
+        a, b = start - fields.start(3), end - fields.start(3)
+        row = "".join(observation[a:b]).replace("\n", " ")
+        if EVIDENCE.search(block[start:end]) and not substantive(row, outcome=True):
+            raise ValueError("table row with a basis needs an observable result")
+        observation[a:b] = row
     # Do not let a second placeholder turn the first one into a sentence.
     # Pure address continuations are allowed in old steps with a real outcome.
     parts = [s for s in "".join(observation).splitlines() if s.strip(DECORATION)]

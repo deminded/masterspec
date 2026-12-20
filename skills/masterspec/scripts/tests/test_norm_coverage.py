@@ -70,13 +70,42 @@ class CoverageTests(unittest.TestCase):
 
     def test_only_soft_wraps_within_one_paragraph_can_connect_a_reference(self):
         start = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:** Отказ 403."
-        for text in (" ->\n   ", " →\u00a0", " ->\n   \u00a0", " ->\t"):
+        for text in (" ->\n   ", " →\u00a0", " ->\n   \u00a0", " ->\t", " →\u2009", " ->\u3000"):
             with self.subTest(text=text):
                 self.assertEqual(resolvable_evidence(start + text + FAULT), {"invalid-page": [FAULT]})
         for text in (" ->  \n   ", " ->\\\n   ", " -><br>", " ->\n\n   ", " ->\n   - ",
                      " ->\n   > ", "\n\n   | Итог | Код |\n   |---|---|\n   | Запись -> | "):
             with self.subTest(text=text):
                 self.assertNotIn(FAULT, resolvable_evidence(start + text + FAULT).get("invalid-page", []))
+
+    def test_pending_results_are_open_even_after_an_observation_and_its_link(self):
+        start = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
+        for marker in ("DEFERRED", "TODO: проверить срок", "`TBD`", "**OPEN**", "[TODO](work.md)"):
+            for wrap in (" ", "\n   ", "\n   - ", "<br>"):
+                with self.subTest(marker=marker, wrap=wrap):
+                    body = start + f" Получен отказ. -> {KEY}{wrap}{marker} -> {FAULT}"
+                    self.assertEqual(resolvable_evidence(body), {})
+                    self.assertTrue(check_step({**AFTER, TC: body.encode()}, LINK))
+        for result in (f"<div>Обработка завершена\n   успешно. ->\n   {FAULT}</div>",
+                       f"<div>Отказ. →&thinsp;{FAULT}</div>"):
+            self.assertEqual(resolvable_evidence(start + "\n\n   " + result), {"invalid-page": [FAULT]})
+        for boundary in ("<br>", "</p><p>", "</td><td>", "</div><div>"):
+            self.assertNotIn(FAULT, resolvable_evidence(
+                start + f"\n\n   <div>Отказ. ->{boundary}{FAULT}</div>").get("invalid-page", []))
+
+    def test_caption_and_neighbouring_rows_cannot_supply_a_table_outcome(self):
+        start = (CASE + STEP.split("   **Ожидаемый результат:**")[0] +
+                 "   **Ожидаемый результат:**\n\n   **Таблица 1. Сверка**\n\n   ")
+        for table in ("| Число | Статус | Основание |\n   |---|---|---|\n"
+                      "   | 43 | Получено | |\n   | COUNT | STATUS | -> " + FAULT + " |",
+                      "<table><tr><th>Число</th><th>Статус</th><th>Основание</th></tr>"
+                      "<tr><td>43</td><td>Готово</td><td></td></tr>"
+                      "<tr><td>COUNT</td><td>STATUS</td><td> -> " + FAULT + "</td></tr></table>"):
+            for count, status, ok in (("43 000", "Успешно", True), ("43 000", "", True),
+                                      ("", "", False), ("", "Успешно", False), ("43 000", "TODO", False)):
+                with self.subTest(table=table, count=count, status=status):
+                    body = start + table.replace("COUNT", count).replace("STATUS", status)
+                    self.assertEqual(resolvable_evidence(body), {"invalid-page": [FAULT]} if ok else {})
 
     def test_headers_addresses_and_series_of_placeholders_are_not_observations(self):
         start = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
