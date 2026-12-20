@@ -29,7 +29,7 @@ TAXONOMY = {
 ROLES = {"prepare", "control", "stimulate", "observe", "restore"}
 TARGET = re.compile(rf"{ARROW}((?:api|cmp|data|scn|ui-view|lp|fn|nfr|rules|alg)-{SLUG}"
                     r"(?:/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?)\x60?")
-DIAGNOSTIC = re.compile(r"\b(?:(?:внутренн|диагностическ)\w* (?:журнал|лог)\w*|лог(?:и|ах|ов|ам|е)?|"
+DIAGNOSTIC = re.compile(r"\b(?:(?:внутренн|диагностическ)\w* (?:журнал|лог)\w*|журнал\w*\s+аудита|лог(?:и|ах|ов|ам|е)?|"
                         r"traces?|logs?|stacktrace|метрик[аиу]|трассировк[аиу])\b", re.I)
 FIXTURE = re.compile(r"\b(?:(?:correlation[-_]?id|expected-event|time-window|fixture)\s*[:=]|"
                      r"(?:stub|live-e2e|production-like|synthetic|заглушк\w*|"
@@ -186,6 +186,9 @@ def check_surfaces(case: Case, groups: dict) -> None:
     work_after_control = True
     for surface in case.surfaces:
         role, target = surface["role"], surface["target"]
+        step = case.observed_steps.get(surface["step"])
+        if step and not step.references and role not in ("prepare", "control", "restore"):
+            case.errors.append(f"line {step.line}: {step.id}: {role} needs a product basis, got -> —")
         if role == "restore":
             restoring = True
             controls.discard(target)
@@ -310,6 +313,8 @@ def parse_case(path: str, data: bytes) -> Case:
         if isinstance(action.block, Step):
             case.observed_steps[step] = action.block
             refs = sorted(action.block.references)
+            if acceptance and not refs:
+                case.errors.append(f"line {action.block.line}: {step}: acceptance outcome needs a basis")
             for obs in action.block.observations:
                 if not acceptance and DIAGNOSTIC.search(obs.expect) and not any(
                         ref.startswith(("nfr-", "rules-")) for ref in obs.refs):

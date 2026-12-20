@@ -8,7 +8,7 @@ import re
 
 from case_index import CaseIndex, case_ledger
 from change_projection import declared_review_sidecar, require
-from evidence_profile import Step, profile
+from evidence_profile import Step, profile, source_location
 from norm_coverage import (
     AC_POINTER, STEP, TC_DIRS, ac_opening, clause_changes, fault_sources, resolvable_evidence, rows,
 )
@@ -94,20 +94,25 @@ def _source(index, ref, case, factory):
     return dict(row=row, sources=sources)
 
 
+def _profile(index, slug):
+    path = index.source(slug)
+    with source_location(path):
+        return profile(index.data[path].decode("utf-8-sig"), slug)
+
+
 def _view(index, slug, selected=None, *, diagnostics=None):
     if slug not in index.paths:
         return {}
     path = index.source(slug)
-    body = index.data[path].decode("utf-8-sig")
-    if not profile(body, slug):
+    if not _profile(index, slug):
         return {}
     meta = index.metadata(slug)
     if meta.get("status") == "deprecated":
         return {}
     case = index.case(path)
-    require(case.observed_steps, f"{slug}: missing md-v1 steps. " + "\n".join(case.errors))
+    require(case.observed_steps, f"{path}: missing md-v1 steps. " + "\n".join(case.errors))
     if diagnostics is not None:
-        diagnostics.extend(f"{slug}: {error}" for error in case.errors)
+        diagnostics.extend(f"{path}: {error}" for error in case.errors)
     records = {}
     surfaces = {row["step"]: row for row in case.surfaces}
     preceding = []
@@ -180,10 +185,9 @@ def review(before, after, checks, route):
     # A legacy sentence can have exactly the same spelling as a typed
     # deadline. Keeping that sentence alone would silently remove the bound.
     for slug in sorted(owners & old.paths.keys() & new.paths.keys()):
-        if (slug.startswith("nfr-") and profile(before[old.source(slug)].decode("utf-8-sig"), slug)
+        if (slug.startswith("nfr-") and _profile(old, slug)
                 and new.metadata(slug).get("status") != "deprecated"):
-            require(profile(after[new.source(slug)].decode("utf-8-sig"), slug),
-                    f"{slug}: cannot drop md-v1 from an active deadline")
+            require(_profile(new, slug), f"{slug}: cannot drop md-v1 from an active deadline")
     # A changed outcome owner can reach a case through a fault row alone.
     # Include the catalog for discovery. Resolution below still uses only
     # the exact linked rows, so neighbouring outcomes retain their versions.
@@ -211,8 +215,7 @@ def review(before, after, checks, route):
     for slug, names in scope.items():
         prior = _view(old, slug, names)
         if prior and slug in new.paths and new.metadata(slug).get("status") != "deprecated":
-            require(profile(after[new.source(slug)].decode("utf-8-sig"), slug),
-                    f"{slug}: cannot drop md-v1 from an active case")
+            require(_profile(new, slug), f"{slug}: cannot drop md-v1 from an active case")
         original.update(prior)
     diagnostics = []
     current, pointers = _current(new, scope, ac, diagnostics)
@@ -226,16 +229,19 @@ def review(before, after, checks, route):
     result["full_cases"] = sorted({key.partition("#")[0] for key in current
                                    if scope[key.partition("#")[0]] is None})
     result["facts"] = facts(current, selected)
-    # Newly authored outcomes cannot be certified by a bare case owner
-    # or by merely mentioning a check in a non-gating observation.
     if checks:
-        for address, item in current.items():
-            link = address.rpartition("/")[0]
-            if (item["refs"] and address in result["review_required"]
-                    and new.source(link.partition("#")[0]) in changed
-                    and not any(checks[name].level != "наблюдение" for name in selected.get(link, ()))):
-                result["errors"].append(f"test-plan.md: missing check for changed observation {address}. Use {link}")
+        result["errors"].extend(_missing_checks(current, result["review_required"], selected, checks))
     return result
+
+
+def _missing_checks(records, required, selected, checks):
+    """A changed source can invalidate a result even when the case is byte-identical."""
+    for address in sorted(required):
+        if address not in records or not records[address]["refs"]:
+            continue  # removed results, setup and acceptance pointers have no fact of their own
+        link = address.rpartition("/")[0]
+        if not any(checks[name].level != "наблюдение" for name in selected.get(link, ())):
+            yield f"test-plan.md: missing check for changed observation {address}. Use {link}"
 
 
 def facts(records, selected):
@@ -249,7 +255,7 @@ def facts(records, selected):
     return result
 
 
-def published(live, checks, route, expected, full_cases=()):
+def published(live, checks, route, expected, full_cases=(), *, required=()):
     """Re-resolve the exact owners in the release tree, including dependencies outside the delta."""
     selected, ac = select(checks, route)
     scope = {}
@@ -262,6 +268,7 @@ def published(live, checks, route, expected, full_cases=()):
     scope.update(dict.fromkeys(full_cases))
     errors = []
     records, pointers = _current(CaseIndex(live), scope, ac, errors)
+    errors.extend(_missing_checks(records, required, selected, checks))
     require(not errors, "\n".join(errors))
     actual = {key: value["revision"] for key, value in {**records, **pointers}.items()}
     stale = sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))

@@ -635,12 +635,18 @@ class PlanWorkflowTests(unittest.TestCase):
         c.staged()
         c.write_route()
 
-    def prepare_observations(self):
+    def prepare_observations(self, *, history=False):
         c = self.c
         c.fixture(open_release=False)
         example = Path(__file__).resolve().parents[2] / "examples/evidence-md-v1"
         for path in example.rglob("*.md"):
-            c.write(c.specs / path.relative_to(example), path.read_text(encoding="utf-8"))
+            body = path.read_text(encoding="utf-8")
+            if history and path.name == "tc-int-demo.md":
+                body = body.replace("\n\n## Шаг invalid-page",
+                                    "\n| history | observe | -> nfr-demo/NFR-AUDIT-01 | Причина отказа |\n\n## Шаг invalid-page")
+                body += ("\n## Шаг history\n\nДействие: Проверить причину.\n\nДанные: Номер запроса.\n\n"
+                         "- event: В журнале аудита сохранена причина отказа. -> nfr-demo#NFR-AUDIT-01\n")
+            c.write(c.specs / path.relative_to(example), body)
         c.commit("Original observations")
         flow.release.start(c.root, "one")
         c.commit("Release")
@@ -684,13 +690,15 @@ class PlanWorkflowTests(unittest.TestCase):
 
     def test_deadline_change_needs_a_scoped_human_decision_and_a_distinct_verification(self):
         c = self.c
-        self.prepare_observations()
+        self.prepare_observations(history=True)
         nfr = "01-requirements/03-nfr/nfr-demo.md"
         limit = "nfr-demo#NFR-AUDIT-01"
         step = "tc-int-demo#invalid-page"
         fault = "tc-flt-validation/FLT-003"
         audit = step + "/audit"
         response = step + "/response"
+        history = "tc-int-demo#history"
+        event = history + "/event"
         c.staged(outcome="deadline_s: 8")
         draft = c.change / "change.md"
         c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, nfr)
@@ -698,16 +706,20 @@ class PlanWorkflowTests(unittest.TestCase):
         route = c.write_route("nfr-demo")
         c.write(route, route.read_text(encoding="utf-8") +
                 f"\n## Покрытие норм\n| {limit} | {step} | Отказ и аудит. | {fault} |\n")
-        c.start_review(", ".join([limit, step, fault]))
+        c.write(c.change / "test-plan.md", fixtures.PLAN.replace("fn-send", ", ".join([limit, step, fault])))
+        self.assertIn(event, str(c.cli("coverage", "--test-plan", ok=False)["errors"]))
+        c.start_review(", ".join([limit, step, fault, history]))
         view = c.cli("coverage", "--test-plan")["evidence"]
-        self.assertEqual(set(view["review_required"]), {audit})
+        self.assertEqual(set(view["review_required"]), {audit, event})
+        self.assertEqual(view["facts"][event], {"checks": ["D1"], "deadlines": {limit: 8}})
         self.assertEqual(view["facts"][audit]["deadlines"], {limit: 8})
         c.write_review()
         self.assertIn(audit, c.cli("record", "review", ok=False)["error"])
         report = c.change / "verify-report.md"
         original = report.read_text(encoding="utf-8")
         decision = ("\n## Вычитка оснований\n\n| Адрес | Редакция | Решение | Обоснование |\n|---|---|---|---|\n"
-                    f"| {audit} | {view['review_required'][audit]} | PASS | Срок допускает шестую секунду. |\n")
+                    f"| {audit} | {view['review_required'][audit]} | PASS | Срок допускает шестую секунду. |\n"
+                    f"| {event} | {view['review_required'][event]} | PASS | Причина записывается в тот же срок. |\n")
         c.write(report, original + decision.replace(view["review_required"][audit], "0" * 64))
         self.assertIn("Stale review", c.cli("record", "review", ok=False)["error"])
         c.write(report, original + decision)
@@ -727,7 +739,7 @@ class PlanWorkflowTests(unittest.TestCase):
         c.commit("Publish deadline")
         case = c.specs / "02-specifications/08-test-cases/tc-int-demo.md"
         original = case.read_bytes()
-        wrong = original.decode().replace("недопустимого размера страницы", "отсутствия прав")
+        wrong = case.read_text(encoding="utf-8").replace("недопустимого размера страницы", "отсутствия прав")
         c.write(case, wrong)
         ticket = c.cli("begin", "verify")["report_inputs"]["verify"]
         c.write_verification(ticket, "N/A", "Проверена спецификация")
@@ -744,6 +756,9 @@ class PlanWorkflowTests(unittest.TestCase):
                 "\n## Факты наблюдений\n\n| Проверка | Наблюдение | Источник | Результат | Факт |\n|---|---|---|---|---|\n"
                 f"| D1 | {response} | сверка | PASS | 403 по неверному размеру, правило 9 |\n"
                 f"| D1 | {audit} | сверка | PASS | Срок по НФТ равен 8 с |\n")
+        self.assertIn(event, c.cli("record", "verify", "--verdict", "na", ok=False)["error"])
+        c.write(report, report.read_text(encoding="utf-8") +
+                f"| D1 | {event} | сверка | PASS | Причина в истории за те же 8 с |\n")
         self.assertEqual(c.cli("record", "verify", "--verdict", "na")["next"], "certify")
         c.commit("Verified the specification")
         self.assertEqual(c.certified()["next"], "release-complete")

@@ -1078,7 +1078,8 @@ class Workflow:
                         errors.extend(f"{case.slug}: {error}" for error in case.errors)
             ensure(not errors, "Published test plan blocked:\n" + "\n".join(errors))
             self.observation_facts = evidence_review.published(
-                live, checks, self.route_text, evidence.get("revisions", {}), evidence.get("full_cases", ()))
+                live, checks, self.route_text, evidence.get("revisions", {}), evidence.get("full_cases", ()),
+                required=evidence.get("review_required", ()))
             self.published_checks = checks
         return self.published_checks
 

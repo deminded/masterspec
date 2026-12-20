@@ -10,7 +10,7 @@ from change_projection import SCOPE, declared_review_sidecar, h2_title, header_t
 from evidence_markdown import Document, inline_text
 from evidence_profile import (
     ARROW, CLAUSE, DECORATION, FAULT, IDENTIFIER, SLUG, STEP_ID, Step, deadlines, plain as _plain, profile, steps,
-    substantive,
+    source_location, substantive,
 )
 
 
@@ -191,8 +191,9 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
                 or baseline.get(path) == data):
             continue
         old_invalid, new_invalid = {}, {}
-        old = _definitions(slug, baseline.get(path, b""), old_invalid)
-        new = _definitions(slug, data, new_invalid)
+        with source_location(path):
+            old = _definitions(slug, baseline.get(path, b""), old_invalid)
+            new = _definitions(slug, data, new_invalid)
         for key in sorted(old.keys() | new.keys() | old_invalid.keys() | new_invalid.keys()):
             if old.get(key) != new.get(key) or old_invalid.get(key) != new_invalid.get(key):
                 if key in new_invalid and errors is not None:
@@ -213,11 +214,15 @@ def coverage_keys(baseline: Snapshot, after: Snapshot) -> list[str]:
     return sorted(clause_changes(baseline, after))
 
 
-def _test_case(after: Snapshot, slug: str) -> str:
+def _case_path(slug: str) -> str:
     directory = TC_DIRS[0] if slug.startswith("tc-acc-") else TC_DIRS[1]
-    path = directory + slug + ".md"
+    return directory + slug + ".md"
+
+
+def _test_case(after: Snapshot, slug: str) -> str:
+    path = _case_path(slug)
     if path not in after:
-        raise ValueError(f"{slug}: missing test case in {directory}")
+        raise ValueError(f"{slug}: missing test case in {path}")
     return after[path].decode("utf-8-sig")
 
 
@@ -374,9 +379,10 @@ def _step_result(after: Snapshot, link: str) -> str | Step:
     if not target:
         raise ValueError("expected tc-int-<slug>#<id> or tc-acc-<slug>#<id>")
     text = _test_case(after, target[1])
-    profile(text, target[1])
-    grouped = _anchored_actions(text)
-    return _resolved_result(grouped.get(target[2], []))
+    with source_location(_case_path(target[1])):
+        profile(text, target[1])
+        grouped = _anchored_actions(text)
+        return _resolved_result(grouped.get(target[2], []))
 
 
 def check_step(after: Snapshot, link: str) -> list[str]:
@@ -495,7 +501,9 @@ class SourceIndex:
 
     def norms(self, slug: str) -> dict:
         if slug not in self._clauses:
-            self._clauses[slug] = clauses(slug, self.data[self.source(slug)], reject_duplicates=True)
+            path = self.source(slug)
+            with source_location(path):
+                self._clauses[slug] = clauses(slug, self.data[path], reject_duplicates=True)
         return self._clauses[slug]
 
     def active_source(self, ref: str, factory: str | None = None, *, kind: str = "source") -> dict:

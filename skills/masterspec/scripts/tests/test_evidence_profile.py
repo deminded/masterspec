@@ -14,7 +14,7 @@ import change_test_plan as plan
 from evidence_markdown import Document
 from evidence_profile import deadlines, profile, steps
 import evidence_review as review
-from norm_coverage import check_step, clauses, definition_error, resolvable_evidence, step_faults
+from norm_coverage import check_step, clauses, coverage_keys, definition_error, resolvable_evidence, step_faults
 
 EXAMPLE = SCRIPTS.parent / "examples/evidence-md-v1"
 DATA = {p.relative_to(EXAMPLE).as_posix(): p.read_bytes() for p in EXAMPLE.rglob("*.md")}
@@ -114,6 +114,25 @@ class ProfileTest(unittest.TestCase):
             with self.subTest(text=text[:130]), self.assertRaises(ValueError):
                 resolvable_evidence(text + "\n## Шаги выполнения\n1. **Действие:** Старый шаг")
 
+    def test_one_field_or_observation_per_line_with_exact_separators(self):
+        response, audit = TEXT.splitlines()[-2:]
+        for token, value in (
+            ("Запросите список.", "Запросите список. Действие: Удалите список."),
+            ("page_size=150", "page_size=150 Данные: page_size=0"),
+            ("HTTP 403", "Отказ. - status: HTTP 403"),
+            ("HTTP 403", "Отказ. - status (зависит от response): HTTP 403"),
+            ("HTTP 403", "Отказ. Данные: HTTP 403"),
+            ("\n\nДанные:", "\n\n\nДанные:"), (response, "\n" + response), (audit, "\n" + audit),
+            ("## Шаг invalid-page\n", "## Шаг invalid-page\n\n"),
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "md-v1 line"):
+                steps(Document(TEXT.replace(token, value)))
+        # Both heading styles occur in the published examples and edit corpus.
+        for gap in ("\n", "\n\n"):
+            text = TEXT.replace("## Шаг invalid-page\n\n", "## Шаг invalid-page" + gap)
+            self.assertEqual(len(steps(Document(text))[0].observations), 2)
+        self.assertIn("x - y", steps(Document(TEXT.replace("page_size=150", "x - y < 1")))[0].data)
+
     def test_strict_deadlines_and_multiple_keys(self):
         nfr = DATA[NFR].decode()
         for value in ("0", "05", "-5", "5.0", "true", "5 с", "5\nПримечание", "5\ndeadline_s: 8"):
@@ -125,6 +144,19 @@ class ProfileTest(unittest.TestCase):
             deadlines(Document(body.replace("AUDIT-02", "AUDIT-01")))
         with self.assertRaisesRegex(ValueError, "slug"):
             profile(nfr, "nfr-other")
+
+    def test_errors_identify_the_file_and_original_line_of_the_invalid_field(self):
+        for value, number in (("0", 14), ("5.5", 14), ("5\n\ndeadline_s: 6", 16)):
+            after = {**DATA, NFR: DATA[NFR].replace(b"deadline_s: 5", b"deadline_s: " + value.encode())}
+            for read in (lambda: coverage_keys(DATA, after), lambda: CaseIndex(after).norms("nfr-demo")):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, rf"{NFR}.*line {number}\b"):
+                    read()
+        for text, number in ((TEXT.replace("evidence: md-v1", '"evidence": md-v2'), 9),
+                             (TEXT.replace("Данные: ", "Данные: Данные: "), 31)):
+            after = updated("\ufeff" + text.replace("\n", "\r\n"))
+            self.assertRegex(" ".join(check_step(after, LINK)), rf"{CASE}.*line {number}\b")
+            with self.assertRaisesRegex(ValueError, rf"{CASE}.*line {number}\b"):
+                review.review(DATA, after, CHECKS, "")
 
     @staticmethod
     def prepared_case():
@@ -171,6 +203,25 @@ class ProfileTest(unittest.TestCase):
         reordered = text.replace("пуст. -> —", "пуст. -> —\n- clean: Журнал доступен. -> —")
         self.assertEqual(review.review(updated(two), updated(reordered), CHECKS, "")["review_required"], {})
         self.assertEqual(set(review.published(baseline, CHECKS, "", receipt)), {RESPONSE, AUDIT})
+
+    def test_an_observing_step_cannot_become_setup_by_losing_its_own_basis(self):
+        history = TEXT.replace("\n\n## Шаг invalid-page",
+                               "\n| history | observe | -> nfr-demo/NFR-AUDIT-01 | Причина отказа |\n\n## Шаг invalid-page")
+        history += ("\n## Шаг history\n\nДействие: Проверить причину.\n\nДанные: Номер запроса.\n\n"
+                    "- event: В журнале аудита зарегистрирована причина отказа за 8 секунд. -> ")
+        old = updated(history + LIMIT)
+        self.assertFalse(CaseIndex(old).case(CASE).errors)
+        wrong = CaseIndex(updated(history + RULE)).case(CASE)
+        self.assertIn("history/event: diagnostic", " ".join(wrong.errors))
+        for result in (history, history.replace("В журнале аудита зарегистрирована", "Видна")):
+            changed = updated(result + "—")
+            with self.subTest(result=result[-80:]):
+                errors = CaseIndex(changed).case(CASE).errors
+                self.assertIn("history", " ".join(errors))
+                view = review.review(old, changed, CHECKS, "")
+                self.assertIn("history", " ".join(view["errors"]))
+                with self.assertRaisesRegex(ValueError, "history"):
+                    review.published(changed, CHECKS, "", view["revisions"])
 
     def test_no_fallback_to_valid_legacy_or_independent_migration(self):
         old = TEXT.split("## Шаг invalid-page")[0].replace("evidence: md-v1\n", "") + """## Шаги выполнения
@@ -336,6 +387,26 @@ class ObservationReviewTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "audit"):
             review.published(DATA, CHECKS, "", result["revisions"])
 
+    def test_source_only_edit_requires_checks_for_all_affected_cases_even_after_sync(self):
+        path = CASE.replace("demo", "other")
+        other = TEXT.replace("tc-int-demo", "tc-int-other").replace(" -> " + FAULT, "").encode()
+        before, after = {**DATA, path: other}, {**SLOWER, path: other}
+        link = "tc-int-other#invalid-page"
+        changed = link + "/audit"
+        for partial in (CHECKS, {**CHECKS, "O": plan.Check((link,), "наблюдение", "Сверить", "Отказ")}):
+            view = review.review(before, after, partial, "")
+            self.assertEqual(set(view["review_required"]), {AUDIT, changed})
+            self.assertIn(changed, " ".join(view["errors"]))
+            with self.assertRaisesRegex(ValueError, changed):
+                review.published(after, partial, "", view["revisions"], view["full_cases"],
+                                 required=view["review_required"])
+        checks = {**CHECKS, "D2": plan.Check((link,), "важное", "Сверить", "Отказ")}
+        view = review.review(before, after, checks, "")
+        self.assertFalse(view["errors"])
+        self.assertEqual(view["facts"][changed], {"deadlines": {LIMIT: 8}, "checks": ["D2"]})
+        self.assertEqual(review.published(after, checks, "", view["revisions"], view["full_cases"],
+                                          required=view["review_required"]), view["facts"])
+
     def test_cause_requires_review_of_dependents_even_if_status_and_addresses_match(self):
         for cause in ("отсутствия прав", "превышения допустимого размера страницы"):
             changed = updated(TEXT.replace("недопустимого размера страницы", cause))
@@ -362,6 +433,10 @@ class ObservationReviewTest(unittest.TestCase):
         result = review.review(baseline, changed, {}, "")
         self.assertEqual(set(result["review_required"]), {RESPONSE, AUDIT})
         self.assertFalse(result["errors"])
+        owner_only = {"D": plan.Check(("alg-page",), "блокер", "Сверить", "Отказ")}
+        errors = " ".join(review.review(baseline, changed, owner_only, "")["errors"])
+        self.assertIn(AUDIT, errors)
+        self.assertIn(RESPONSE, errors)
 
     def test_acceptance_profile_binds_participant_context_without_leaking_implementation(self):
         path = CaseIndex(DATA).source("tc-acc-list")

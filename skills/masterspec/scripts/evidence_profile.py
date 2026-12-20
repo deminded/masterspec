@@ -1,6 +1,7 @@
 """Versioned short observations, one source coordinate and one set of bases per result."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 import re
@@ -73,14 +74,25 @@ class Step:
             raise ValueError(f"line {self.line}: {self.id}: dependency cycle {exc.args[1]}") from exc
 
 
+@contextmanager
+def source_location(path):
+    """Keep the original file alongside line numbers from a snapshot reader."""
+    try:
+        yield
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
 def profile(text: str, owner: str | None = None) -> str | None:
     header = header_text(text)
     if not header:
         return None
-    meta = mapping(header)
+    key_lines = {}
+    meta = mapping(header, key_lines=key_lines)
     if "evidence" not in meta:
         return None
-    require(meta["evidence"] == "md-v1", f"unsupported evidence profile: {meta['evidence']!r}")
+    line = key_lines.get("evidence", 1) + 1  # opening frontmatter delimiter
+    require(meta["evidence"] == "md-v1", f"line {line}: unsupported evidence profile: {meta['evidence']!r}")
     if owner:
         require(meta.get("slug") == owner, f"{owner}: evidence slug does not match path")
     return "md-v1"
@@ -112,6 +124,7 @@ def _blocks(document: Document, title: str, pattern: str):
         owned.update(range(start, end))
         raw = [(i + 1, lines[i]) for i in range(start + 1, end) if lines[i]]
         require(raw, f"{where}: empty {title} {key}")
+        require(raw[0][0] <= start + 3, f"md-v1 line {start + 3}: extra blank line after {title} {key}")
         yield key, start + 1, raw
     require(seen, f"md-v1: missing top-level ## {title} <id>")
     # A misplaced item must not silently disappear at a section boundary.
@@ -123,7 +136,14 @@ def _blocks(document: Document, title: str, pattern: str):
             raise ValueError(f"md-v1 line {i + 1}: orphaned {title} field or heading")
 
 
+ITEM = rf"- ({STEP_ID})(?: \(зависит от ({STEP_ID}(?:, {STEP_ID})*)\))?:"
+OBSERVATION = re.compile(ITEM + r" (.+)")
+FIELD_MARKER = re.compile(rf"\b(?:Действие|Данные):|{ITEM}(?=\s|$)")
+ADDRESS = re.compile(rf"{CLAUSE}|{FAULT}")
+
+
 def _literal(value: str, line: int, *, data=False, outcome=False):
+    require(not FIELD_MARKER.search(value), f"md-v1 line {line}: start each field or observation on its own line")
     tokens = parser().parseInline(value)[0].children
     require(value == value.strip() and not re.search(r"->|→|[`\\\t]", value)
             and all(token.type == "text" for token in tokens)
@@ -133,23 +153,21 @@ def _literal(value: str, line: int, *, data=False, outcome=False):
     return value
 
 
-OBSERVATION = re.compile(rf"- ({STEP_ID})(?: \(зависит от ({STEP_ID}(?:, {STEP_ID})*)\))?: (.+)")
-ADDRESS = re.compile(rf"{CLAUSE}|{FAULT}")
-
-
 def steps(document: Document) -> tuple[Step, ...]:
     result = []
     for key, start, raw in _blocks(document, "Шаг", STEP_ID):
         require(len(raw) >= 3, f"md-v1 line {start}: {key} needs action, data and observations")
         (a, verb), (d, inputs) = raw[:2]
         require(verb.startswith("Действие: "), f"md-v1 line {a}: expected Действие")
-        require(inputs.startswith("Данные: ") and d > a + 1 and raw[2][0] > d + 1,
-                f"md-v1 line {d}: expected Данные and blank lines between fields")
+        require(inputs.startswith("Данные: ") and d == a + 2,
+                f"md-v1 line {d}: expected Данные after exactly one blank line")
+        require(raw[2][0] == d + 2, f"md-v1 line {raw[2][0]}: expected one blank line before observations")
         action = _literal(verb.removeprefix("Действие: "), a)
         data = _literal(inputs.removeprefix("Данные: "), d, data=True)
         seen = {}
         for number, line in raw[2:]:
             where = f"md-v1 line {number}: {key}"
+            require(number == d + 2 + len(seen), f"{where}: extra blank line between observations")
             match = OBSERVATION.fullmatch(line)
             require(number - 1 in document.list_items and match, f"{where}: expected one visible '- id: result -> basis'")
             local, depends, text = match.groups()
