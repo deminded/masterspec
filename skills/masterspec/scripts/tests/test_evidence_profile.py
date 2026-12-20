@@ -7,7 +7,7 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 import case_catalog
-from case_index import CaseIndex, check_changes
+from case_index import CaseIndex, case_ledger, check_changes
 from change_projection import apply_block
 import case_migration
 import change_test_plan as plan
@@ -157,6 +157,8 @@ class ProfileTest(unittest.TestCase):
             self.assertRegex(" ".join(check_step(after, LINK)), rf"{CASE}.*line {number}\b")
             with self.assertRaisesRegex(ValueError, rf"{CASE}.*line {number}\b"):
                 review.review(DATA, after, CHECKS, "")
+            with self.assertRaisesRegex(ValueError, rf"{CASE}.*line {number}\b"):
+                case_ledger(CaseIndex(DATA), CaseIndex(after))
 
     @staticmethod
     def prepared_case():
@@ -337,11 +339,12 @@ class ObservationReviewTest(unittest.TestCase):
             body = RESULTS + FACTS.replace("elapsed_s=6", "elapsed_s=" + measurement)
             plan.check_results(body, CHECKS, route="implementation", facts=facts)
 
-        for value in ("0", "4,999", "5,000", "5.0.", "5,0, замер один", "5; запись найдена"):
+        for value in ("0", "4,999", "5,000", "5.0.", "5,0, замер один", "5; запись найдена", "5. Причина верна."):
             with self.subTest(value=value):
                 verify(value)
         for value in ("5,9", "5.9", "5,000000000000000000001", "5,9.1", "5.0,9", "5, 9", "5,",
-                      "5..9", "5e2", "5 с, elapsed_s=4", "5[,9](result.md)", "5,9 с", "5,9, факт"):
+                      "5..9", "5e2", "5 с, elapsed_s=4", "5[,9](result.md)", "5,9 с", "5,9, факт",
+                      "5. 9", "5 , 9", "5 . 9", "5[,0](result.md)", "5,\u00a09"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "elapsed_s"):
                 verify(value)
 

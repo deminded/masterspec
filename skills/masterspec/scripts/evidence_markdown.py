@@ -79,7 +79,7 @@ class _HTML(HTMLParser):
             self.code_depth += 1
         if tag == "a":
             self.links += 1
-        if tag == "th":
+        if tag in ("th", "thead", "caption"):
             self.headers += 1
         if (self.hidden or tag in ("pre", "script", "style", "textarea", "template", "title", "head")
                 or "hidden" in attrs or str(attrs.get("aria-hidden")).lower() == "true"
@@ -92,11 +92,11 @@ class _HTML(HTMLParser):
             self.code_depth -= 1
         if tag == "a" and self.links:
             self.links -= 1
-        if tag == "th" and self.headers:
+        if tag in ("th", "thead", "caption") and self.headers:
             self.headers -= 1
         if self.hidden and self.hidden[-1] == tag:
             self.hidden.pop()
-        if tag in ("div", "p", "li", "tr", "td", "th"):
+        if tag in ("div", "p", "li", "tr", "td", "th", "thead", "caption"):
             self.handle_data("\n")
 
     def handle_data(self, data):

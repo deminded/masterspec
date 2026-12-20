@@ -297,13 +297,14 @@ def check_review(body, required):
     require(seen == required.keys(), f"Missing ## Вычитка оснований: {sorted(required.keys() - seen)}")
 
 
-def _measurement(value):
+def _measurement(value: str) -> str | None:
     """Read the entire decimal, including a Russian decimal comma, or fail closed."""
     if value.count("elapsed_s") != 1:
         return None
-    match = re.search(r"(?:^|[\s;,])elapsed_s=([0-9]+(?:[.,][0-9]+)?)"
-                      r"(?=$|;|\.(?:\s|$)|,\s+[^\s\d]|\s+(?![\s\d]|[.,]\d))", value)
-    return Decimal(match[1].replace(",", ".")) if match else None
+    match = re.search(r"(?:^|[\s;,])elapsed_s=([0-9]+(?:[.,][0-9]+)?)(?=$|;|\s|[.,]\s|\.$)", value)
+    if not match or re.match(r"\s*(?:[.,]\s*)?\d", value[match.end():]):
+        return None  # a separated digit or fraction makes the value ambiguous
+    return match[1]
 
 
 def _check_facts(document, facts, outcomes, route):
@@ -325,7 +326,7 @@ def _check_facts(document, facts, outcomes, route):
             # A link must neither supply a measurement nor hide its fractional part.
             elapsed = _measurement(inline_text(fact, document.env, omit_links=True, report=True))
             require(elapsed is not None and elapsed == _measurement(inline_text(fact, document.env, report=True))
-                    and elapsed <= min(deadlines.values()),
+                    and Decimal(elapsed.replace(",", ".")) <= min(deadlines.values()),
                     f"{pair}: expected elapsed_s within {deadlines}")
         seen.add(pair)
     require(expected == seen, f"Missing ## Факты наблюдений: {sorted(expected - seen)}")

@@ -37,9 +37,8 @@ def substantive(text: str, *, allow_na: bool = False, outcome: bool = False) -> 
         value = re.sub(r"^N/A\s*[—–:-]\s*", "", value, flags=re.I)
     if outcome:
         # A series of stock phrases joined by punctuation is still empty.
-        remainder = GENERIC_RESULT.sub(" ", value)
-        if not any(c.isalnum() for c in re.sub(r"\b(?:и|или|and|or)\b", "", remainder, flags=re.I)):
-            return False
+        value = GENERIC_RESULT.sub(" ", value)
+        value = re.sub(r"\b(?:и|или|and|or)\b", " ", value, flags=re.I).strip(DECORATION)
     if not any(c.isalnum() for c in value) or re.fullmatch(r"(и|или|and|or)", value, re.I):
         return False
     return not re.match(

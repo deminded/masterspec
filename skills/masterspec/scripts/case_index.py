@@ -11,6 +11,7 @@ from case_model import CRITICALITY, Case, parse_case
 from case_yaml import operations as operations
 from change_projection import declared_review_sidecar, require, safe_path
 from evidence_markdown import Document
+from evidence_profile import source_location
 from norm_coverage import (
     ARROW, END, EVIDENCE, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, clause_changes, definition_error, resolvable_evidence,
     rows, substantive,
@@ -207,7 +208,8 @@ def previous_evidence(index: CaseIndex, path: str) -> dict:
         return {"steps": case.steps, "unassigned": []}
     text = index.data[path].decode("utf-8-sig")
     uncertain = set()
-    prior = resolvable_evidence(text, unassigned=uncertain)
+    with source_location(path):
+        prior = resolvable_evidence(text, unassigned=uncertain)
     if case.legacy:
         doc = Document(text)
         result = False

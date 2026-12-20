@@ -66,6 +66,10 @@ class CoverageTests(unittest.TestCase):
                     f"<tr><td>{outcome}</td><td> -> {FAULT}</td></tr></table>")
 
         for extra in (table("успешно", "корректно"), table("", ""), html(""), html("корректно"),
+                      html("").replace("<tr>", "<caption>Итог</caption><tr>", 1),
+                      html("").replace("<tr><th>Итог</th><th>Основание</th></tr>",
+                                       "<thead><tr><td>Итог</td><td>Основание</td></tr></thead>"),
+                      f" успешно, TODO. -> {FAULT}",
                       f" успешно, корректно. -> {FAULT}", f" Успешно и\n   корректно. -> {FAULT}",
                       f" успешно. Корректно. -> {FAULT}", f" Успешно, как ожидалось. -> {FAULT}"):
             with self.subTest(extra=extra):
@@ -337,6 +341,8 @@ class CoverageTests(unittest.TestCase):
 
     def test_literals_survive_label_markup_and_clause_comparison(self):
         for slug, start, label in (("alg-page", "## Правила\n9. ", "rule-9"),
+                                   ("scn-page", "## Ветвления\n3. ", "branch-3"),
+                                   ("rules-page", "1. **`R-01`**: ", "R-01"),
                                    ("rules-page", "| `R-01` | ", "R-01"),
                                    ("fn-page", "## Критерии приёмки\n- **AC-01**: ", "AC-01"),
                                    ("nfr-page", "### **NFR-01:** ", "NFR-01")):
