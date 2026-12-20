@@ -168,10 +168,14 @@ def h2_title(line: str) -> str:
 
 def section_range(text: str, selector: str, *, glossary: bool = False) -> tuple[int, int, int]:
     """Return body line bounds and level, ignoring fenced examples and comments."""
-    visible = visible_body_lines(text)
     selector = selector.strip()
     if selector.startswith("`") and selector.endswith("`") and selector.count("`") == 2:
         selector = selector[1:-1]
+    if selector == "## Шаги выполнения" or selector.startswith(("## Шаг ", "## НФТ NFR-")):
+        from evidence_markdown import Document
+        start, end = Document(text).section_range(selector[3:])
+        return start, end, 2
+    visible = visible_body_lines(text)
     chain = [SCOPE.literal(part) for part in selector.split("→")]
     lower, upper, level = 0, len(visible), 0 if glossary else 1
     for heading in chain:
@@ -255,6 +259,10 @@ def apply_block(data: bytes, block: dict[str, str]) -> bytes:
         after_visible = after_visible[heading_index + 1:]
     require(not any(re.match(rf"^ {{0,3}}#{{1,{level}}}(?:[ \t]|$)", line) for line in after_visible),
             "payload escapes its selected section")
+    if level == 2 and block["section"].strip(" `").startswith(("## Шаг ", "## НФТ NFR-", "## Шаги выполнения")):
+        from evidence_markdown import Document
+        content = after[1:] if operation == "add-section" else after
+        require(not Document("\n".join(content)).sections, "payload escapes its selected section")
     if operation == "modify-bullet":
         before = block["before"].splitlines()
         require(bool(before), "modify-bullet requires nonempty BEFORE")

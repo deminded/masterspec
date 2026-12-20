@@ -8,35 +8,25 @@ from typing import NamedTuple
 from case_yaml import mapping, operations
 from change_projection import SCOPE, declared_review_sidecar, h2_title, header_text
 from evidence_markdown import Document, inline_text
+from evidence_profile import (
+    ARROW, CLAUSE, DECORATION, FAULT, IDENTIFIER, SLUG, STEP_ID, Step, deadlines, plain as _plain, profile, steps,
+    substantive,
+)
 
 
 Snapshot = dict[str, bytes]
-SLUG = r"[a-z0-9]+(?:-[a-z0-9]+)*"
-STEP_ID = r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*"
 STEP = re.compile(rf"(tc-(?:acc|int)-{SLUG})#({STEP_ID})")
 ANCHOR = re.compile(r"<!--[ \t]*step:([a-z][a-z0-9-]*)[ \t]*-->")
-IDENTIFIER = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
 # Consume one delimiter together with its ID. A leading "-5" or ".5" in the
 # remaining statement is significant, even immediately after a list number.
 DELIMITER = r"\s*(?:[:|—]|–(?!\d)|[.-](?=\s|$))\s*"
-FAULT = rf"tc-flt-{SLUG}/FLT-[A-Z0-9]+(?:-[A-Z0-9]+)*"
-ARROW = r"(?:->|→)\s*`?"
-CLAUSE = (rf"(?:fn-{SLUG}#(?:AC-{IDENTIFIER}|A[0-9]+)|nfr-{SLUG}#NFR-{IDENTIFIER}|"
-          rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#branch-[0-9]+)")
 # Only sentence punctuation may follow an address before a token boundary.
 END = r"(?=[\x60*.,;:!?)…»\]}]*(?:\s|$|\|))"
 FAULT_SOURCE = re.compile(rf"{ARROW}((?:scn|alg|api)-{SLUG}(?:[#/][a-zA-Z0-9][a-zA-Z0-9_.-]*?)?){END}")
 EVIDENCE = re.compile(rf"{ARROW}({CLAUSE}|{FAULT}){END}")
 REFERENCE = re.compile(rf"{ARROW}([^\s|]+)")
 BDD = re.compile(r"^[-+*]\s+(?:Дано|Когда|Тогда|Если|И|Given|When|Then|And)\b\s*:?\s*", re.I)
-DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
-GENERIC_RESULT = re.compile(r"(?:(?:всё|все|система) )?(?:(?:работает|обработано) )?"
-                            r"(?:успешно|корректно|как ожидается|как ожидалось|корректный результат)", re.I)
 TC_DIRS = ("01-requirements/08-test-cases/", "02-specifications/08-test-cases/")
-
-
-def _plain(text: str) -> str:
-    return text.replace("**", "").replace("__", "").replace("`", "").strip()
 
 
 def bad_references(text: str):
@@ -46,20 +36,6 @@ def bad_references(text: str):
             yield token[1]
 
 
-def substantive(text: str, *, allow_na: bool = False, outcome: bool = False) -> bool:
-    """A reference, Markdown decoration or a placeholder is not a statement."""
-    value = re.sub(rf"{ARROW}[a-z]+-[a-z0-9-]+[^\s|]*", "", text, flags=re.I)
-    value = _plain(value).strip(DECORATION)
-    if allow_na:
-        value = re.sub(r"^N/A\s*[—–:-]\s*", "", value, flags=re.I)
-    if outcome and GENERIC_RESULT.fullmatch(value):
-        return False
-    if not any(c.isalnum() for c in value) or re.fullmatch(r"(и|или|and|or)", value, re.I):
-        return False
-    return not re.match(
-        r"^(?:<[^>]+>|(?:N/A|TODO|TC-TODO|MIGRATE-TODO|TBD|OPEN|DEFERRED|placeholder)\b)", value, re.I)
-
-
 def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None) -> dict[str, list[str]]:
     """Keep each occurrence, including an empty definition next to a valid one."""
     kind = slug.split("-", 1)[0]
@@ -67,13 +43,27 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
     section = current = None
     clause_level = indent = 0
     paragraph_break = False
-    for line in Document(data.decode("utf-8-sig")).lines:
+    document = Document(data.decode("utf-8-sig"))
+    if kind == "nfr" and profile(document.source, slug):
+        return {f"{slug}#{key}": [f"deadline_s: {seconds}"]
+                for key, (seconds, _) in deadlines(document).items()}
+    for pos, line in enumerate(document.lines):
+        if pos in document.heading_tails:
+            continue
         if not line.strip():
             paragraph_break = True
             continue
-        if title := h2_title(line):
+        # A Setext heading owns its title, including the first line. An AC
+        # paragraph underlined by a legacy separator still owns its thresholds.
+        if pos in document.sections and not (kind == "fn" and re.match(r"^(?:AC-|A\d)", _plain(line))
+                                               and pos + 1 in document.heading_tails):
+            title = document.sections[pos]
             section = re.sub(r"^\d+[.)]\s+", "", _plain(title)).casefold()
             current = None
+            if pos + 1 in document.heading_tails or not title:
+                continue
+        elif pos in document.sections:
+            line = " ".join(document.lines[pos:document.heading_end[pos] - 1])
         item = re.sub(r"^(?:(?:#{1,6}|[-+*])\s+|\|\s*)", "", _plain(line))
         clause = None
         destination = parts
@@ -133,33 +123,34 @@ def clauses(slug: str, data: bytes, *, reject_duplicates: bool = False) -> dict[
     return result
 
 
-def _ac_location_only(tail: str) -> bool:
-    """Distinguish a citation from a predicate about the link at that location."""
-    # Neither a title nor an aside about the document describes the link.
-    # Keep the surrounding text, including any predicate after nested asides.
-    pairs = {"(": ")", "«": "»", "„": "“", "“": "”", '"': '"'}
-    closing, prose = [], []
-    for char in tail:
-        if closing and char == closing[-1]:
-            closing.pop()
-        elif char in pairs:
-            if not closing:
-                prose.append(" ")
-            closing.append(pairs[char])
-        elif not closing:
-            prose.append(char)
-    main = "".join(prose).strip(DECORATION)
-    if not main or re.fullmatch(r"выше|ниже|здесь|там же", main, re.I):
+AC_ID = rf"(?:AC-{IDENTIFIER}|A[0-9]+)"
+AC_POINTER = re.compile(rf"^(?:ссылк[аи]\s+на\s+)?(?:\[{AC_ID}\](?:\[[^\]]*\])?|{AC_ID}(?![a-z0-9-]))", re.I)
+
+
+def ac_opening(statement: str) -> str:
+    first = _plain(statement.partition("\n")[0])
+    first = re.sub(r"^(?:(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)+", "", first)
+    return inline_text(first).strip()
+
+
+def _citation(tail: str) -> bool:
+    """Recognize source locators. A syntactically complete sentence still needs review."""
+    location = tail.split(",", 1)[0].strip().rstrip(".!?")
+    if not location or re.fullmatch(r"выше|ниже|здесь|там же", location, re.I):
         return True
-    # "в п. 3 протокола" and "в протоколе" locate the same reference.
-    # Match the preposition independently of the document name and numbering.
-    if not re.match(r"(?:в|во|из|на|по|от)\b|§|пп?\.|(?:под)?пункт\w*\b", main, re.I):
+    locator = re.match(r"^(?:(?:в|во|из|на|по|от|согласно)\s+)?"
+                       r"(?:§|пп?\.|(?:под)?пункт\w*\b|(?:\w+\s+)?"
+                       r"(?:протокол|документ|реестр|раздел|приложени|отч[её]т)\w*\b)", location, re.I)
+    if not locator:
         return False
-    # A location may precede the effect, e.g. "в карточке переводит …".
-    return not re.search(
-        r"\b(?:[а-яё]+[аяуе][еёю]т(?:ся)?|[а-яё]*(?:вод|ход|держ)ит"
-        r"|(?:должн[аы]|может)\s+(?:не\s+)?[а-яё]+ть(?:ся)?"
-        r"|вед[еёу]т|[а-яё]{3,}[лжчшщ][её]н[аы]|(?:не)?(?:доступн|активн|видн|скрыт)[аы])\b", main, re.I)
+    # A date or a closed parenthetical note can end the locator. Free text
+    # beyond that boundary is for the reviewer, regardless of verb or tense.
+    date = re.search(r"\bот\s+\d+(?:\.\d+)*\s*(?:[а-яё]+(?:\s+\d{4}(?:\s+года)?)?)?", location, re.I)
+    boundary = max(date.end() if date else 0, location.rfind(")") + 1)
+    if boundary:
+        return not substantive(location[boundary:])
+    suffix = location[locator.end():].strip()
+    return (not suffix or bool(re.match(r"^(?:[№§\d«„]|встречи$|согласования\b)", suffix, re.I)))
 
 
 def definition_error(key: str, statement: str) -> str | None:
@@ -172,18 +163,17 @@ def definition_error(key: str, statement: str) -> str | None:
     if key.startswith("fn-"):
         # A list marker or link label cannot turn a pointer into an outcome.
         # A sentence describing what the link does is still a valid criterion.
-        first = re.sub(r"^(?:(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)+", "", first)
-        first = inline_text(first).strip()
+        if not substantive(inline_text(first, omit_links=True)):
+            return message
+        first = ac_opening(statement)
         # A definition can be checked in isolation, without the document's
         # reference-link destinations. Keep the ID of [AC-03][minutes] visible.
-        code = rf"(?:AC-{IDENTIFIER}|A[0-9]+)"
-        pointer = re.match(rf"^(?:ссылк[аи]\s+на\s+)?(?:\[{code}\](?:\[[^\]]*\])?|{code}(?![a-z0-9-]))",
-                           first, re.I)
+        pointer = AC_POINTER.match(first)
         if not substantive(first) or re.match(r"^(?:см\.?|смотри(?:те)?|see|refer to)\s+", first, re.I):
             return message
         if pointer:
             tail = first[pointer.end():].strip()
-            if not substantive(tail) or _ac_location_only(tail) or re.match(
+            if not substantive(tail) or _citation(tail) or re.match(
                     r"^(?:\.\d|(?:см\.?|смотри(?:те)?|see|refer to|ещ[её] предстоит|предстоит)\s+)", tail, re.I):
                 return message
     for line in map(_plain, statement.splitlines()):
@@ -239,7 +229,7 @@ class StepBlock(NamedTuple):
 class Action(NamedTuple):
     line: int
     anchors: list[str]
-    block: StepBlock
+    block: StepBlock | Step
     source: str  # Original layout for migration IDs and insertion offsets only.
 
 
@@ -255,15 +245,31 @@ def _action_end(document: Document, start: int) -> int:
                and re.match(re.escape(field[1]) + r"[-+*]\s+", lines[end])):
             end = document.list_items[end]
     return next((i for i in range(start + 1, end)
-                 if i in document.nested_headings or re.match(r"^\s*\d+[.)]\s+", lines[i])), end)
+                 if i in document.nested_headings or (re.match(r"^\s*\d+[.)]\s+", lines[i])
+                     and not _result_item(document, i))), end)
+
+
+def _result_item(document: Document, line: int) -> bool:
+    """Only real child list items can continue a step, never a lazy '2. ...' line."""
+    if line not in document.list_items or re.match(r"^\s*\d+[.)]\s+\*\*Действие:", document.lines[line]):
+        return False
+    return any(begin < line < end and document.list_depth[begin] < document.list_depth[line]
+               and re.match(r"^\s*\d+\.\s+\*\*Действие:", document.lines[begin])
+               for begin, end in document.list_items.items())
 
 
 def actions(text: str | Document, *, strict: bool = False):
     """Resolve real list items. Inventory and migration also flag malformed neighbours."""
     document = Document(text) if isinstance(text, str) else text
     lines = document.lines
+    if profile(document.source):
+        for step in steps(document):
+            yield Action(step.line - 1, [step.id], step, lines[step.line - 1])
+        return
     for index, line in enumerate(lines):
         if index not in document.step_lines or not re.match(r"^\s*\d+[.)]\s+", line):
+            continue
+        if _result_item(document, index):
             continue
         prefix = re.match(r"^\s*\d+\.\s+(?=\*\*Действие:\*\*)", line)
         if index not in document.list_items or index not in document.paragraphs or not prefix:
@@ -289,7 +295,12 @@ def actions(text: str | Document, *, strict: bool = False):
         yield Action(index, anchors, block, "\n".join(lines[index:min(end, paragraphs[-1].end)]))
 
 
-def step_fields(step: StepBlock) -> tuple[str, str, str]:
+def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
+    if isinstance(step, Step):
+        # Text view for the legacy OE checks and display only. Structured
+        # consumers use the observation's own refs and never re-parse this view.
+        return step.action, step.data, "\n".join(
+            o.expect + "".join(" -> " + ref for ref in o.refs) for o in step.observations)
     block = step.text
     if any(block.count(f"**{label}:**") != 1 for label in ("Действие", "Тестовые данные", "Ожидаемый результат")):
         raise ValueError("step needs an action, test data and an expected result exactly once")
@@ -311,7 +322,10 @@ def step_fields(step: StepBlock) -> tuple[str, str, str]:
     observation = list(step.prose[fields.start(3):])
     for match in references:
         observation[match.start():match.end()] = " " * len(match[0])
-    if not substantive("".join(observation), outcome=True):
+    # Do not let a second placeholder turn the first one into a sentence.
+    # Pure address continuations are allowed in old steps with a real outcome.
+    parts = [s for s in "".join(observation).splitlines() if s.strip(DECORATION)]
+    if not parts or any(not substantive(s, outcome=True) for s in parts):
         raise ValueError("missing, generic or reference-only text is not an observable result")
     return fields[1].strip(), fields[2].strip(), fields[3].strip()
 
@@ -324,12 +338,17 @@ def _anchored_actions(text: str) -> dict[str, list[Action]]:
     return grouped
 
 
-def _resolved_result(matches: list[Action]) -> str:
+def _resolved_result(matches: list[Action]) -> str | Step:
     if len(matches) != 1:
         raise ValueError(f"expected exactly one anchored action in Шаги выполнения, found {len(matches)}")
     if len(matches[0].anchors) != 1:
         raise ValueError("expected one stable ID per action")
-    return step_fields(matches[0].block)[2]
+    block = matches[0].block
+    return block if isinstance(block, Step) else step_fields(block)[2]
+
+
+def result_refs(result: str | Step) -> set[str]:
+    return result.references if isinstance(result, Step) else set(EVIDENCE.findall(result))
 
 
 def resolvable_evidence(text: str) -> dict[str, list[str]]:
@@ -342,7 +361,7 @@ def resolvable_evidence(text: str) -> dict[str, list[str]]:
             outcome = _resolved_result(matches)
         except ValueError:
             continue
-        result[anchor] = sorted(set(EVIDENCE.findall(outcome)))
+        result[anchor] = sorted(result_refs(outcome))
     return result
 
 
@@ -350,11 +369,13 @@ def resolvable_steps(text: str) -> set[str]:
     return set(resolvable_evidence(text))
 
 
-def _step_result(after: Snapshot, link: str) -> str:
+def _step_result(after: Snapshot, link: str) -> str | Step:
     target = STEP.fullmatch(link)
     if not target:
         raise ValueError("expected tc-int-<slug>#<id> or tc-acc-<slug>#<id>")
-    grouped = _anchored_actions(_test_case(after, target[1]))
+    text = _test_case(after, target[1])
+    profile(text, target[1])
+    grouped = _anchored_actions(text)
     return _resolved_result(grouped.get(target[2], []))
 
 
@@ -549,7 +570,9 @@ def step_faults(index: SourceIndex, link: str) -> set[str]:
     """Resolve the evidence in the selected result and return its fault IDs."""
     result = _step_result(index.data, link)
     factory = index.active_source(link).get("factory")
-    refs = set(EVIDENCE.findall(result))
+    refs = result_refs(result)
+    if isinstance(result, Step) and not refs:
+        raise ValueError(f"{link}: a supporting step cannot confirm a product result")
     faults = {ref for ref in refs if ref.startswith("tc-flt-")}
     for ref in sorted(faults):
         index.check_fault(ref, link.split("#")[0], factory)
@@ -571,7 +594,7 @@ def step_dependencies(text: str, cases: Snapshot) -> set[str]:
             result = _step_result(cases, link)
         except ValueError:
             continue
-        for ref in EVIDENCE.findall(result):
+        for ref in result_refs(result):
             if ref.startswith("tc-flt-"):
                 selected.add(ref)
             else:

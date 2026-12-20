@@ -42,6 +42,16 @@ finished_at: YYYY-MM-DDThh:mm:ssZ
 - after/req: <exit code, OE metrics>
 - after/spec: <exit code, OE metrics>
 
+## Вычитка оснований
+
+<!-- Только для scope=change при непустом evidence.review_required.
+     Удали раздел, если решений нет. Перенеси адрес и редакцию целиком.
+     На каждую пару запиши одно решение и укажи, какой исход и с какой нормой сверили.
+     При отклонении укажи блокер в находках и cascade_ready: no.
+     Формат и пример приведены в references/evidence-md-v1.md. -->
+| Адрес | Редакция | Решение | Обоснование |
+|---|---|---|---|
+
 ## Возраст сверки
 - last_verified: YYYY-MM-DD
 - verification_age_days: <целое число на календарную дату finished_at в его зоне>

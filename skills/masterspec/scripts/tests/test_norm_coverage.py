@@ -6,7 +6,7 @@ import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from norm_coverage import check_coverage, check_step, coverage_keys, resolvable_evidence
+from norm_coverage import check_coverage, check_step, clauses, coverage_keys, resolvable_evidence
 sys.path.pop(0)
 
 
@@ -45,6 +45,45 @@ AFTER = {**BASE, ALG: BASE[ALG].replace(b"1.", "1\n   и не больше 100."
 
 
 class CoverageTests(unittest.TestCase):
+    def test_legacy_result_keeps_visible_table_html_and_numbered_items(self):
+        body = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:** Отказ 403."
+        for extra in (
+            f"\n\n   | Код | Основание |\n   |---|---|\n   | 403 | -> {FAULT} |",
+            f"\n\n   <div>Код 403. -> {FAULT} </div>",
+            f"\n   1. Код 403. -> {FAULT}",
+            f" <input hidden> -> {FAULT}", f" <img hidden src='a'> -> {FAULT}",
+            f" <a href='detail.html'>Архив</a> -> {FAULT}",
+        ):
+            with self.subTest(extra=extra):
+                text = body + extra + "\n"
+                self.assertEqual(resolvable_evidence(text), {"invalid-page": [FAULT]})
+                self.assertEqual(check_coverage(BASE, {**AFTER, TC: text.encode()}, ROUTE), [])
+
+    def test_html_visibility_crosses_paragraphs_and_references_cannot_cross_items(self):
+        start = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
+        result = f"Отказ 403. -> {FAULT}"
+        for extra in (
+            f"\n\n   <div hidden>\n\n   {result}\n\n   </div>",
+            f"\n\n   <div><pre><code>\n\n   {result}\n\n   </code></pre></div>",
+            f' <a href="old.md">Архив</a> -> {FAULT}',
+            f"\n   - Успешно\n   - корректно -> {FAULT}",
+            f"\n   - Успешно\n   - DEFERRED -> {FAULT}",
+            f"\n   - Запрос отклонён.\n   - DEFERRED -> {FAULT}",
+        ):
+            with self.subTest(extra=extra):
+                self.assertEqual(resolvable_evidence(start + extra + "\n"), {})
+        for prefix, suffix in (("<div hidden>", "</div>"), ("<div><pre><code>", "</code></pre></div>"),
+                               ("<h2>Постусловия</h2>", ""), ("<H1>Итог</H1>", "")):
+            self.assertEqual(resolvable_evidence(CASE + "\n" + prefix + "\n\n" + STEP + "\n" + suffix), {})
+        for extra in (f"\n   - Отказ 403. ->\n   - {FAULT}",
+                      f"\n   - Отказ 403.\n\n   <div hidden>\n\n   -> {FAULT}\n\n   </div>"):
+            self.assertTrue(check_coverage(BASE, {**AFTER, TC: (start + extra).encode()}, ROUTE))
+
+    def test_ac_cannot_borrow_a_setext_section_or_a_raw_html_heading(self):
+        for heading in ("## Примечания", "Примечания\n---", "Примечания\n===", "<h2>Примечания</h2>"):
+            text = f"## Критерии приёмки\n\n### AC-01\n\n{heading}\n\nПротокол доступен."
+            self.assertEqual(clauses("fn-card", text.encode()), {"fn-card#AC-01": ""})
+
     def test_ac_mention_inside_a_definition_preserves_following_thresholds(self):
         for prefix, indent in (("### AC-01\n", ""), ("- AC-01: ", "  ")):
             with self.subTest(prefix=prefix):

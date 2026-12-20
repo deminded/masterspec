@@ -273,6 +273,21 @@ print(json.dumps({key: [", ".join(c.basis), c.action, c.expected, c.level] for k
         expect(registered[name] == fields, f"{name}: registered check differs from smoke scenario: {registered[name]}")
 
 
+def check_publication(root, passport):
+    """Compare every published target to independent, hand-written golden files."""
+    golden = Path(__file__).parent / "fixtures/credits-published"
+    expected_paths = {FN, TC, "00-masterspec-index.md", passport}
+    actual_paths = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    expect(actual_paths == expected_paths, f"Unexpected publication paths: {sorted(actual_paths ^ expected_paths)}")
+    for name in sorted(expected_paths):
+        expected = (golden / name).read_bytes().replace(b"\r\n", b"\n")
+        # The two fixture routes have different, predetermined passport paths.
+        if name == FN:
+            expected = expected.replace(b"{passport}", passport.encode())
+        actual = (root / name).read_bytes().replace(b"\r\n", b"\n")
+        expect(actual == expected, f"Unexpected published document: {name}")
+
+
 def spec_evidence(project, change, scripts):
     """Compare the published example with the reviewed checks before writing any PASS."""
     root = project / "openspec/specs"
@@ -546,6 +561,7 @@ route_input: "{route_input}"
     baseline = commit(project, "Record sync plan")
     publish(project, change, scripts, action, baseline, route)
     evidence = spec_evidence(project, change, scripts)
+    check_publication(project / "openspec/specs", passport)
     if route == "implementation":
         implementation(project, change, action)
         commit(project, "Implement AC-01 and commit its passing acceptance evidence")

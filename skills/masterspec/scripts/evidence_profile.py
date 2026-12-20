@@ -1,0 +1,179 @@
+"""Versioned short observations, one source coordinate and one set of bases per result."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
+import re
+
+from case_yaml import mapping
+from change_projection import header_text, require
+from evidence_markdown import Document, parser
+
+
+SLUG = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+STEP_ID = r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*"
+IDENTIFIER = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+FAULT = rf"tc-flt-{SLUG}/FLT-[A-Z0-9]+(?:-[A-Z0-9]+)*"
+ARROW = r"(?:->|→)[ \t]*`?"
+CLAUSE = (rf"(?:fn-{SLUG}#(?:AC-{IDENTIFIER}|A[0-9]+)|nfr-{SLUG}#NFR-{IDENTIFIER}|"
+          rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#branch-[0-9]+)")
+DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
+GENERIC_RESULT = re.compile(r"(?:(?:всё|все|система) )?(?:(?:работает|обработано) )?"
+                            r"(?:успешно|корректно|как ожидается|как ожидалось|корректный результат)", re.I)
+
+
+def plain(text: str) -> str:
+    return text.replace("**", "").replace("__", "").replace("`", "").strip()
+
+
+def substantive(text: str, *, allow_na: bool = False, outcome: bool = False) -> bool:
+    """A reference, Markdown decoration or a placeholder is not a statement."""
+    value = re.sub(rf"{ARROW}[a-z]+-[a-z0-9-]+[^\s|]*", "", text, flags=re.I)
+    value = plain(value).strip(DECORATION)
+    if allow_na:
+        value = re.sub(r"^N/A\s*[—–:-]\s*", "", value, flags=re.I)
+    if outcome and GENERIC_RESULT.fullmatch(value):
+        return False
+    if not any(c.isalnum() for c in value) or re.fullmatch(r"(и|или|and|or)", value, re.I):
+        return False
+    return not re.match(
+        r"^(?:<[^>]+>|(?:N/A|TODO|TC-TODO|MIGRATE-TODO|TBD|OPEN|DEFERRED|placeholder)\b)", value, re.I)
+
+
+@dataclass(frozen=True)
+class Observation:
+    id: str
+    expect: str
+    refs: tuple[str, ...]
+    depends_on: tuple[str, ...]
+    line: int  # one-based, deliberately not part of semantic identity
+
+
+@dataclass(frozen=True)
+class Step:
+    id: str
+    action: str
+    data: str
+    observations: tuple[Observation, ...]
+    line: int
+
+    @property
+    def references(self) -> set[str]:
+        return {key for obs in self.observations for key in obs.refs}
+
+    def order(self) -> tuple[str, ...]:
+        """Dependency order is independent of the order of the list in Markdown."""
+        graph = {o.id: o.depends_on for o in self.observations}
+        for o in self.observations:
+            missing = set(o.depends_on) - graph.keys()
+            require(not missing, f"line {o.line}: {self.id}/{o.id}: unknown dependencies {sorted(missing)}")
+        try:
+            return tuple(TopologicalSorter(graph).static_order())
+        except CycleError as exc:
+            raise ValueError(f"line {self.line}: {self.id}: dependency cycle {exc.args[1]}") from exc
+
+
+def profile(text: str, owner: str | None = None) -> str | None:
+    header = header_text(text)
+    if not header:
+        return None
+    meta = mapping(header)
+    if "evidence" not in meta:
+        return None
+    require(meta["evidence"] == "md-v1", f"unsupported evidence profile: {meta['evidence']!r}")
+    if owner:
+        require(meta.get("slug") == owner, f"{owner}: evidence slug does not match path")
+    return "md-v1"
+
+
+def _blocks(document: Document, title: str, pattern: str):
+    """Contiguous H2 blocks. No fallback to a different profile or a hidden heading."""
+    lines = document.source.splitlines()
+    sections = list(document.sections)
+    seen = set()
+    closed = False
+    owned = set()
+    for start, end in zip(sections, [*sections[1:], len(lines)]):
+        name = document.sections[start]
+        where = f"md-v1 line {start + 1}"
+        require(name != "Шаги выполнения", f"{where}: legacy steps in an md-v1 document")
+        if not re.match(rf"^{title}(?:\s|$)", name):
+            if name in ("Постусловия", "Связи"):
+                closed = True
+            elif seen and not closed:
+                raise ValueError(f"{where}: unexpected section {name!r} in {title}")
+            continue
+        require(not closed, f"{where}: {title} after postconditions or links")
+        match = re.fullmatch(rf"## {title} ({pattern})", lines[start])
+        require(match and lines[start] == "## " + name, f"{where}: expected ## {title} <id>")
+        key = match[1]
+        require(key not in seen, f"{where}: duplicate {title} {key}")
+        seen.add(key)
+        owned.update(range(start, end))
+        raw = [(i + 1, lines[i]) for i in range(start + 1, end) if lines[i]]
+        require(raw, f"{where}: empty {title} {key}")
+        yield key, start + 1, raw
+    require(seen, f"md-v1: missing top-level ## {title} <id>")
+    # A misplaced item must not silently disappear at a section boundary.
+    # Ordinary explanatory prose and links outside the blocks carry no evidence.
+    marker = (r"(?:Действие:|Данные:|- [a-z0-9-]+(?: \(зависит от [^)]+\))?: .* -> )"
+              if title == "Шаг" else r"deadline_s:")
+    for i, line in enumerate(lines):
+        if i not in owned and re.match(rf"^[ \t>]*(?:#{{2,6}}\s+{title}\b|{marker})", line):
+            raise ValueError(f"md-v1 line {i + 1}: orphaned {title} field or heading")
+
+
+def _literal(value: str, line: int, *, data=False, outcome=False):
+    tokens = parser().parseInline(value)[0].children
+    require(value == value.strip() and not re.search(r"->|→|[<`\\\t]", value)
+            and all(token.type == "text" for token in tokens)
+            and "".join(token.content for token in tokens) == value
+            and substantive(value, allow_na=data, outcome=outcome),
+            f"md-v1 line {line}: expected one plain, non-placeholder value")
+    return value
+
+
+OBSERVATION = re.compile(rf"- ({STEP_ID})(?: \(зависит от ({STEP_ID}(?:, {STEP_ID})*)\))?: (.+)")
+ADDRESS = re.compile(rf"{CLAUSE}|{FAULT}")
+
+
+def steps(document: Document) -> tuple[Step, ...]:
+    result = []
+    for key, start, raw in _blocks(document, "Шаг", STEP_ID):
+        require(len(raw) >= 3, f"md-v1 line {start}: {key} needs action, data and observations")
+        (a, verb), (d, inputs) = raw[:2]
+        require(verb.startswith("Действие: "), f"md-v1 line {a}: expected Действие")
+        require(inputs.startswith("Данные: ") and d > a + 1 and raw[2][0] > d + 1,
+                f"md-v1 line {d}: expected Данные and blank lines between fields")
+        action = _literal(verb.removeprefix("Действие: "), a)
+        data = _literal(inputs.removeprefix("Данные: "), d, data=True)
+        seen = {}
+        for number, line in raw[2:]:
+            where = f"md-v1 line {number}: {key}"
+            match = OBSERVATION.fullmatch(line)
+            require(number - 1 in document.list_items and match, f"{where}: expected one visible '- id: result -> basis'")
+            local, depends, text = match.groups()
+            require(local not in seen, f"{where}: duplicate observation {local}")
+            expected, *refs = text.split(" -> ")
+            require(refs and (refs == ["—"] or all(ADDRESS.fullmatch(ref) for ref in refs)),
+                    f"{where}/{local}: expected full clause or FLT addresses after ->")
+            edges = depends.split(", ") if depends else []
+            require(len(set(refs)) == len(refs) and len(set(edges)) == len(edges),
+                    f"{where}/{local}: duplicate address or dependency")
+            seen[local] = Observation(local, _literal(expected, number, outcome=True),
+                                      tuple(sorted(refs)) if refs != ["—"] else (), tuple(sorted(edges)), number)
+        step = Step(key, action, data, tuple(seen.values()), start)
+        require(not step.references or all(o.refs for o in step.observations),
+                f"md-v1 line {start}: {key}: move supporting observations to a separate step")
+        step.order()
+        result.append(step)
+    return tuple(result)
+
+
+def deadlines(document: Document) -> dict[str, tuple[int, int]]:
+    result = {}
+    for key, start, raw in _blocks(document, "НФТ", rf"NFR-{IDENTIFIER}"):
+        deadline = re.fullmatch(r"deadline_s: ([1-9][0-9]*)", raw[0][1])
+        require(len(raw) == 1 and deadline, f"md-v1 line {raw[-1][0]}: {key}: expected one positive deadline_s")
+        result[key] = (int(deadline[1]), raw[0][0])
+    return result

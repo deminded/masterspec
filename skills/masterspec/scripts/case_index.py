@@ -10,8 +10,9 @@ import stat
 from case_model import CRITICALITY, Case, parse_case
 from case_yaml import operations as operations
 from change_projection import declared_review_sidecar, require, safe_path
+from evidence_markdown import Document
 from norm_coverage import (
-    ARROW, END, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, clause_changes, definition_error, resolvable_evidence,
+    ARROW, END, EVIDENCE, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, clause_changes, definition_error, resolvable_evidence,
     rows, substantive,
 )
 
@@ -136,6 +137,7 @@ class CaseIndex(SourceIndex):
         """Start with the basis, including clauses for which no case has been written."""
         matrix = defaultdict(list)
         surface_index = defaultdict(list)
+        observations = {}
         issues = []
         for slug, path in sorted(self.paths.items()):
             if not slug.startswith(("fn-", "nfr-", "alg-", "rules-", "scn-", "tc-flt-")):
@@ -164,6 +166,10 @@ class CaseIndex(SourceIndex):
                                                              condition=surface["condition"]))
             if case.errors:
                 continue
+            for step, detail in case.observed_steps.items():
+                for item in detail.observations:
+                    observations[f"{case.slug}#{step}/{item.id}"] = dict(
+                        expect=item.expect, refs=list(item.refs), depends_on=list(item.depends_on), line=item.line)
             for step, refs in case.steps.items():
                 for key in refs:
                     if key in matrix:
@@ -171,6 +177,7 @@ class CaseIndex(SourceIndex):
         return dict(by_source=dict(matrix), without_step=[k for k in matrix if not matrix[k]],
                     without_acceptance=[k for k in matrix if k.startswith("fn-")
                                         and not any(link.startswith("tc-acc-") for link in matrix[k])],
+                    by_observation=dict(sorted(observations.items())),
                     by_surface=dict(sorted(surface_index.items())), issues=issues)
 
     def fault_errors(self, ref: str, slugs: list[str]) -> list[str]:
@@ -188,6 +195,41 @@ class CaseIndex(SourceIndex):
         return errors
 
 
+def previous_evidence(index: CaseIndex, path: str) -> dict:
+    """Keep obligations from a damaged sibling or an older, unsectioned result.
+
+    An unassigned reference is a potential loss, never positive coverage.
+    Do not invent a stable address for it or for an ambiguous old marker.
+    """
+    if path not in index.data or not (case := index.case(path)).active:
+        return {}
+    if not case.errors:
+        return {"steps": case.steps, "unassigned": []}
+    text = index.data[path].decode("utf-8-sig")
+    prior = resolvable_evidence(text)
+    uncertain = set()
+    if case.legacy:
+        doc = Document(text)
+        result = False
+        for i, line in enumerate(doc.case_lines()):
+            if i in doc.sections or "**Действие:**" in line:
+                result = False
+            if "**Ожидаемый результат:**" in line:
+                _, _, line = line.partition("**Ожидаемый результат:**")
+                result = True
+            if result:
+                uncertain.update(EVIDENCE.findall(line))
+        uncertain.difference_update(*prior.values())
+    return {"steps": prior, "unassigned": sorted(uncertain)}
+
+
+def case_ledger(previous: CaseIndex, index: CaseIndex) -> dict:
+    """Snapshot both sides so a future parser cannot silently lose the same link twice."""
+    return {path: dict(before=previous_evidence(previous, path), after=previous_evidence(index, path))
+            for path in sorted(set(case_paths(previous.data)) | set(case_paths(index.data)))
+            if previous.data.get(path) != index.data.get(path)}
+
+
 def check_continuity(previous: CaseIndex, index: CaseIndex, route: str) -> list[str]:
     """Keep live evidence and stable addresses when a case changes or disappears."""
     dropped, acceptance, lost = set(), set(), set()
@@ -203,10 +245,11 @@ def check_continuity(previous: CaseIndex, index: CaseIndex, route: str) -> list[
             continue  # The changed case already has a blocking diagnostic.
         # A broken sibling must not erase the old step's coverage. Resolve
         # individual actions again when the case parser could only read part of it.
-        prior = resolvable_evidence(previous.data[path].decode("utf-8-sig")) if old.errors else old.steps
+        snapshot = previous_evidence(previous, path)
+        prior = snapshot["steps"]
         remaining = new.steps if new and new.active else {}
         retained = new.references if new and new.active else set()
-        removed = {key for refs in prior.values() for key in refs} - retained
+        removed = ({key for refs in prior.values() for key in refs} | set(snapshot["unassigned"])) - retained
         dropped.update(removed)
         if old.acceptance:
             acceptance.update(removed)

@@ -1,0 +1,38 @@
+{
+  "p1": {
+    "format": "md-v1",
+    "documents": {
+      "tc-int-demo.md": "---\nslug: tc-int-demo\nevidence: md-v1\n---\n## Шаг invalid-page\nДействие: Запросите список.\n\nДанные: page_size=150\n\n- response: Сервер вернул HTTP 403 из-за недопустимого размера страницы. -> tc-flt-validation/FLT-003\n- audit (зависит от response): В журнале аудита в срок, заданный НФТ, зафиксирована та же причина отказа по этому запросу, что и в ответе. -> nfr-demo#NFR-AUDIT-01\n",
+      "nfr-demo.md": "---\nslug: nfr-demo\nevidence: md-v1\n---\n## НФТ NFR-AUDIT-01\ndeadline_s: 5\n",
+      "tc-int-drain.md": "# Очередь\n1. Сверьте события. <!-- step:drain -->\n   **Тестовые данные:** 100 событий\n   **Ожидаемый результат:** множества совпадают. -> fn-send#AC-01\n\n   | Окно | Основание |\n   |---|---|\n   | 30 минут | -> nfr-queue#NFR-PERF-01 |\n",
+      "tc-int-other.md": "Примечание. Стенд севре.\n"
+    }
+  },
+  "p2": {
+    "format": "json-v1",
+    "documents": {
+      "tc-int-demo.md": "---\nslug: tc-int-demo\nevidence: json-v1\n---\n```mspx-evidence-v1\n{\n  \"steps\": [\n    {\n      \"id\": \"invalid-page\",\n      \"action\": \"Запросите список.\",\n      \"data\": \"page_size=150\",\n      \"observations\": [\n        {\n          \"id\": \"response\",\n          \"expect\": \"Сервер отклонил запрос с кодом HTTP 403 из-за недопустимого размера страницы.\",\n          \"refs\": [\"tc-flt-validation/FLT-003\"]\n        },\n        {\n          \"id\": \"audit\",\n          \"expect\": \"В срок, заданный НФТ, в журнале аудита появилась запись об этом запросе с той же причиной отказа, что и в ответе.\",\n          \"refs\": [\"nfr-demo#NFR-AUDIT-01\"],\n          \"depends_on\": [\"response\"]\n        }\n      ]\n    }\n  ]\n}\n```\n",
+      "nfr-demo.md": "---\nslug: nfr-demo\nevidence: json-v1\n---\n```mspx-evidence-v1\n{\n  \"norms\": [\n    {\n      \"id\": \"NFR-AUDIT-01\",\n      \"deadline_s\": 5\n    }\n  ]\n}\n```\n",
+      "tc-int-drain.md": "# Очередь\n1. Сверьте события. <!-- step:drain -->\n   **Тестовые данные:** 100 событий\n   **Ожидаемый результат:** множества совпадают. -> fn-send#AC-01\n\n   | Окно | Основание |\n   |---|---|\n   | 30 минут | -> nfr-queue#NFR-PERF-01 |\n",
+      "tc-int-other.md": "Примечание. Стенд севре.\n"
+    }
+  },
+  "p3": {
+    "format": "json-v1",
+    "documents": {
+      "tc-int-demo.md": "---\nslug: tc-int-demo\nevidence: json-v1\n---\n```mspx-evidence-v1\n{\n  \"steps\": [\n    {\n      \"id\": \"invalid-page\",\n      \"action\": \"Запросите список.\",\n      \"data\": \"page_size=150\",\n      \"observations\": [\n        {\n          \"id\": \"response\",\n          \"expect\": \"Сервер отклоняет запрос с HTTP 403 из-за недопустимого размера страницы.\",\n          \"refs\": [\"tc-flt-validation/FLT-003\"]\n        },\n        {\n          \"id\": \"audit\",\n          \"expect\": \"В срок, заданный НФТ, журнал аудита фиксирует для этого запроса ту же причину отказа, что и в ответе.\",\n          \"refs\": [\"nfr-demo#NFR-AUDIT-01\"],\n          \"depends_on\": [\"response\"]\n        }\n      ]\n    }\n  ]\n}\n```\n",
+      "nfr-demo.md": "---\nslug: nfr-demo\nevidence: json-v1\n---\n```mspx-evidence-v1\n{\n  \"norms\": [\n    {\n      \"id\": \"NFR-AUDIT-01\",\n      \"deadline_s\": 5\n    }\n  ]\n}\n```\n",
+      "tc-int-drain.md": "# Очередь\n1. Сверьте события. <!-- step:drain -->\n   **Тестовые данные:** 100 событий\n   **Ожидаемый результат:** множества совпадают. -> fn-send#AC-01\n\n   | Окно | Основание |\n   |---|---|\n   | 30 минут | -> nfr-queue#NFR-PERF-01 |\n",
+      "tc-int-other.md": "Примечание. Стенд севре.\n"
+    }
+  },
+  "p4": {
+    "format": "md-v1",
+    "documents": {
+      "tc-int-demo.md": "---\nslug: tc-int-demo\nevidence: md-v1\n---\n## Шаг invalid-page\n\nДействие: Запросите список.\n\nДанные: page_size=150\n\n- response: Сервер возвращает HTTP 403 из-за недопустимого размера страницы. -> tc-flt-validation/FLT-003\n- audit (зависит от response): В установленный НФТ срок в журнале аудита появляется запись об этом запросе с той же причиной отказа, что и в ответе. -> nfr-demo#NFR-AUDIT-01\n",
+      "nfr-demo.md": "---\nslug: nfr-demo\nevidence: md-v1\n---\n## НФТ NFR-AUDIT-01\n\ndeadline_s: 5\n",
+      "tc-int-drain.md": "# Очередь\n1. Сверьте события. <!-- step:drain -->\n   **Тестовые данные:** 100 событий\n   **Ожидаемый результат:** множества совпадают. -> fn-send#AC-01\n\n   | Окно | Основание |\n   |---|---|\n   | 30 минут | -> nfr-queue#NFR-PERF-01 |\n",
+      "tc-int-other.md": "Примечание. Стенд севре.\n"
+    }
+  }
+}

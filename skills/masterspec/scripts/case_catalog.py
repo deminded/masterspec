@@ -237,6 +237,13 @@ def markdown(report: dict) -> str:
     for source, links in index["by_source"].items():
         suffix = " (нет приёмочного шага)" if source in index["without_acceptance"] else ""
         lines.append(f"- {source} — " + (", ".join(links) or "**нет шага**") + suffix)
+    if index["by_observation"]:
+        lines.extend(["", "## Наблюдения во всей фабрике", "",
+                      "| Адрес | Строка | Ожидание | Основания | Зависит от |", "|---|---|---|---|---|"])
+        for address, item in index["by_observation"].items():
+            lines.append("| " + " | ".join(cell(v) for v in (
+                address, str(item["line"]), item["expect"], ", ".join(item["refs"]) or "—",
+                ", ".join(item["depends_on"]) or "—")) + " |")
     lines.extend(["", "## Поверхности во всей фабрике", ""])
     for target, links in index["by_surface"].items():
         lines.append(f"- {target}")

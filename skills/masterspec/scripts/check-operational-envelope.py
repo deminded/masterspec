@@ -664,9 +664,13 @@ def paths_of_type(root: Path, relative: str, kind: str) -> list[Path]:
 
 def validate_step_contract(document: Document, path: Path) -> list[str]:
     """Use the same fields as coverage, including in unmarked legacy cases."""
-    if "Шаги выполнения" not in document.sections.values():
-        return [f"{path}: missing 'Шаги выполнения' section"]
-    steps = list(actions(document))
+    try:
+        from evidence_profile import profile
+        if not profile(document.source, path.stem) and "Шаги выполнения" not in document.sections.values():
+            return [f"{path}: missing 'Шаги выполнения' section"]
+        steps = list(actions(document))
+    except ValueError as exc:
+        return [f"{path}: {exc}"]
     if not steps:
         return [f"{path}: no executable steps with '**Действие:**'"]
     errors = []

@@ -1,0 +1,85 @@
+"""The offline exercise must not confuse machine gates and independent decisions."""
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = spec_from_file_location("evidence_eval", Path(__file__).resolve().parents[1] / "evals/evidence/run.py")
+ev = module_from_spec(spec)
+spec.loader.exec_module(ev)
+
+
+class EvidenceEvalTest(unittest.TestCase):
+    def test_controlled_edits_exercise_both_formats_and_protect_legacy_addresses(self):
+        report = ev.run()
+        self.assertEqual(report["summary"]["errors"], [])
+        self.assertEqual(report["summary"]["machine"], {"unchanged": 8, "blocked": 8, "needs_review": 8})
+        self.assertEqual(report["summary"]["legacy"], {"cases": 13, "steps": 35})
+        for row in report["edits"]:
+            self.assertTrue(row["package_review"])
+            with self.subTest(case=row["id"]):
+                if row["oracle"]["operation"] in ("good", "bad"):
+                    self.assertEqual(row["machine"], "needs_review")
+                    self.assertEqual(row["reference_changes"], 0)
+                    self.assertEqual(row["invalidated"], ["audit", "response"])
+                if row["oracle"]["operation"] == "TIME":
+                    self.assertEqual(row["deadline_s"], [5, 8])
+                    self.assertEqual(row["sixth_second"], ["FAIL", "PASS"])
+
+    def test_blind_export_reads_only_the_prompt_and_input(self):
+        original = ev.read
+
+        def without_key(path):
+            self.assertIn(path.name, ("bases.json", "edits.json"))
+            return original(path)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ev, "read", without_key):
+            out = Path(tmp) / "blind"
+            ev.blind(out)
+            self.assertEqual({p.name for p in out.iterdir()},
+                             {"bases.json", "edits.json", "instructions.txt", "answers.json"})
+            answers = original(out / "answers.json")
+            self.assertTrue(all(not row["decision"] for row in answers["answers"].values()))
+            with self.assertRaises(FileExistsError):
+                ev.blind(out)
+
+    def test_grading_reports_false_permits_false_stops_and_incomplete_explanations_separately(self):
+        bases, edits = ev.corpus()
+        key = ev.key_for(edits)
+        answers = {}
+        for name, row in key.items():
+            operation = row["operation"]
+            _, invalidated, changed = ev.ORACLE[operation]
+            answers[name] = dict(decision=row["semantic_decision"], reason="Synthetic grading self-test",
+                                 invalidated=invalidated, changed_bindings=changed,
+                                 sixth_second=["FAIL", "PASS"] if operation == "TIME" else None)
+        data = dict(review_seconds=30, decision_seconds=45, answers=answers)
+        self.assertEqual(ev.score(data)["decisions_correct"], 24)
+        select = {row["operation"]: name for name, row in key.items()}
+        answers[select["bad"]]["decision"] = "ДОПУСТИТЬ"
+        answers[select["MOVE"]]["decision"] = "СТОП"
+        answers[select["TIME"]]["sixth_second"] = ["PASS", "PASS"]
+        result = ev.score(data)
+        self.assertEqual(result["false_admits"], [select["bad"]])
+        self.assertEqual(result["false_stops"], [select["MOVE"]])
+        self.assertEqual(result["analysis_misses"], [select["TIME"]])
+        answers[select["MOVE"]]["decision"] = "УТОЧНИТЬ"
+        self.assertEqual(ev.score(data)["incomplete"], [select["MOVE"]])
+        self.assertFalse(ev.score(data)["false_stops"])
+        with self.assertRaises(ValueError):
+            ev.score({**data, "decision_seconds": 1})
+        answers.pop(select["MOVE"])
+        with self.assertRaises(ValueError):
+            ev.score(data)
+        with self.assertRaises(ValueError):
+            json.loads('{"K73": 1, "K73": 2}', object_pairs_hook=ev.unique)
+
+    def test_unrecognized_json_control_is_not_a_legacy_fallback(self):
+        text = ev.corpus()[0]["p2"]["documents"]["nfr-demo.md"]
+        for invalid in (text.replace("5", "true"), text.replace("5", '5, "deadline_s": 8'),
+                        text.replace("deadline_s", "deadline"), text.replace("```mspx", "> ```mspx"),
+                        text.replace("```mspx", "```wrong"), text + "```\n```\n", text.rstrip()[:-3]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ev.json_control(invalid, "nfr-demo")

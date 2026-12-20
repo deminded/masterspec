@@ -635,6 +635,227 @@ class PlanWorkflowTests(unittest.TestCase):
         c.staged()
         c.write_route()
 
+    def prepare_observations(self):
+        c = self.c
+        c.fixture(open_release=False)
+        example = Path(__file__).resolve().parents[2] / "examples/evidence-md-v1"
+        for path in example.rglob("*.md"):
+            c.write(c.specs / path.relative_to(example), path.read_text(encoding="utf-8"))
+        c.commit("Original observations")
+        flow.release.start(c.root, "one")
+        c.commit("Release")
+        flow.release.feature(c.root, "send")
+
+    def test_implementation_requires_measured_facts_on_the_verified_revision(self):
+        c = self.c
+        self.prepare_observations()
+        step = "tc-int-demo#invalid-page"
+        c.staged("implementation")
+        c.write_route()
+        c.start_review(f"fn-send, {step}, tc-flt-validation/FLT-003")
+        c.write_review()
+        c.cli("record", "review")
+        c.cli("record", "approve", "--basis", "Delivery confirmed")
+        c.write(c.change / "design.md", "Сверить исполнение и статус.")
+        c.cli("record", "design")
+        tasks = c.change / "tasks.md"
+        c.write(tasks, "## 1. Доставка\n- [ ] Сверить TP:D1\n")
+        c.cli("record", "tasks")
+        c.integrate()
+        c.publish()
+        c.write(tasks, "## 1. Доставка\n- [x] Сверить TP:D1\n")
+        token = c.cli("begin", "verify")["report_inputs"]["verify"]
+        c.write_verification(token, "PASS", "Fixture execution")
+        report = c.change / "implementation-verification.md"
+        body = report.read_text(encoding="utf-8") + (
+            "\n## Факты наблюдений\n\n| Проверка | Наблюдение | Источник | Результат | Факт |\n|---|---|---|---|---|\n"
+            f"| D1 | {step}/response | исполнение | PASS | По запросу 42 получен 403 из-за размера |\n"
+            f"| D1 | {step}/audit | исполнение | PASS | Причина для запроса 42 записана, elapsed_s=6 |\n")
+        c.write(report, body)
+        self.assertIn("elapsed_s", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
+        c.cli("record", "certify", "--verdict", "pass", ok=False)
+        c.write(report, body.replace("elapsed_s=6", "elapsed_s=5"))
+        self.assertEqual(c.cli("record", "verify", "--verdict", "pass")["next"], "certify")
+        c.commit("Verified the boundary")
+        self.assertEqual(c.certified()["next"], "release-complete")
+        c.write(c.root / "source.txt", "Changed implementation")
+        self.assertEqual(c.cli("status")["checks"]["verify"], "stale")
+
+    def test_deadline_change_needs_a_scoped_human_decision_and_a_distinct_verification(self):
+        c = self.c
+        self.prepare_observations()
+        nfr = "01-requirements/03-nfr/nfr-demo.md"
+        limit = "nfr-demo#NFR-AUDIT-01"
+        step = "tc-int-demo#invalid-page"
+        fault = "tc-flt-validation/FLT-003"
+        audit = step + "/audit"
+        response = step + "/response"
+        c.staged(outcome="deadline_s: 8")
+        draft = c.change / "change.md"
+        c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, nfr)
+                .replace("function | fn-send", "nfr | nfr-demo").replace("## Delivery", "## НФТ NFR-AUDIT-01"))
+        route = c.write_route("nfr-demo")
+        c.write(route, route.read_text(encoding="utf-8") +
+                f"\n## Покрытие норм\n| {limit} | {step} | Отказ и аудит. | {fault} |\n")
+        c.start_review(", ".join([limit, step, fault]))
+        view = c.cli("coverage", "--test-plan")["evidence"]
+        self.assertEqual(set(view["review_required"]), {audit})
+        self.assertEqual(view["facts"][audit]["deadlines"], {limit: 8})
+        c.write_review()
+        self.assertIn(audit, c.cli("record", "review", ok=False)["error"])
+        report = c.change / "verify-report.md"
+        original = report.read_text(encoding="utf-8")
+        decision = ("\n## Вычитка оснований\n\n| Адрес | Редакция | Решение | Обоснование |\n|---|---|---|---|\n"
+                    f"| {audit} | {view['review_required'][audit]} | PASS | Срок допускает шестую секунду. |\n")
+        c.write(report, original + decision.replace(view["review_required"][audit], "0" * 64))
+        self.assertIn("Stale review", c.cli("record", "review", ok=False)["error"])
+        c.write(report, original + decision)
+        c.cli("record", "review")
+        c.cli("record", "approve", "--basis", "Owner confirmed the new limit")
+        c.write(c.change / "tasks.md", "## 1. Срок\n- [ ] Проверить TP:D1\n")
+        c.cli("record", "tasks")
+        c.integrate()
+        c.cli("gate", "sync")
+        target = c.specs / nfr
+        old = flow.file_hash(target)
+        c.write(target, target.read_text(encoding="utf-8").replace("deadline_s: 5", "deadline_s: 8"))
+        c.write(c.change / "apply-report.md", "certification: pending")
+        c.write(c.change / "apply-transaction.json", json.dumps({"baseline_sha": c.baseline, "targets": [
+            {"path": nfr, "before_sha256": old, "after_sha256": flow.file_hash(target)}]}))
+        c.cli("record", "sync")
+        c.commit("Publish deadline")
+        case = c.specs / "02-specifications/08-test-cases/tc-int-demo.md"
+        original = case.read_bytes()
+        wrong = original.decode().replace("недопустимого размера страницы", "отсутствия прав")
+        c.write(case, wrong)
+        ticket = c.cli("begin", "verify")["report_inputs"]["verify"]
+        c.write_verification(ticket, "N/A", "Проверена спецификация")
+        self.assertIn(audit, c.cli("record", "verify", "--verdict", "na", ok=False)["error"])
+        c.cli("record", "certify", "--verdict", "pass", ok=False)
+        case.write_bytes(original)
+        state = c.cli("begin", "verify")
+        self.assertEqual(state["observation_facts"], view["facts"])
+        c.write_verification(state["report_inputs"]["verify"], "N/A", "Проверена спецификация")
+        self.assertIn(response, c.cli("record", "verify", "--verdict", "na", ok=False)["error"])
+        c.cli("gate", "certify", ok=False)
+        report = c.change / "implementation-verification.md"
+        c.write(report, report.read_text(encoding="utf-8") +
+                "\n## Факты наблюдений\n\n| Проверка | Наблюдение | Источник | Результат | Факт |\n|---|---|---|---|---|\n"
+                f"| D1 | {response} | сверка | PASS | 403 по неверному размеру, правило 9 |\n"
+                f"| D1 | {audit} | сверка | PASS | Срок по НФТ равен 8 с |\n")
+        self.assertEqual(c.cli("record", "verify", "--verdict", "na")["next"], "certify")
+        c.commit("Verified the specification")
+        self.assertEqual(c.certified()["next"], "release-complete")
+        history = {p: p.read_bytes() for p in c.change.iterdir() if p.is_file()}
+        c.write(case, wrong)
+        changed = c.cli("status")
+        self.assertEqual(changed["checks"]["certify"], "stale")
+        self.assertIn(audit, changed["reason"])
+        c.cli("record", "certify", ok=False)
+        self.assertEqual(history, {p: p.read_bytes() for p in c.change.iterdir() if p.is_file()})
+        case.write_bytes(original)
+        self.assertEqual(c.cli("status")["next"], "release-complete")
+
+    def prepare_drain(self, *, drop=True):
+        c = self.c
+        c.fixture(open_release=False)
+        path = "02-specifications/08-test-cases/tc-int-drain.md"
+        nfr = "01-requirements/03-nfr/nfr-queue.md"
+        c.write(c.specs / nfr, "---\ntype: nfr\nslug: nfr-queue\nfactory: demo\nstatus: draft\n---\n"
+                "# Очередь\n\n- NFR-PERF-01. Освободить очередь за 30 минут.\n")
+        c.write(c.specs / fixtures.TARGET, fixtures.ORIGINAL + "\n## Критерии приёмки\n- AC-01: События совпадают.\n")
+        intro = """---
+type: test-integration
+slug: tc-int-drain
+factory: demo
+criticality: medium
+status: draft
+---
+# Разбор очереди
+
+## Классификация
+- scope: integration
+- objectives: [functional, performance]
+- path: happy
+- techniques: []
+- impact: isolated
+
+## Поверхности
+| Шаг | Роль | Поверхность | Условие |
+|---|---|---|---|
+| drain | observe | -> fn-send | Сверить события |
+
+## Шаги выполнения
+"""
+        step = """1. **Действие:** Сверьте события. <!-- step:drain -->
+   **Тестовые данные:** 100 событий
+   **Ожидаемый результат:** множества совпадают. -> fn-send#AC-01"""
+        table = "\n\n   | Окно | Основание |\n   |---|---|\n   | 30 минут | -> nfr-queue#NFR-PERF-01 |"
+        c.write(c.specs / path, intro + step + table + "\n")
+        c.commit("Legacy table is the last NFR check")
+        flow.release.start(c.root, "one")
+        c.commit("Release")
+        flow.release.feature(c.root, "send")
+        proposed = step if drop else step.replace("Сверьте", "Сопоставьте") + table
+        c.staged(outcome=proposed)
+        draft = c.change / "change.md"
+        c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, path)
+                .replace("function | fn-send", "test-integration | tc-int-drain")
+                .replace("## Delivery", "## Шаги выполнения"))
+        c.write_route("tc-int-drain")
+        c.start_review("tc-int-drain#drain")
+        c.write_review()
+        return path, intro + proposed + "\n"
+
+    def publish_drain(self, path, text):
+        c = self.c
+        c.cli("record", "review")
+        c.cli("record", "approve", "--basis", "Delivery confirmed")
+        c.write(c.change / "tasks.md", "## 1. Доставка\n- [ ] Сверить TP:D1\n")
+        c.cli("record", "tasks")
+        c.integrate()
+        c.cli("gate", "sync")
+        old = flow.file_hash(c.specs / path)
+        c.write(c.specs / path, text)
+        c.write(c.change / "apply-report.md", "certification: pending")
+        c.write(c.change / "apply-transaction.json", json.dumps({"baseline_sha": c.baseline, "targets": [
+            {"path": path, "before_sha256": old, "after_sha256": flow.file_hash(c.specs / path)}]}))
+        c.cli("record", "sync")
+        c.commit("Publish the revised steps")
+
+    def test_missing_table_obligation_blocks_before_review_even_without_a_plan_link_to_the_nfr(self):
+        path, _ = self.prepare_drain()
+        for args in (("coverage",), ("coverage", "--test-plan"), ("record", "review")):
+            with self.subTest(args=args):
+                result = self.c.cli(*args, ok=False)
+                self.assertIn("nfr-queue#NFR-PERF-01: lost the last test step", str(result))
+                if args[0] == "coverage":
+                    link = result["evidence"]["case_ledger"][path]
+                    self.assertIn("nfr-queue#NFR-PERF-01", link["before"]["steps"]["drain"])
+                    self.assertNotIn("nfr-queue#NFR-PERF-01", link["after"]["steps"]["drain"])
+
+    def test_future_reader_losing_the_same_link_on_both_sides_cannot_revalidate_a_receipt(self):
+        c = self.c
+        self.publish_drain(*self.prepare_drain(drop=False))
+        self.assertEqual(c.verified()["next"], "certify")
+        c.commit("Verified the legacy data")
+        self.assertEqual(c.certified()["next"], "release-complete")
+        import case_index
+        read = case_index.previous_evidence
+
+        def lossy(index, path):
+            view = read(index, path)
+            if path.endswith("tc-int-drain.md"):
+                view["steps"] = {"drain": ["fn-send#AC-01"]}
+            return view
+
+        with patch.object(case_index, "previous_evidence", lossy):
+            status = c.cli("status")
+            self.assertEqual(status["next"], "verify")
+            self.assertIn("step bindings differ", status["reason"])
+            c.cli("record", "certify", "--verdict", "pass", ok=False)
+        self.assertEqual(c.cli("status")["next"], "release-complete")
+
     def prepare_page(self, *, direct=False, extra_fault="", code_example=False):
         c = self.c
         c.fixture(open_release=False)
@@ -692,6 +913,11 @@ class PlanWorkflowTests(unittest.TestCase):
             "comment between spans": original.replace(fault, f"`один\n   ` <!-- {fault} --> `два\n   `"),
             "quoted placeholder": original.replace(" Отказ 403.", "\n   > DEFERRED"),
             "marker in HTML code": original.replace(marker, f"<code>{marker}</code>"),
+            "hidden result": original.replace(" " + result, "\n\n   <div hidden>\n\n   " + result + "\n\n   </div>"),
+            "hidden step": original.replace("\n1.", "\n\n<div hidden>\n\n1.") + "\n</div>\n",
+            "HTML postconditions": original.replace("\n1.", "\n\n<h2>Постусловия</h2>\n\n1."),
+            "only a link": original.replace("Отказ 403.", '<a href="old.md">Архив</a>'),
+            "only placeholders": original.replace(" Отказ 403.", "\n   - успешно\n   - корректно"),
         }
 
     def assert_page_review_blocked(self, basis):

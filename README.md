@@ -12,6 +12,8 @@ MasterSpec связывает требования, спецификации, т
 
 Ветка `release/r1` сохраняет собственный список пакетов и после открытия `release/r2`. [Пример двух релизов в плейбуке](PLAYBOOK.md).
 
+Для одного действия с несколькими исходами доступен необязательный [профиль `md-v1`](skills/masterspec/references/evidence-md-v1.md). В примере изменение срока аудита требует повторно оценить запись в журнале. Изменение причины отказа требует проверить ещё и ответ клиенту. Адрес шага в плане сохраняется.
+
 ## Структура мастер-спеки
 
 ![Метамодель фабрики 3.0. В слое требований находятся функции и критерии приёмки, в спецификациях — компоненты, сценарии и контракты, в карте кода — привязки к реализации.](skills/masterspec/examples/factory-metamodel.png)
@@ -92,10 +94,16 @@ Init устанавливает ресурсы в `openspec/schemas/masterspec-v
 В каталоге исходников с активированным окружением:
 
 ```sh
+python -m pip install -r skills/masterspec/scripts/requirements.txt
 python -m pip install pytest
 python tools/build_extension.py
 python -m pytest -q skills/masterspec/scripts/tests tools/tests
+python tools/evals/evidence/run.py
 python tools/smoke_release.py dist/mspx-4.2.0.zip
 ```
+
+[Сценарии оценки](skills/masterspec/references/skill-evaluation.md#сценарии-поведенческой-оценки)
+разделяют машинную проверку и независимую вычитку. В исходниках `tools/evals/evidence/README.md`
+описывает проверку 24 редакций и переход со старых выпусков.
 
 Собранный файл — `dist/mspx-4.2.0.zip`. Для интеграционных тестов `openspec` должен быть в PATH. На Windows поставьте каталог `Git/bin` перед `Windows/System32` в PATH текущего терминала для проверок с Git Bash.

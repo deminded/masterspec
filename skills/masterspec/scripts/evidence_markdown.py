@@ -46,26 +46,59 @@ def inline_text(text: str, env=None, *, omit_links=False) -> str:
     return "".join(parts)
 
 
-class _InlineHTML(HTMLParser):
-    """Track code and hidden containers across the inline HTML tags of a paragraph."""
+class _HTML(HTMLParser):
+    """Keep the visibility of a container across Markdown block boundaries."""
+
+    VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
 
     def __init__(self):
         super().__init__()
         self.hidden = []
         self.code_depth = 0
+        self.links = 0
+        self.boundary = False
+        self.parts = []
+        self.prose = []
 
     def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in ("h1", "h2"):
+            self.boundary = True
+        if tag in self.VOID:
+            if tag in ("br", "hr"):
+                self.handle_data("\n")
+            return
         if tag == "code":
             self.code_depth += 1
-        if (tag in ("pre", "script", "style", "textarea", "template", "title")
-                or (self.hidden and self.hidden[-1] == tag) or "hidden" in dict(attrs)):
+        if tag == "a":
+            self.links += 1
+        if (self.hidden or tag in ("pre", "script", "style", "textarea", "template", "title", "head")
+                or "hidden" in attrs or str(attrs.get("aria-hidden")).lower() == "true"
+                or (tag == "details" and "open" not in attrs)
+                or re.search(r"(?:display:\s*none|visibility:\s*hidden)", attrs.get("style") or "", re.I)):
             self.hidden.append(tag)
 
     def handle_endtag(self, tag):
         if tag == "code" and self.code_depth:
             self.code_depth -= 1
+        if tag == "a" and self.links:
+            self.links -= 1
         if self.hidden and self.hidden[-1] == tag:
             self.hidden.pop()
+        if tag in ("div", "p", "li", "tr", "td", "th"):
+            self.handle_data("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+            self.prose.append(" " * len(data) if self.links else data)
+
+    def block(self, token):
+        self.parts.clear()
+        self.prose.clear()
+        self.boundary = False
+        self.feed(token.content)
+        return Paragraph(token.map[1], "".join(self.parts), "".join(self.prose))
 
 
 class Paragraph(NamedTuple):
@@ -74,7 +107,7 @@ class Paragraph(NamedTuple):
     prose: str  # Link labels masked at the same offsets as in text.
 
 
-def _step_paragraph(token) -> tuple[Paragraph, list[str]]:
+def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[str]]:
     """Read fields and anchors from the same inline tokens.
 
     Lists and quotations supply paragraphs without container punctuation.
@@ -82,7 +115,7 @@ def _step_paragraph(token) -> tuple[Paragraph, list[str]]:
     alone cannot be the observation. Keep only the field labels in bold.
     """
     parts, prose, comments = [], [], []
-    html = _InlineHTML()
+    html = html or _HTML()
     linked = False
     children = token.children
     for i, child in enumerate(children):
@@ -91,6 +124,11 @@ def _step_paragraph(token) -> tuple[Paragraph, list[str]]:
                 if not html.hidden and not html.code_depth and child.meta["first_line"]:
                     comments.append(child.content)
             elif re.match(r"</?[a-zA-Z]", child.content):
+                if not html.hidden and re.match(r"<(?:br|hr)(?=[\s/>])", child.content, re.I):
+                    parts.append("\n")
+                    prose.append("\n")
+                if re.match(r"<h[12](?=[\s/>])", child.content, re.I):
+                    raise ValueError(f"line {token.map[0] + 1}: put the HTML heading in its own block")
                 html.feed(child.content)
             continue
         if child.type in ("link_open", "link_close"):
@@ -109,12 +147,13 @@ def _step_paragraph(token) -> tuple[Paragraph, list[str]]:
         else:
             continue
         parts.append(value)
-        prose.append(" " * len(value) if linked else value)
+        prose.append(" " * len(value) if linked or html.links else value)
     return Paragraph(token.map[1], "".join(parts), "".join(prose)), comments
 
 
 class Document:
     def __init__(self, text: str):
+        self.source = text
         lines = text.splitlines()
         start = body_start(lines)
         lines[:start] = [""] * start
@@ -122,9 +161,11 @@ class Document:
         self.nested_tables = set()
         self.table_rows = set()
         self.list_items: dict[int, int] = {}  # start -> exclusive end
+        self.list_depth: dict[int, int] = {}
         self.item_comments: dict[int, list[str]] = {}
         self.headings = set()
         self.sections: dict[int, str] = {}  # top-level H1 resets the current H2
+        self.heading_end: dict[int, int] = {}
         self.heading_tails = set()
         self.step_lines: set[int] = set()
         self.nested_headings = set()
@@ -133,34 +174,72 @@ class Document:
         # Remove code before looking for comments, checkboxes and headings.
         tokens = parser().parse("\n".join(lines) + "\n", self.env)
         step_start = None
+        html = _HTML()
         for i, token in enumerate(tokens):
-            if token.type == "heading_open" and token.level:
+            # Markdown blocks between raw HTML tags are still children of
+            # the enclosing container. Mask them for line-based consumers
+            # (ACs, tasks, plans, verification tables) as well as steps.
+            if html.hidden and token.type in ("paragraph_open", "heading_open", "tr_open"):
+                begin, end = token.map
+                lines[begin:end] = [""] * (end - begin)
+            if token.type == "html_block":
+                begin, end = token.map
+                block = html.block(token)
+                if html.boundary:
+                    if step_start is not None:
+                        self.step_lines.update(range(step_start, begin))
+                        step_start = None
+                    self.sections[begin] = ""
+                    self.heading_end[begin] = end
+                    self.heading_tails.update(range(begin + 1, end))
+                    self.nested_headings.add(begin)
+                elif step_start is not None and block.text.strip():
+                    self.paragraphs[begin] = block
+                if not block.text.strip() and not token.content.lstrip().startswith("<!--"):
+                    lines[begin:end] = [""] * (end - begin)
+            elif token.type == "heading_open" and token.level:
                 self.nested_headings.add(token.map[0])
             elif token.type == "heading_open":
                 begin, end = token.map
-                self.headings.add(begin)
+                if not html.hidden:
+                    self.headings.add(begin)
+                self.heading_end[begin] = end
                 if token.tag in ("h1", "h2"):
                     # The inline content excludes both ATX and Setext delimiters.
                     title = _step_paragraph(tokens[i + 1])[0].text if token.tag == "h2" else ""
-                    self.sections[begin] = title.replace("\n", " ").strip()
+                    self.sections[begin] = "" if html.hidden else title.replace("\n", " ").strip()
                     if step_start is not None:
                         self.step_lines.update(range(step_start, begin))
                     step_start = end if self.sections[begin] == "Шаги выполнения" else None
                     self.heading_tails.update(range(begin + 1, end))
-            elif token.type == "list_item_open":
+            elif token.type == "list_item_open" and not html.hidden:
                 begin, end = token.map
                 self.list_items[begin] = end
-            elif step_start is not None and token.type == "inline" and tokens[i - 1].type == "paragraph_open":
+                self.list_depth[begin] = token.level
+            elif token.type == "inline" and tokens[i - 1].type in ("paragraph_open", "td_open", "th_open"):
+                paragraph, comments = _step_paragraph(token, html)
+                if step_start is None:
+                    continue
                 begin = token.map[0]
-                self.paragraphs[begin], comments = _step_paragraph(token)
+                # Table labels do not establish an outcome, but any explicit
+                # references in them must survive a later comparison.
+                cell = tokens[i - 1].type
+                if cell == "th_open":
+                    if "->" not in paragraph.text and "→" not in paragraph.text:
+                        continue
+                    paragraph = Paragraph(paragraph.end, paragraph.text, " " * len(paragraph.text))
+                if cell in ("td_open", "th_open") and begin in self.paragraphs:
+                    left = self.paragraphs[begin]
+                    paragraph = Paragraph(paragraph.end, left.text + " | " + paragraph.text,
+                                          left.prose + " | " + paragraph.prose)
+                self.paragraphs[begin] = paragraph
                 if begin in self.list_items:
                     self.item_comments[begin] = comments
             elif token.type == "table_open" and token.level:
                 self.nested_tables.add(token.map[0])
-            elif token.type == "tr_open":
+            elif token.type == "tr_open" and not html.hidden:
                 self.table_rows.add(token.map[0])
-            elif token.type in ("fence", "code_block") or (
-                    token.type == "html_block" and re.match(r"\s*<(?:pre|script|style|textarea)\b", token.content, re.I)):
+            elif token.type in ("fence", "code_block"):
                 begin, end = token.map
                 if token.type == "fence":
                     require(end - begin == token.content.count("\n") + 2, "unterminated code fence")
@@ -169,6 +248,12 @@ class Document:
             self.step_lines.update(range(step_start, len(lines)))
         # Keep the original line count even when the last line was masked.
         self.lines = visible_lines("\n".join(lines) + "\n")[1] if lines else []
+
+    def section_range(self, title: str) -> tuple[int, int]:
+        starts = [i for i, name in self.sections.items() if name == title]
+        require(len(starts) == 1, f"section missing or ambiguous: ## {title}")
+        start = starts[0]
+        return self.heading_end[start], next((i for i in self.sections if i > start), len(self.lines))
 
     def case_lines(self):
         """Use visible paragraphs in the step section and preserve source indices."""

@@ -9,6 +9,7 @@ import re
 from case_yaml import mapping
 from change_projection import header_text
 from evidence_markdown import Document
+from evidence_profile import Step, profile
 from norm_coverage import (
     ARROW, EVIDENCE, SLUG, STEP_ID, TC_DIRS, Action, actions, bad_references, step_fields, substantive,
 )
@@ -113,6 +114,8 @@ class Case:
     legacy: bool = True
     labels: dict = field(default_factory=dict)
     steps: dict[str, list[str]] = field(default_factory=dict)
+    observed_steps: dict[str, Step] = field(default_factory=dict)
+    preconditions: dict[str, list[str]] = field(default_factory=dict)
     surfaces: list[dict] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
@@ -253,6 +256,9 @@ def parse_case(path: str, data: bytes) -> Case:
         case.legacy = "Классификация" not in document.sections.values()
         groups = sections(document)
         meta = mapping(header_text(text))
+        if profile(text, slug):
+            context = ("Граница наблюдения", "Предварительные действия", "Условия и границы проверки")
+            case.preconditions = {key: groups[key] for key in context if key in groups}
     except ValueError as exc:
         case.errors.append(str(exc))
         return case
@@ -301,7 +307,15 @@ def parse_case(path: str, data: bytes) -> Case:
         except ValueError as exc:
             case.errors.append(f"{step}: {exc}")
             continue
-        refs = sorted(set(EVIDENCE.findall(expected)))
+        if isinstance(action.block, Step):
+            case.observed_steps[step] = action.block
+            refs = sorted(action.block.references)
+            for obs in action.block.observations:
+                if not acceptance and DIAGNOSTIC.search(obs.expect) and not any(
+                        ref.startswith(("nfr-", "rules-")) for ref in obs.refs):
+                    case.errors.append(f"line {obs.line}: {step}/{obs.id}: diagnostic assertion needs its own NFR or rule")
+        else:
+            refs = sorted(set(EVIDENCE.findall(expected)))
         if not acceptance and DIAGNOSTIC.search(verb + " " + expected) and not any(
                 ref.startswith(("nfr-", "rules-")) for ref in refs):
             case.errors.append(f"{step}: diagnostic assertion needs -> nfr-…#NFR-… or -> rules-…#R-…")

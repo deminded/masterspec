@@ -41,6 +41,22 @@ FUNCTION = "01-requirements/02-functions/fn-calculate-quote.md"
 
 
 class CaseMigrationTests(unittest.TestCase):
+    def test_step_section_has_one_boundary_for_read_write_and_reparse(self):
+        text = (PRICING / CASE).read_text(encoding="utf-8-sig")
+        for heading in ("## Шаги выполнения", "## Шаги выполнения ##", "Шаги выполнения\n---"):
+            with self.subTest(heading=heading):
+                raw = text.replace("## Шаги выполнения", heading) + "\nПостусловия\n---\nСостояние восстановлено.\n"
+                ids = step_ids(raw)
+                self.assertEqual(list(ids.values()), ["s-c67c75f066", "s-b40ded0b9b"])
+                marked = case_migration.marked_body(raw, ids, {})
+                self.assertNotIn("Постусловия", marked)
+                block = dict(path=CASE, section="## Шаги выполнения", operation="replace-section", after=marked)
+                new = apply_block(raw.encode(), block).decode()
+                self.assertEqual(step_ids(new), ids)
+                self.assertEqual(case_migration.marked_body(new, ids, {}), marked)
+                self.assertEqual(new.replace(" <!-- step:s-c67c75f066 -->", "").replace(
+                    " <!-- step:s-b40ded0b9b -->", ""), raw)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

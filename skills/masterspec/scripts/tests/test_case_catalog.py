@@ -34,6 +34,35 @@ KEY = "fn-send-notification#AC-02"
 
 
 class CaseCatalogTests(unittest.TestCase):
+    def test_unsectioned_legacy_result_cannot_disappear_or_supply_positive_coverage(self):
+        body = ("# Очередь\n1. Сверьте события. <!-- step:drain -->\n"
+                "   **Тестовые данные:** 100 событий\n"
+                "   **Ожидаемый результат:** множества совпадают.\n\n"
+                f"   | Окно | Основание |\n   |---|---|\n   | 30 минут | -> {PERFORMANCE} |\n")
+        before = {**self.data, LOAD: body.encode()}
+        self.assertIn(PERFORMANCE, CaseIndex(before).trace()["without_step"])
+        self.assertFalse(check_changes(before, {**before, "notes.md": b"Independent"}, ""))
+        self.assertFalse(check_changes(before, self.data, ""))
+        for lost in (self.edited(LOAD, " -> " + PERFORMANCE, ""), {p: d for p, d in self.data.items() if p != LOAD}):
+            self.assertIn(PERFORMANCE + ": lost the last test step", check_changes(before, lost, ""))
+
+    def test_legacy_table_and_html_protect_the_last_obligation_locally(self):
+        data = read_snapshot(EXAMPLE)
+        reduced = data[LOAD].decode().replace("-> " + PERFORMANCE + " ", "")
+        for extra in (f"   | Окно | Основание |\n   |---|---|\n   | 30 минут | -> {PERFORMANCE} |",
+                      f"   <div>Окно 30 минут. -> {PERFORMANCE} </div>"):
+            with self.subTest(extra=extra):
+                old = {**data, LOAD: (reduced + "\n" + extra + "\n").encode()}
+                case = CaseIndex(old).case(LOAD)
+                self.assertEqual(case.errors, [])
+                self.assertIn(PERFORMANCE, case.steps["drain"])
+                self.assertEqual(check_changes(old, {**old, "notes.md": b"Independent"}, ""), [])
+                after = {**old, LOAD: reduced.encode()}
+                self.assertIn(PERFORMANCE + ": lost the last test step", check_changes(old, after, ""))
+                other = LOAD.replace("-load.", "-second.")
+                copy = data[LOAD].replace(b"-notification-load", b"-notification-second")
+                self.assertEqual(check_changes({**old, other: copy}, {**after, other: copy}, ""), [])
+
     @classmethod
     def setUpClass(cls):
         cls.data = read_snapshot(EXAMPLE)

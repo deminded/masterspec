@@ -29,6 +29,7 @@ from change_projection import SCOPE as scope, checked_review_plan, declared_revi
 from norm_coverage import rows as coverage_rows, step_dependencies
 from route_run import inspect_route
 import change_test_plan
+import evidence_review
 import spec_compatibility as compatibility
 import test_links
 
@@ -525,6 +526,7 @@ class Workflow:
         self.test_plan_hash = digest(plan)
         self.plan_sources = {}
         self.published_checks = None
+        self.observation_facts = {}
         if self.state.get("review_format") in ROUTED:
             self.plan_sources = self.check_dependencies()
             self.review_input = key(route_input, self.route_identity, self.plan_sources)
@@ -898,6 +900,8 @@ class Workflow:
                       self.code_roots, self.design_hash, task_hash or self.tasks_hash)
         if self.uses_test_plan:
             subject = key(subject, self.test_plan_hash)
+            if evidence := self.state.get("review", {}).get("evidence"):
+                subject = key(subject, evidence)
         if self.state.get("review_format") in ROUTED:
             return key(subject, self.route_identity, self.test_bases)
         return subject
@@ -1003,7 +1007,7 @@ class Workflow:
         return inputs
 
     def publication_delta(self, receipts):
-        """Recover only possible retirements, never attribute a later removal to us."""
+        """Recover this package's retirements and case edits, even after later publications."""
         sync = receipts[self.name]
         routed = {row[0].partition("#")[0] for row in coverage_rows(self.route_text, "Покрытие норм")}
         before, published = {}, {}
@@ -1028,11 +1032,13 @@ class Workflow:
         order = list(receipts)
         following = order[order.index(self.name) + 1:]
         for path, target in sync["targets"].items():
-            if not path.endswith(".md") or not sync["before"][path]:
+            if not path.endswith(".md"):
                 continue
-            if target is not None and Path(path).stem not in routed:
+            is_case = Path(path).name.startswith(("tc-acc-", "tc-int-"))
+            if not is_case and (not sync["before"][path] or target is not None and Path(path).stem not in routed):
                 continue
-            before[path] = baseline(sync, path)
+            if sync["before"][path]:
+                before[path] = baseline(sync, path)
             if target is not None:
                 # The next writer's Git baseline is our exact post-sync tree.
                 later = next((receipts[n] for n in following if path in receipts[n]["targets"]), None)
@@ -1045,12 +1051,34 @@ class Workflow:
         """Check active references after all syncs, including when replaying an old PASS."""
         if self.published_checks is None:
             checks = change_test_plan.parse(self.test_plan_text)
-            live = {p: (self.specs / p).read_bytes() for p in self.plan_sources}
             before, published = self.publication_delta(receipts or self.release_progress()[0])
+            cases = {p for p in before.keys() | published.keys() if Path(p).name.startswith(("tc-acc-", "tc-int-"))}
+            evidence = self.state.get("review", {}).get("evidence", {})
+            paths = self.master_files if cases or evidence else self.plan_sources
+            live = {p: (self.specs / p).read_bytes() for p in paths}
             errors = change_test_plan.route_errors(checks, self.route_text)
             errors.extend(change_test_plan.reference_errors(
                 checks, self.change_text, before, live, self.route_text, published=published))
+            if cases:
+                # Check the addresses that this package changed, including a
+                # last obligation absent from both its plan and its final steps.
+                from case_index import CaseIndex, case_ledger, check_continuity
+                rest = {p: raw for p, raw in live.items() if p not in cases}
+                previous = CaseIndex(rest | {p: before[p] for p in cases if p in before})
+                current = CaseIndex(rest | {p: published[p] for p in cases if p in published})
+                errors.extend(check_continuity(previous, current, self.route_text))
+                if approved := evidence.get("case_ledger"):
+                    recovered = case_ledger(previous, current)
+                    for path in sorted(recovered.keys() | approved.keys()):
+                        if recovered.get(path) != approved.get(path):
+                            errors.append(f"{path}: published step bindings differ from review. Reconcile the case.")
+                for path in sorted(cases & published.keys()):
+                    case = current.case(path)
+                    if case.active:
+                        errors.extend(f"{case.slug}: {error}" for error in case.errors)
             ensure(not errors, "Published test plan blocked:\n" + "\n".join(errors))
+            self.observation_facts = evidence_review.published(
+                live, checks, self.route_text, evidence.get("revisions", {}), evidence.get("full_cases", ()))
             self.published_checks = checks
         return self.published_checks
 
@@ -1304,6 +1332,7 @@ class Workflow:
                     artifacts={"proposal": self.has_proposal, "change": self.has_change,
                                "test_plan": bool(self.test_plan_text.strip())},
                     test_plan=plan if checks["test_plan"] == "pass" else {},
+                    observation_facts=self.observation_facts,
                     certified_revisions=self.state.get("certify", {}).get("code_revisions", []),
                     status=current, header_status=self.lifecycle,
                     blockers=self.dependency_blockers or blockers,
@@ -1330,7 +1359,8 @@ class Workflow:
             self.inputs()
 
     def check_plan_results(self, body):
-        change_test_plan.check_results(body, self.check_published_plan(), self.change_text)
+        checks = self.check_published_plan()
+        change_test_plan.check_results(body, checks, self.change_text, facts=self.observation_facts, route=self.route)
 
     def coverage(self, *, include_test_plan=False):
         """Check the very same projected trees on preflight and on recording PASS."""
@@ -1342,6 +1372,7 @@ class Workflow:
                                                   full_snapshot=True)
         errors = self.route_run["errors"] + check_coverage(before, after, self.route_text)
         errors.extend(check_changes(before, after, self.route_text))
+        checks = {}
         if include_test_plan:
             try:
                 checks = change_test_plan.parse(self.test_plan_text)
@@ -1350,7 +1381,23 @@ class Workflow:
             else:
                 errors.extend(change_test_plan.route_errors(checks, self.route_text))
                 errors.extend(change_test_plan.reference_errors(checks, self.change_text, before, after, self.route_text))
-        return dict(route_run=self.route_run, clauses=coverage_keys(before, after), errors=errors)
+        evidence = {}
+        try:
+            evidence = evidence_review.review(before, after, checks, self.route_text)
+            errors.extend(evidence.pop("errors"))
+        except ValueError as exc:
+            errors.append(str(exc))
+        return dict(route_run=self.route_run, clauses=coverage_keys(before, after),
+                    evidence=evidence, errors=list(dict.fromkeys(errors)))
+
+    def reviewed_evidence(self, body):
+        assessment = self.coverage(include_test_plan=True)
+        errors = assessment["errors"]
+        ensure(not errors, "Change coverage blocked:\n" + "\n".join(errors))
+        evidence = assessment["evidence"]
+        change_test_plan.check_review(body, evidence["review_required"])
+        return {key: evidence[key] for key in ("revisions", "full_cases", "review_required", "case_ledger")
+                if evidence[key]}
 
     def begin(self, event):
         if event == "review":
@@ -1394,8 +1441,15 @@ class Workflow:
                 # A preceding publication may have changed what this package
                 # projects. Recheck before reserving any writes, even for an
                 # approval recorded by an earlier version of this extension.
-                errors = self.coverage(include_test_plan=True)["errors"]
-                ensure(not errors, "Change coverage blocked:\n" + "\n".join(errors))
+                body = bound_report_body(optional(child(self.change, REPORT["review"])), "review", self.review_input)
+                reviewed = self.reviewed_evidence(body)
+                previous = self.state["review"].get("evidence", {})
+                if not previous:
+                    # Pre-upgrade reviews have no ledger. The just-completed
+                    # continuity check still applies to those packages.
+                    reviewed.pop("case_ledger", None)
+                ensure(reviewed == previous,
+                       "Observation review is stale. Review the current bindings before sync.")
                 change_test_plan.check_tasks(self.tasks, change_test_plan.parse(self.test_plan_text))
             baseline = git_output(self.root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
             receipts = self.release_progress()[0]
@@ -1501,10 +1555,10 @@ class Workflow:
                 audit = json.loads(self.validate("check-verify-report.py", [report, "--require-findings", "--json"]))
                 ensure(audit["report_sha256"] == report_hash, "Review report changed during validation; retry")
                 blockers = audit["blockers"]
+                evidence = {}
                 if verdict == "pass":
                     ensure(not blockers, "Review reports active blockers")
-                    errors = self.coverage(include_test_plan=True)["errors"]
-                    ensure(not errors, "Change coverage blocked:\n" + "\n".join(errors))
+                    evidence = self.reviewed_evidence(body)
                 ensure(self.lifecycle in ("Черновик", "Заблокировано", "На согласовании", "Согласовано", "В реализации"),
                        "Invalid pre-sync change status")
                 if verdict == "fail" and not blockers:
@@ -1534,7 +1588,8 @@ class Workflow:
                     self.state.setdefault("review_history", []).append(self.state["review"])
                 self.stamp(event, key(expected, report_hash), verdict, checked_input=expected,
                            report_sha256=report_hash, blockers=blockers,
-                           started_at=self.state.pop("review_started_at", None))
+                           started_at=self.state.pop("review_started_at", None),
+                           **({"evidence": evidence} if evidence else {}))
             else:
                 self.state.pop("certify", None)
                 self.stamp(event, key(expected, report_hash), verdict, checked_input=expected,

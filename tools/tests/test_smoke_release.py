@@ -18,6 +18,43 @@ SPEC.loader.exec_module(smoke)
 
 
 class ReleaseSmokeTests(unittest.TestCase):
+    def test_entire_publication_has_an_oracle_independent_of_the_installed_parser(self):
+        for route, passport in (("implementation", "01-requirements/01-system/as-billing.md"),
+                                ("spec-only", "01-requirements/01-system/asn-factory.md")):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                smoke.make_corpus(root, route, passport)
+                specs = root / "openspec/specs"
+                smoke.replace(specs / smoke.FN, smoke.OLD, smoke.NEW)
+                tc = specs / smoke.TC
+                smoke.replace(tc, smoke.OLD_EXPECTED, smoke.NEW_EXPECTED)
+                index = specs / "00-masterspec-index.md"
+                title = f"[fn-credits]({smoke.FN})"
+                smoke.replace(index, title, title + " — AC-01 lower bound")
+                smoke.check_publication(specs, passport)
+                original = tc.read_text(encoding="utf-8")
+                for variant in (
+                    original + "\n   | Вход | Результат |\n   |---|---|\n   | 2 | 99 |\n",
+                    original + "\n   <div>2 → 99</div>\n",
+                    original.replace("Отображаются", "\n\n   <div hidden>\n\n   Отображаются") + "\n   </div>\n",
+                    original.replace("2. **Действие:**", "<h2>Постусловия</h2>\n\n2. **Действие:**"),
+                    original + "\n<!-- Unreviewed extra material -->\n",
+                ):
+                    smoke.write(tc, variant)
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected published document"):
+                        smoke.check_publication(specs, passport)
+                tc.write_bytes(original.replace("\n", "\r\n").encode())
+                smoke.check_publication(specs, passport)
+                for path in (specs / smoke.FN, index, specs / passport):
+                    saved = path.read_bytes()
+                    path.write_bytes(saved + b"\nextra\n")
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected published document"):
+                        smoke.check_publication(specs, passport)
+                    path.write_bytes(saved)
+                smoke.write(specs / "unreviewed.md", "Extra outcome")
+                with self.assertRaisesRegex(RuntimeError, "Unexpected publication paths"):
+                    smoke.check_publication(specs, passport)
+
     @unittest.skipUnless(smoke.shutil.which("openspec"), "requires the OpenSpec CLI for the full release workflow")
     def test_implementation_rejects_bad_published_data_before_recording_a_pass(self):
         write = smoke.write

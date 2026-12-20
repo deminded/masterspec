@@ -1,6 +1,7 @@
 """Portable checks in one change package. Never consult execution environments or the suite."""
 from __future__ import annotations
 
+from decimal import Decimal
 import re
 from typing import NamedTuple
 
@@ -14,6 +15,8 @@ LEVELS = ("блокер", "важное", "наблюдение")
 ID = r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*"
 HEADERS = ("ID", "Основание", "Условия и действие", "Ожидаемый результат", "Обязательность")
 RESULTS = ("ID", "Результат", "Свидетельство")
+REVIEW = ("Адрес", "Редакция", "Решение", "Обоснование")
+FACTS = ("Проверка", "Наблюдение", "Источник", "Результат", "Факт")
 # Catch explicit execution bindings. Whether a setting/action is part of the
 # observable contract still requires a semantic review.
 BOUND = re.compile(
@@ -44,14 +47,15 @@ def sections(document: Document, *titles):
     result = {}
     section = None
     for i, line in enumerate(document.lines):
-        if i in document.headings and (title := h2_title(line)):
+        if i in document.sections:
+            title = document.sections[i]
             section = title.casefold() if title.casefold() in titles else None
             if not section:
                 continue
             require(section not in result, f"Duplicate section: {title}")
             result[section] = []
-        elif section:
-            if section in ("проверки", "результаты тест-плана"):
+        elif section and i not in document.heading_tails:
+            if section in ("проверки", "результаты тест-плана", "вычитка оснований", "факты наблюдений"):
                 require(i not in document.nested_tables,
                         f"Nested table in ## {section} at line {i + 1}. Move it outside the quote or list.")
             result[section].append((i, line.strip()))
@@ -266,22 +270,68 @@ def check_tasks(tasks: str | TaskDocument, checks):
             f"unknown {sorted(links - checks.keys())}")
 
 
-def check_results(body, checks, change=None):
+def _explanation(document, text):
+    value = inline_text(text, document.env, omit_links=True).strip()
+    return (not re.search(r"<[^>]*>", text) and substantive(value, outcome=True)
+            and not re.fullmatch(r"PASS|OK|FAIL|OBSERVED|N/A|https?://\S+|[a-f0-9]{64}", value, re.I))
+
+
+def check_review(body, required):
+    """The report contains human decisions. The comparison itself stays derived."""
+    document = Document(body)
+    title = "вычитка оснований"
+    seen = set()
+    for address, revision, verdict, reason in table(document, sections(document, title).get(title, []), REVIEW):
+        require(address in required and address not in seen, f"Unexpected or duplicate review: {address}")
+        require(revision == required[address], f"Stale review: {address}")
+        require(verdict == "PASS" and _explanation(document, reason), f"Explain the review decision: {address}")
+        seen.add(address)
+    require(seen == required.keys(), f"Missing ## Вычитка оснований: {sorted(required.keys() - seen)}")
+
+
+def _check_facts(document, facts, outcomes, route):
+    """Keep the plan verdict consistent with each named observation of that check."""
+    title = "факты наблюдений"
+    expected = {(name, address) for address, item in facts.items() for name in item["checks"]}
+    seen = set()
+    origin = {"implementation": "исполнение", "spec-only": "сверка"}.get(route)
+    for name, address, source, result, fact in table(document, sections(document, title).get(title, []), FACTS):
+        pair = (name, address)
+        require(pair in expected and pair not in seen, f"Unexpected or duplicate observation: {pair}")
+        require(source == origin and _explanation(document, fact), f"{pair}: expected {origin} and actual evidence")
+        allowed = {"PASS": ("PASS",), "FAIL": ("PASS", "FAIL"), "OBSERVED": ("OBSERVED",)}
+        require(result in allowed[outcomes[name]], f"{pair}: {result} contradicts {outcomes[name]}")
+        deadlines = facts[address]["deadlines"]
+        if deadlines and route == "implementation" and result == "PASS":
+            # Only a typed deadline has a machine-comparable bound. The
+            # verifier still checks the cause, event identity and evidence.
+            visible = inline_text(fact, document.env, omit_links=True)
+            times = re.findall(r"(?:^|[\s;,])elapsed_s=([0-9]+(?:\.[0-9]+)?)(?=$|\s|[;,]|\.(?:\s|$))", visible)
+            require(len(times) == 1 and visible.count("elapsed_s") == 1 and Decimal(times[0]) <= min(deadlines.values()),
+                    f"{pair}: expected elapsed_s within {deadlines}")
+        seen.add(pair)
+    require(expected == seen, f"Missing ## Факты наблюдений: {sorted(expected - seen)}")
+
+
+def check_results(body, checks, change=None, *, facts=None, route=None):
     """Positive verification, including code N/A, needs evidence for the plan."""
     required = {ref for row in checks.values() for ref in row.basis if re.fullmatch(r"A[0-9]+", ref)}
     if change is not None:
         _, named, errors = acceptance_criteria(change)
         require(not errors, "\n".join(errors))
         required.update(named)
-    seen, confirmed, failures, defects = set(), set(), {}, []
+    seen, confirmed, failures, defects = {}, set(), {}, []
     results = "результаты тест-плана"
     document = Document(body)
     for name, result, evidence in table(document, sections(document, results).get(results, []), RESULTS):
         require(name in checks and name not in seen, f"Unknown or duplicate test-plan result: {name}")
-        seen.add(name)
+        seen[name] = result
         allowed = {"блокер": ("PASS",), "важное": ("PASS", "FAIL"), "наблюдение": ("OBSERVED",)}
         require(result in allowed[checks[name].level], f"{name}: cannot accept {result} for {checks[name].level}")
-        require(substantive(evidence, outcome=True), f"{name}: provide test-plan evidence")
+        # A precise link to a run is an allowed legacy receipt. Per-observation
+        # facts and review decisions below still need an explicit explanation.
+        require(substantive(evidence, outcome=True) and not re.search(r"</?[a-zA-Z][\w-]*(?:\s[^>]*)?>", evidence),
+                f"{name}: provide test-plan evidence")
         if result == "PASS":
             confirmed.update(checks[name].basis)
         elif result == "FAIL":
@@ -292,8 +342,9 @@ def check_results(body, checks, change=None):
             fact = re.sub(rf"{ISSUE_URL}|(?<!\w){ISSUE}(?!\w)", "", fact)
             if not references or not substantive(fact, outcome=True):
                 defects.append(name)
-    require(seen == checks.keys(), f"Missing test-plan results: {sorted(checks.keys() - seen)}")
+    require(seen.keys() == checks.keys(), f"Missing test-plan results: {sorted(checks.keys() - seen.keys())}")
     missing = (required - confirmed).union(*failures.values())
     require(not missing, f"Missing PASS for change.md §8: {sorted(missing)}"
             + (f", failed variants: {failures}" if failures else ""))
     require(not defects, f"Important checks require an observation and defect reference (дефект BUG-42): {defects}")
+    _check_facts(document, facts or {}, seen, route)
