@@ -341,9 +341,10 @@ class CoverageTests(unittest.TestCase):
                                    ("fn-page", "## Критерии приёмки\n- **AC-01**: ", "AC-01"),
                                    ("nfr-page", "### **NFR-01:** ", "NFR-01")):
             for old, new in (("`client__id`", "`clientid`"), ("`10**2`", "`102`"),
-                             ("``a`b__c``", "``a`bc``"), ("client__id", "clientid"), ("`a  b`", "`a b`")):
+                             ("``a`b__c``", "``a`bc``"), ("client__id", "clientid"), ("`a  b`", "`a b`"),
+                             ("`10**2 > 3`", "`102 > 3`"), ("`a__b c`", "`ab c`")):
                 with self.subTest(slug=slug, old=old):
-                    body = start + "Применить " + old + "."
+                    body = start + old + " допустимо."
                     path, key = slug + ".md", slug + "#" + label
                     self.assertIn(old, clauses(slug, body.encode())[key])
                     self.assertEqual(coverage_keys({path: body.encode()}, {path: body.replace(old, new).encode()}), [key])

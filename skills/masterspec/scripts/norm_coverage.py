@@ -27,6 +27,7 @@ EVIDENCE = re.compile(rf"{ARROW}({CLAUSE}|{FAULT}){END}")
 REFERENCE = re.compile(rf"{ARROW}([^\s|]+)")
 BDD = re.compile(r"^[-+*]\s+(?:Дано|Когда|Тогда|Если|И|Given|When|Then|And)\b\s*:?\s*", re.I)
 TC_DIRS = ("01-requirements/08-test-cases/", "02-specifications/08-test-cases/")
+NORM_PREFIXES = ("alg-", "fn-", "scn-", "rules-", "nfr-")
 
 
 def bad_references(text: str):
@@ -36,11 +37,17 @@ def bad_references(text: str):
             yield token[1]
 
 
-def _clause_item(line: str) -> str:
+def _clause_item(line: str, kind: str) -> str:
     """Unwrap only a leading label. The rest, including code literals, identifies the norm."""
     item = re.sub(r"^(?:(?:#{1,6}|[-+*])\s+|\|\s*)", "", line.strip())
-    return re.sub(r"^(?:\d+[.)]\s+)?(?:\*\*|__|`)+[a-zA-ZВ0-9-]+[.):]?(?:\*\*|__|`)*",
-                  lambda match: _plain(match[0]), item)
+    if kind in ("rules", "nfr", "fn"):
+        # Here a list number precedes the ID. In an algorithm or scenario
+        # the number itself is the ID and the very next token is the value.
+        item = re.sub(r"^\d+[.)]\s+", "", item)
+    if match := re.match(r"^((?:\*\*|__|`)+)([a-zA-ZВ0-9-]+[.):]?)", item):
+        # Close only the actual wrappers, in reverse order for **`R-01`**.
+        item = match[2] + item[match.end():].removeprefix(match[1][::-1])
+    return item
 
 
 def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None) -> dict[str, list[str]]:
@@ -73,11 +80,11 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
             if setext:
                 line = " ".join(document.lines[pos:document.heading_end[pos] - 1])
             # Old AC paragraphs sometimes end immediately above a separator.
-            if not (setext and kind == "fn" and re.match(r"^(?:AC-|A\d)", _clause_item(line))):
+            if not (setext and kind == "fn" and re.match(r"^(?:AC-|A\d)", _clause_item(line, kind))):
                 section = re.sub(r"^\d+[.)]\s+", "", document.sections[pos]).casefold()
                 if kind not in ("rules", "nfr"):
                     continue
-        item = _clause_item(line)
+        item = _clause_item(line, kind)
         clause = None
         destination = parts
         if kind == "alg" and section == "правила":
@@ -90,7 +97,6 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
                 r"(?:критерии при[её]мки|acceptance(?: criteria)?)(?:\s+\(ac\))?", section)):
             prefix = {"rules": "R", "nfr": "NFR", "fn": "AC"}[kind]
             id_pattern = prefix + "-" + IDENTIFIER + (r"|A[0-9]+" if kind == "fn" else "")
-            item = re.sub(r"^\d+[.)]\s+", "", item)
             # A bare mention such as "AC-03 см. выше" cannot define a criterion.
             separator = DELIMITER if kind == "fn" else rf"{DELIMITER}|\s+"
             if match := re.match(rf"^({id_pattern})(?:{separator}|$)", item):
@@ -203,8 +209,7 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
     changes = {}
     for path, data in after.items():
         slug = PurePosixPath(path).stem
-        if (not path.endswith(".md") or not slug.startswith(("alg-", "fn-", "scn-", "rules-", "nfr-"))
-                or baseline.get(path) == data):
+        if not path.endswith(".md") or not slug.startswith(NORM_PREFIXES) or baseline.get(path) == data:
             continue
         old_invalid, new_invalid = {}, {}
         with source_location(path):
