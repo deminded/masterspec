@@ -17,13 +17,13 @@ sys.path[:0] = [str(HERE), str(SCRIPTS), str(SCRIPTS / "tests")]
 from authoring_tasks import (
     ACC, ARMS, AUDIT, BASE, FAULT, KINDS, LIMIT, READY, REFUSAL, REVIEW, STEP, TITLES, Probe, oracle, probes, tasks,
 )
+from authoring_key import expected_coverage
 import evidence_edit as editor
 import test_change_test_plan as suite
 from case_index import read_snapshot
 from change_projection import checked_review_plan, require
 from evidence_commands import Problem, decode, parse_request, unique
 from evidence_migration import inventory
-from evidence_review import revision
 import workflow
 
 
@@ -106,8 +106,8 @@ def preflight(c, task, baseline):
             else:
                 raise AssertionError("Missing review passed")
         return dict(stage="coverage", result=REVIEW if required else READY, required=required,
-                    records=records, facts=evidence["facts"], clauses=report["clauses"],
-                    changes=sorted(Path(p).stem for p in changed), revisions=revision(evidence["review_required"]))
+                    records=records, clauses=report["clauses"], changes=sorted(Path(p).stem for p in changed),
+                    **evidence)
     finally:
         route.unlink(missing_ok=True)
         plan.unlink(missing_ok=True)
@@ -145,31 +145,26 @@ def trial(project, task, arm, payload, baseline=None):
             require(result["status"] in ("applied", "unchanged"), "Unexpected application result")
         except Problem as exc:
             require(before == path.read_bytes(), "Rejected operation modified the draft")
-            return dict(stage="command", result=REFUSAL, code=exc.detail["code"], reason=str(exc))
+            return dict(stage="command", result=REFUSAL, code=exc.detail["code"], field=exc.detail["field"],
+                        reason=str(exc))
     return preflight(c, task, baseline)
 
 
 def matches(task, record):
     """Match the full intended model, open decisions, deadlines and actual changed owners."""
-    if record["result"] == REFUSAL:
-        return False
-    expected = oracle(task)
-    expected_facts = {key: {"checks": ["D1"], "deadlines": {LIMIT: expected[LIMIT]["deadline_s"]}
-                           if key == AUDIT else {}} for key in expected
-                      if key.startswith((ACC if task.section == ACC else STEP) + "/")}
-    return (record["records"] == expected and record["facts"] == expected_facts
-            and record["required"] == sorted(task.required)
-            and record["clauses"] == ([LIMIT] if task.section == LIMIT else [])
-            and record["changes"] == ([task.section.partition("#")[0]] if task.changes else []))
+    return record == expected_coverage(task)
 
 
 def probe_ok(probe, arm, record):
-    if record["result"] == REFUSAL:
-        stage = "command" if arm == "command" else "coverage"
-        return record["stage"] == stage and bool(re.search(probe.reason, record["reason"], re.I))
-    # #52 permits these candidates only as drafts with mandatory review.
-    return (arm == "markdown" and bool(probe.required) and record["result"] == REVIEW
-            and record["required"] == sorted(probe.required))
+    if arm == "markdown" and probe.markdown_error is None:
+        return matches(probe, record)
+    if record.get("result") != REFUSAL:
+        return False
+    cause = record.get("reason", "").partition("\n")[0]
+    if arm == "markdown":
+        return record.get("stage") == "coverage" and cause == probe.markdown_error
+    return (arm == "command" and record.get("stage") == "command"
+            and (record.get("code"), record.get("field"), cause) == probe.refusal)
 
 
 def compare(pair, baseline=None):

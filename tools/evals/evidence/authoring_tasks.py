@@ -80,32 +80,50 @@ class Probe(NamedTuple):
     section: str
     markdown: str
     command: dict
-    reason: str
+    # Expected command code, field and first diagnostic. Markdown must either
+    # produce the specified diagnostic or reach the full review oracle.
+    refusal: tuple[str, str, str]
+    markdown_error: str | None = None
     required: tuple = ()
+    changes: dict | None = None
 
 
 def probes():
     # Deliberate invalid or lossy requests, never counted as first-attempt agent performance.
+    deadline = ("invalid_request", "deadline_s", "Expected a positive integer in seconds")
+    seconds = "01-requirements/03-nfr/nfr-demo.md: md-v1 line 14: NFR-AUDIT-01: expected one positive deadline_s"
+    case = "02-specifications/08-test-cases/tc-int-demo.md: "
+    placeholder = "md-v1 line 34: expected one plain, non-placeholder value"
+    cycle = "line 27: invalid-page: dependency cycle ['response', 'audit', 'response']"
+    missing = "unresolved clause: alg-page#rule-99"
+    internal = ("01-requirements/08-test-cases/tc-acc-list.md: acceptance needs a participant-visible outcome, "
+                "without internal diagnostics or spec references")
     return [
-        Probe("zero", LIMIT, "deadline_s: 0", operation(LIMIT, "set_deadline", deadline_s=0), "positive"),
-        Probe("fraction", LIMIT, "deadline_s: 1.5", operation(LIMIT, "set_deadline", deadline_s=1.5), "positive"),
-        Probe("placeholder", STEP, BODY.replace(LOG, "TODO"), operation(AUDIT, expect="TODO"), "placeholder"),
+        Probe("zero", LIMIT, "deadline_s: 0", operation(LIMIT, "set_deadline", deadline_s=0), deadline, seconds),
+        Probe("fraction", LIMIT, "deadline_s: 1.5", operation(LIMIT, "set_deadline", deadline_s=1.5), deadline, seconds),
+        Probe("placeholder", STEP, BODY.replace(LOG, "TODO"), operation(AUDIT, expect="TODO"),
+              ("invalid_evidence", "expect", placeholder), case + placeholder),
         Probe("cycle", STEP, BODY.replace("response:", "response (зависит от audit):"),
-              operation(RESPONSE, depends_on=["audit"]), "cycle"),
+              operation(RESPONSE, depends_on=["audit"]), ("invalid_evidence", "depends_on", cycle), case + cycle),
         Probe("missing", STEP, BODY.replace(RULE, RULE + " -> alg-page#rule-99"),
-              operation(RESPONSE, refs=[RULE, FAULT, "alg-page#rule-99"]), "rule-99"),
+              operation(RESPONSE, refs=[RULE, FAULT, "alg-page#rule-99"]),
+              ("invalid_evidence", "target", f"{RESPONSE} line 33: {missing}"), case + missing),
         Probe("implementation", ACC, ACCEPT.replace(CLIENT, "Получен HTTP 403."),
-              operation(REASON, expect="Получен HTTP 403."), "acceptance"),
+              operation(REASON, expect="Получен HTTP 403."), ("invalid_evidence", "target", internal), internal),
         Probe("edge", STEP, BODY.replace(" (зависит от response)", ""),
-              operation(AUDIT, depends_on=[]), "response", (AUDIT,)),
+              operation(AUDIT, depends_on=[]), ("would_drop", "depends_on", f"{AUDIT} would lose ['response']"),
+              required=(AUDIT,), changes={AUDIT: {"depends_on": []}}),
         Probe("last", STEP, CONTEXT + REPLY, operation(AUDIT, "delete_observation"),
-              "observability needs a result|lost the last test step|Choose one"),
+              ("invalid_request", "op", "Choose one of ['add_deadline', 'add_observation', 'initialize', "
+               "'set_deadline', 'set_observation', 'set_step']"),
+              case + "observability needs a result linked to a diagnostic requirement or rule"),
         Probe("stale", LIMIT, "deadline_s: 8", operation(LIMIT, "set_deadline", deadline_s=8),
-              "changed", (AUDIT,)),
+              ("stale_revision", "base_revision", "Draft or specification changed"),
+              required=(AUDIT,), changes={LIMIT: {"deadline_s": 8}}),
     ]
 
 
-def oracle(task):
+def oracle(task=None):
     records = {
         LIMIT: {"deadline_s": 5},
         STEP: {"action": "Запросите список.", "data": "page_size=150"},
@@ -114,6 +132,6 @@ def oracle(task):
         ACC: {"action": "Запросите список больше допустимого размера.", "data": "150 записей при допустимых 100."},
         REASON: {"expect": CLIENT, "refs": [AC], "depends_on": []},
     }
-    for address, fields in task.changes.items():
+    for address, fields in (task.changes if task else {}).items():
         records.setdefault(address, {}).update(fields)
     return records

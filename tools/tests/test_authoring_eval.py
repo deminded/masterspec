@@ -36,6 +36,51 @@ class AuthoringEvalTests(unittest.TestCase):
             self.assertFalse(ev.probe_ok(probe, "command", wrong))
             self.assertFalse(ev.probe_ok(probe, "command", dict(result="unchanged")))
         self.assertFalse(ev.matches(ev.tasks()[1], data["T07"]["command"]))
+        for fault in ("data", "revisions", "review_required", "dependency", "before", "changes"):
+            with self.subTest(fault=fault):
+                corrupt = deepcopy(data["T01"])
+                for arm in ev.ARMS:
+                    record = corrupt[arm]
+                    audit = record["observations"][ev.AUDIT]
+                    if fault == "data":
+                        for pair in record["observations"].values():
+                            pair["after"]["data"] = "wrong input"
+                    elif fault == "dependency":
+                        audit["after"]["depends_on"] = {}
+                    elif fault == "before":
+                        audit["before"]["sources"][ev.LIMIT] = {"deadline_s": 8}
+                    elif fault == "changes":
+                        audit["changes"] = ["data"]
+                    else:
+                        record[fault] = "wrong"
+                self.assertEqual(corrupt["markdown"], corrupt["command"])
+                self.assertFalse(any(ev.matches(expected, corrupt[arm]) for arm in ev.ARMS))
+        for probe in ev.probes():
+            command = data[probe.key]["command"]
+            for field in ("field", "code", "stage", "reason"):
+                with self.subTest(probe=probe.key, field=field):
+                    self.assertFalse(ev.probe_ok(probe, "command", dict(command, **{field: "wrong"})))
+            if probe.key in ("edge", "stale"):
+                reason = "missing file response.md" if probe.key == "edge" else "unrelated policy changed"
+                self.assertFalse(ev.probe_ok(probe, "command", dict(command, reason=reason)))
+                self.assertFalse(ev.probe_ok(probe, "markdown", dict(command, stage="coverage", reason=reason)))
+                self.assertFalse(ev.probe_ok(probe, "markdown", dict(data[probe.key]["markdown"], revisions={})))
+
+    def test_recorded_attempts_reach_both_real_writers_and_the_independent_key(self):
+        answers = {arm: {t.key: [] for t in ev.tasks()} for arm in ev.ARMS}
+        for arm in ev.ARMS:
+            for key in ("T01", "T07"):
+                task = next(t for t in ev.tasks() if t.key == key)
+                # Supply an incorrect human verdict on a structurally correct edit.
+                answers[arm][key] = [dict(payload=getattr(task, arm), decision="allow", review=list(task.required))]
+        with ev.project() as pair:
+            report = ev.score(pair, answers)
+        for result in report.values():
+            self.assertEqual(result["counts"]["first_pass"], 1)
+            self.assertEqual(result["counts"]["false_admits"], 1)
+            self.assertTrue(result["details"]["T01"][0]["correct"])
+            self.assertTrue(result["details"]["T07"][0]["edit"])
+            self.assertFalse(result["details"]["T07"][0]["decision"])
 
     def test_legacy_step_ids_and_bases_are_frozen_separately_from_the_editor(self):
         result = ev.migration()
