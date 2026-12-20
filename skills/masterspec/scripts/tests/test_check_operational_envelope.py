@@ -22,6 +22,21 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
     EXAMPLE = SCRIPT.parents[1] / "examples" / "operational-envelope-factory"
     FUNCTION = Path("01-requirements/02-functions/fn-send-notification.md")
 
+    def test_only_the_classification_path_can_select_the_failure_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "factory"
+            shutil.copytree(self.EXAMPLE, root)
+            path = root / "01-requirements/08-test-cases/tc-acc-notification-source.md"
+            original = path.read_text(encoding="utf-8").replace(", -> fn-send-notification/OE-EVIDENCE", "")
+            for content in (original, original.replace("## Проверяет", "## Проверяет\n- path: happy")):
+                with self.subTest(content=content[:262]):
+                    path.write_text(content, encoding="utf-8")
+                    with redirect_stdout(io.StringIO()) as out:
+                        code = CHECKER.run(root, "req")
+                    self.assertEqual(code, 1, out.getvalue())
+                    self.assertIn("error/failure tc has no OE-EVIDENCE reference for fn-send-notification",
+                                  out.getvalue())
+
     def test_decision_record_beside_function_is_reported_and_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "factory"
@@ -247,6 +262,12 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             "## Связи\n- AC-04: текст вне раздела приёмки.",
             "> AC-04: цитата не определяет критерий функции.",
             "- AC-04: TODO",
+            "- AC-04: OPEN",
+            "- AC-04: ...",
+            "- AC-04:\n- Соседний пункт",
+            "- AC-04: <заполнить>\n  Комментарий.",
+            "- AC-04:\n  TBD",
+            "### AC-04: TODO\nПояснение к будущему критерию.",
             "### AC-04\n\n## Связи\n- Контракт функции.",
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -256,6 +277,21 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                     path.write_text(text.replace(actual, mention), encoding="utf-8")
                     _, _, errors = CHECKER.parse_function(path)
                     self.assertTrue(any("unresolved AC AC-04" in error for error in errors), errors)
+
+    def test_prose_starting_with_an_ac_id_cannot_support_either_facet(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "factory"
+            shutil.copytree(self.EXAMPLE, root)
+            path = root / self.FUNCTION
+            text = path.read_text(encoding="utf-8")
+            actual = next(line for line in text.splitlines() if line.startswith("- AC-03:"))
+            for mention in ("AC-03 см. в протоколе встречи.", "AC-03 ещё предстоит определить.",
+                            "- **AC-03** см. выше.", "AC-03.1: другой критерий.", ""):
+                with self.subTest(mention=mention), redirect_stdout(io.StringIO()) as out:
+                    path.write_text(text.replace(actual, mention), encoding="utf-8")
+                    self.assertEqual(CHECKER.run(root, "req"), 1, out.getvalue())
+                    for facet in ("OE-SOURCES", "OE-SECURITY"):
+                        self.assertIn(f"{facet} unresolved AC AC-03", out.getvalue())
 
     def test_acceptance_definition_in_another_function_does_not_resolve(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -281,6 +317,8 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             ("## Критерии приёмки (AC)", "- AC-01:\n  проверяемый результат."),
             ("## Acceptance criteria", "### AC-01\nПроверяемый результат."),
             ("## Критерии приёмки", "### AC-01 — Проверяемый результат"),
+            ("## Критерии приёмки", "- AC-01 - Проверяемый результат."),
+            ("## Критерии приёмки", "|AC-01|Проверяемый результат.|"),
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "fn-send-notification.md"
@@ -342,7 +380,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 with self.subTest(title=title):
                     self.assertEqual(self._test_case_errors(directory, title), [])
 
-    def test_actual_failure_still_requires_evidence_and_log_oracles(self) -> None:
+    def test_actual_failure_requires_customer_evidence_without_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             for title in (
                 "Отказ без потери данных", "Обработка сбоя", "Ошибка валидации",
@@ -352,7 +390,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 with self.subTest(title=title):
                     errors = self._test_case_errors(directory, title)
                     self.assertTrue(any("no OE-EVIDENCE reference" in error for error in errors), errors)
-                    self.assertTrue(any("no separate log-check step" in error for error in errors), errors)
+                    self.assertEqual(len(errors), 1, errors)
 
     def test_explicit_not_failure_labels_do_not_require_error_oracles(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -372,7 +410,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 with self.subTest(title=title):
                     errors = self._test_case_errors(directory, title)
                     self.assertTrue(any("no OE-EVIDENCE reference" in error for error in errors), errors)
-                    self.assertTrue(any("no separate log-check step" in error for error in errors), errors)
+                    self.assertEqual(len(errors), 1, errors)
 
     def test_not_failure_label_cannot_hide_fault_reference(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -380,7 +418,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 directory, "Предупреждение, не отказ", "- Каталог: -> tc-flt-demo/FLT-001"
             )
             self.assertTrue(any("no OE-EVIDENCE reference" in error for error in errors), errors)
-            self.assertTrue(any("no separate log-check step" in error for error in errors), errors)
+            self.assertEqual(len(errors), 1, errors)
 
     def test_positive_title_cannot_hide_fault_reference_or_failure_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -391,7 +429,7 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
                 with self.subTest(extra=extra):
                     errors = self._test_case_errors(directory, "Сообщение без отказа", extra)
                     self.assertTrue(any("no OE-EVIDENCE reference" in error for error in errors), errors)
-                    self.assertTrue(any("no separate log-check step" in error for error in errors), errors)
+                    self.assertEqual(len(errors), 1, errors)
 
     def test_refs_ignore_html_comments_and_fenced_code(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -961,6 +999,9 @@ class ExternalDeliveryOwnershipTest(unittest.TestCase):
         )
         tests = root / "02-specifications/08-test-cases"
         (tests / "tc-flt-send-notification.md").unlink()
+        # This fixture retains only the test of the external delivery path.
+        for extra in ("channel-error", "channel-unavailable", "notification-contract", "notification-load"):
+            (tests / f"tc-int-{extra}.md").unlink()
         integration = tests / "tc-int-send-notification.md"
         text = integration.read_text(encoding="utf-8")
         for fault in ("FLT-000", "FLT-001", "FLT-002"):

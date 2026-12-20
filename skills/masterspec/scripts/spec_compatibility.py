@@ -95,6 +95,9 @@ def inventory(work, specs, documents):
 
 
 def preflight(work, root):
+    from case_index import CaseIndex, read_snapshot
+    from norm_coverage import TC_DIRS
+
     specs = work.project_directory(root, "specs")
     docs = [path.relative_to(specs).as_posix()
             for layer in sorted(work.scope.LAYERS)
@@ -110,6 +113,14 @@ def preflight(work, root):
             for name in sorted(issues)
         ],
     }
+    tests = [name for name in docs if name.startswith(TC_DIRS) and Path(name).stem.startswith(("tc-acc-", "tc-int-"))]
+    if tests:
+        # Compatibility of historical sidecars and adoption of the case profile are independent.
+        index = CaseIndex(read_snapshot(specs))
+        cases = [index.case(name) for name in tests if name in index.data]
+        report["cases"] = dict(checked=len(cases), legacy=[c.slug for c in cases if c.legacy and c.active],
+                               invalid=[c.slug for c in cases if c.active and not c.legacy and c.errors],
+                               guidance="Preview /mspx-migrate cases. Review affected cases before editing.")
     if issues:
         report["guidance"] = (
             "Before the first /mspx-release start, fix and commit review blockers for the planned "
@@ -209,11 +220,7 @@ def migrate_sidecar(work, root, name, approval=None):
                   sidecar_sha256=machine_hash, fingerprint=ticket, before=original[start:end], after=replacement)
     if approval is None:
         return result
-    prefix = os.fsdecode(work.release.git(root, "rev-parse", "--show-prefix").stdout).strip()
-    registry_in_head = work.release.git(root, "cat-file", "-e", "HEAD:" + prefix + work.release.REGISTRY,
-                                       allow_failure=True).returncode == 0
-    if registry_in_head or work.release.registry(root):
-        raise ValueError("Migrate the baseline before release start; a registered release requires a planned change")
+    work.release.require_pre_release(root)
     if approval != ticket:
         raise ValueError("Migration preview changed; inspect the new fingerprint")
     if path.stat().st_nlink != 1:

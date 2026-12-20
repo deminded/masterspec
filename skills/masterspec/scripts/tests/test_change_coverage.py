@@ -2,7 +2,10 @@
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import unittest
+
+import yaml
 
 
 spec = importlib.util.spec_from_file_location("route_fixture", Path(__file__).with_name("test_workflow_v4.py"))
@@ -12,8 +15,115 @@ ALG = "02-specifications/03-algorithms/alg-request-validation.md"
 TC = "02-specifications/08-test-cases/tc-int-request-validation.md"
 STEP = """1. **Действие:** Запросите список. <!-- step:bad-size -->
    **Тестовые данные:** заголовок page_size=150
-   **Ожидаемый результат:** обработчик отвечает 403.
+   **Ожидаемый результат:** обработчик отвечает 403. -> alg-request-validation#rule-7
 """
+
+
+class MigrationReviewTests(unittest.TestCase):
+    def test_only_changing_a_case_cannot_drop_its_last_evidence_or_hide_a_bad_step(self):
+        from change_projection import section_range
+
+        c = fixtures.WorkflowTest()
+        self.addCleanup(c.doCleanups)
+        c.fixture(open_release=False)
+        example = Path(__file__).resolve().parents[2] / "examples/operational-envelope-factory"
+        for layer in ("01-requirements", "02-specifications"):
+            shutil.copytree(example / layer, c.specs / layer, dirs_exist_ok=True)
+        c.commit("Existing case links")
+        fixtures.flow.release.start(c.root, "one")
+        c.commit("Open first release")
+        fixtures.flow.release.feature(c.root, "send")
+        c.staged()
+        draft = c.change / "change.md"
+        template = draft.read_text(encoding="utf-8")
+        acc = "tc-acc-checksum"
+        load = "tc-int-notification-load"
+        contract = "tc-int-notification-contract"
+        key = "fn-calculate-checksum#AC-01"
+        nfr = "nfr-notification#NFR-PERF-01"
+
+        def propose(slug, old, new):
+            layer = "01-requirements" if slug == acc else "02-specifications"
+            kind = "test-acceptance" if slug == acc else "test-integration"
+            target = f"{layer}/08-test-cases/{slug}.md"
+            text = (c.specs / target).read_text(encoding="utf-8")
+            section = "## Поверхности" if slug == contract else "## Шаги выполнения"
+            start, end, _ = section_range(text, section)
+            body = "\n".join(text.splitlines()[start:end]).strip("\n")
+            self.assertIn(old, body)
+            c.write(draft, template.replace(fixtures.TARGET, target)
+                    .replace("function | fn-send", kind + " | " + slug)
+                    .replace("## Delivery", section)
+                    .replace("\nSent\n", "\n" + body.replace(old, new) + "\n"))
+            return target, text, c.write_route(slug)
+
+        for slug, old, new, diagnostic in (
+            (load, " -> " + nfr, "", nfr),
+            (load, nfr, "NFR-notification#NFR-PERF-01", "reference"),
+            (acc, key, key + ".1", "reference"),
+            (acc, "контрольные суммы равны.", "DEFERRED", "result"),
+            (acc, "контрольные суммы равны.", "-> " + key + ",", "result"),
+            (contract, "-> scn-send-notification |", "-> scn-send-notification/NFR-OBS-01 |",
+             "unresolved surface point"),
+            (acc, "step:equal", "step:same", acc + "#equal"),
+        ):
+            with self.subTest(slug=slug, new=new):
+                target, text, _ = propose(slug, old, new)
+                result = c.cli("coverage", ok=False)
+                self.assertEqual(result["clauses"], [])
+                self.assertIn(diagnostic, " ".join(result["errors"]))
+                c.cli("begin", "review")
+                c.write_review()
+                self.assertIn(diagnostic, c.cli("record", "review", ok=False)["error"])
+                self.assertEqual(text, (c.specs / target).read_text(encoding="utf-8"))
+        _, _, route = propose(acc, "step:equal", "step:same")
+        c.write(route, route.read_text(encoding="utf-8") +
+                "## Перенос шагов\n| tc-acc-checksum#equal | tc-acc-checksum#same | "
+                "Сверены планы, внешних ссылок на старый шаг нет. |\n")
+        self.assertFalse(c.cli("coverage")["errors"])
+        c.cli("begin", "review")
+        c.write_review()
+        self.assertEqual(c.cli("record", "review")["next"], "approval")
+
+    def test_registered_release_reviews_exported_sections_and_blocks_open_decisions(self):
+        from case_migration import change_section, migrate_cases
+
+        c = fixtures.WorkflowTest()
+        self.addCleanup(c.doCleanups)
+        c.fixture(open_release=False)
+        sample = Path(__file__).resolve().parents[3] / "import-from-openspec/examples/code-factory/after/openspec/specs"
+        decisions = Path(__file__).resolve().parents[2] / "examples/pricing-case-decisions.yaml"
+        case = "tc-acc-taxed-quote"
+        selected = c.root.parent / "decisions.yaml"
+        c.write(selected, yaml.safe_dump({case: yaml.safe_load(decisions.read_bytes())[case]}, allow_unicode=True))
+        target = f"01-requirements/08-test-cases/{case}.md"
+        for path in (target, "01-requirements/08-test-cases/tc-acc-quote-breakdown.md",
+                     "01-requirements/02-functions/fn-calculate-quote.md"):
+            c.write(c.specs / path, (sample / path).read_text(encoding="utf-8"))
+        before = (c.specs / target).read_bytes()
+        c.commit("Legacy cases")
+        fixtures.flow.release.start(c.root, "one")
+        c.commit("Open first release")
+        fixtures.flow.release.feature(c.root, "send")
+        c.staged()
+        draft = c.change / "change.md"
+        intro = draft.read_text(encoding="utf-8").split("## 4. MODIFIED")[0]
+        intro = intro.replace(fixtures.TARGET, target).replace("function | fn-send", "test-acceptance | " + case)
+        for reviewed in (False, True):
+            preview = migrate_cases(fixtures.flow, c.root, [case], decisions=selected if reviewed else None)
+            c.write(draft, intro + change_section(preview) + "\n## 5. ADDED\nНет изменений.\n")
+            c.write_route(case)
+            coverage = c.cli("coverage", ok=reviewed)
+            self.assertEqual(coverage["clauses"], [])
+            c.cli("begin", "review")
+            c.write_review()
+            result = c.cli("record", "review", ok=reviewed)
+            if reviewed:
+                self.assertEqual(result["next"], "approval")
+            else:
+                self.assertIn("decision required", "\n".join(coverage["errors"]))
+                self.assertIn("decision required", result["error"])
+            self.assertEqual(before, (c.specs / target).read_bytes())
 
 
 class CoverageGateTests(unittest.TestCase):
@@ -27,6 +137,31 @@ class CoverageGateTests(unittest.TestCase):
         self.c.commit("Open first release")
         fixtures.flow.release.feature(self.c.root, "send")
         self.c.staged()
+
+    def test_sign_change_and_empty_duplicate_block_both_review_gates(self):
+        c = self.c
+        draft = c.change / "change.md"
+        template = draft.read_text(encoding="utf-8")
+        ac = "- AC-01: Баланс карты равен 10."
+        for target, kind, section, before, after, key, reason in (
+            (ALG, "algorithm", "Правила", "7. -5 °C — нижняя граница.", "7. 5 °C — нижняя граница.",
+             "alg-request-validation#rule-7", "changed clause"),
+            (fixtures.TARGET, "function", "Критерии приёмки", ac, ac + "\n- AC-01:",
+             "fn-send#AC-01", "ambiguous clause"),
+        ):
+            with self.subTest(key=key):
+                slug = Path(target).stem
+                c.write(c.specs / target, f"---\ntype: {kind}\nslug: {slug}\n---\n## {section}\n{before}\n")
+                c.write(draft, template.replace(fixtures.TARGET, target)
+                        .replace("function | fn-send", kind + " | " + slug)
+                        .replace("## Delivery", "## " + section).replace("\nSent\n", "\n" + after + "\n"))
+                c.write_route(slug)
+                result = c.cli("coverage", ok=False)
+                self.assertEqual(result["clauses"], [key])
+                self.assertIn(reason, " ".join(result["errors"]))
+                c.cli("begin", "review")
+                c.write_review()
+                self.assertIn(reason, c.cli("record", "review", ok=False)["error"])
 
     def test_missing_audit_blocks_pass_not_failure(self):
         c = self.c
@@ -79,7 +214,12 @@ class CoverageGateTests(unittest.TestCase):
         c = self.c
         c.write(c.specs / ALG, "---\ntype: algorithm\nslug: alg-request-validation\n---\n"
                 "## Правила\n7. Размер страницы не меньше 1.\n")
-        c.write(c.specs / TC, "---\ntype: test-integration\nslug: tc-int-request-validation\n---\n"
+        c.write(c.specs / TC, "---\ntype: test-integration\nslug: tc-int-request-validation\n"
+                "factory: demo\nstatus: draft\ncriticality: low\n---\n"
+                "## Классификация\n- scope: function\n- objectives: [functional]\n- path: rejection\n"
+                "- techniques: [boundary-values]\n- impact: isolated\n"
+                "## Поверхности\n| Шаг | Роль | Поверхность | Условие |\n|---|---|---|---|\n"
+                "| bad-size | stimulate | -> alg-request-validation | Заголовок сверх лимита |\n"
                 "## Проверяет\n-> alg-request-validation\n## Шаги выполнения\n"
                 "1. **Действие:** Отправьте невалидное тело JSON.\n")
         draft = c.change / "change.md"
@@ -99,13 +239,24 @@ class CoverageGateTests(unittest.TestCase):
         c.write(draft, change.replace("### 2.2.", f"| 2 | test-integration | tc-int-request-validation | "
                                      f"`{TC}` | Отказ |\n### 2.2.").replace("## 5.", case_delta + "## 5."))
         self.assertIn("1 rows vs 2 slugs", " ".join(c.cli("coverage", ok=False)["errors"]))
-        route = c.write_route("alg-request-validation", "tc-int-request-validation")
-        c.write(route, route.read_text(encoding="utf-8") + """
+        mapping = """
 ## Покрытие норм
 | Пункт | Шаг | Вход и ожидаемый результат или обоснование |
 |---|---|---|
 | alg-request-validation#rule-7 | tc-int-request-validation#bad-size | page_size=150 → 403 |
-""")
+"""
+        resolved = draft.read_text(encoding="utf-8")
+        c.write(draft, resolved.replace(" -> alg-request-validation#rule-7", ""))
+        route = c.write_route("alg-request-validation", "tc-int-request-validation")
+        c.write(route, route.read_text(encoding="utf-8") + mapping)
+        reason = "expected -> alg-request-validation#rule-7"
+        self.assertIn(reason, " ".join(c.cli("coverage", ok=False)["errors"]))
+        c.cli("begin", "review")
+        c.write_review()
+        self.assertIn(reason, c.cli("record", "review", ok=False)["error"])
+        c.write(draft, resolved)
+        route = c.write_route("alg-request-validation", "tc-int-request-validation")
+        c.write(route, route.read_text(encoding="utf-8") + mapping)
         self.assertEqual(c.cli("coverage")["clauses"], ["alg-request-validation#rule-7"])
         c.cli("begin", "review")
         c.write_review()

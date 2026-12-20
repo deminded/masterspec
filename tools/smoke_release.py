@@ -25,8 +25,8 @@ FN = "01-requirements/02-functions/fn-credits.md"
 TC = "01-requirements/08-test-cases/tc-acc-credits.md"
 OLD = "AC-01. Return the supplied balance."
 NEW = "AC-01. Return zero for a negative balance and preserve a non-negative balance."
-OLD_EXPECTED = "   **Ожидаемый результат:** Отображается баланс -2."
-NEW_EXPECTED = "   **Ожидаемый результат:** Отображается баланс 0."
+OLD_EXPECTED = "   **Ожидаемый результат:** Отображается баланс -2. -> fn-credits#AC-01"
+NEW_EXPECTED = "   **Ожидаемый результат:** Отображается баланс 0. -> fn-credits#AC-01"
 BASIS = "Smoke fixture owner approves this change and its declared AC-01."
 PY = sys.executable
 
@@ -191,15 +191,17 @@ def make_corpus(project, route, passport):
           "- docs:openspec/specs/00-masterspec-index.md#billing\ncriticality: low\n---\n"
           "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
           f"\n## Acceptance\n{OLD}\n")
-    write(root / TC, "---\ntype: test-acceptance\nslug: tc-acc-credits\ncriticality: low\n---\n"
+    write(root / TC, "---\ntype: test-acceptance\nslug: tc-acc-credits\ncriticality: low\n"
+          "factory: billing\nstatus: actual\n---\n"
           "# Отображение баланса\n\n## Проверяет\n- Функция: -> fn-credits\n- AC: AC-01\n"
+          "\n## Классификация\n- scope: function\n- objectives: [functional]\n- path: happy\n"
           "\n## Шаги выполнения\n"
           "1. **Действие:** Запросите баланс. <!-- step:zero -->\n"
           "   **Тестовые данные:** Баланс -2.\n"
           f"{OLD_EXPECTED}\n\n"
-          "2. **Действие:** Запросите баланс для каждого значения.\n"
+          "2. **Действие:** Запросите баланс для каждого значения. <!-- step:nonnegative -->\n"
           "   **Тестовые данные:** Баланс 0 и 2.\n"
-          "   **Ожидаемый результат:** Отображаются 0 и 2 соответственно.\n")
+          "   **Ожидаемый результат:** Отображаются 0 и 2 соответственно. -> fn-credits#AC-01\n")
     if route == "implementation":
         write(project / "credits.py", "def balance(value):\n    return value\n")
         write(project / "test_credits.py", """import unittest
@@ -295,6 +297,38 @@ def publish(project, change, scripts, action, baseline, route):
     action("status", next_step="inspect-sync")
     (root / FN).write_bytes(before)
     expect(NEW in (root / FN).read_text(encoding="utf-8"), "Canonical AC not published")
+
+
+def exercise_cases(installed, project):
+    """Run the shipped plan and migrate a copy of the frozen pre-4.2 import example."""
+    kernel = installed / "skills/masterspec"
+    examples = kernel / "examples"
+    scripts = kernel / "scripts"
+    source = installed / "skills/import-from-openspec/examples/code-factory/after"
+    shutil.copytree(source, project)
+    run(project, "git", "init", "-q")
+    run(project, "git", "config", "core.autocrlf", "false")
+    run(project, "git", "config", "user.name", "Smoke Fixture")
+    run(project, "git", "config", "user.email", "fixture@localhost")
+    commit(project, "Before test case migration")
+    catalog = [PY, scripts / "case_catalog.py"]
+    picks = json.loads(run(project, *catalog, examples / "operational-envelope-factory", "--strict",
+                           "--plan", examples / "notification-plan.yaml", "--tag", "ИФТ", "--tag", "ручной",
+                           "--tag", "регресс").stdout)
+    expect(picks["matched"] == 1 and picks["cases"][0]["variants"][0]["readiness"] == "blocked",
+           "A manual IFT variant needs an explicit permit and confirmed restore")
+    migrate = [PY, scripts / "release_flow.py", "--root", project, "migrate-cases",
+               "--decisions", examples / "pricing-case-decisions.yaml"]
+    plan = json.loads(run(project, *migrate).stdout)
+    expect(plan["changed"] == 2 and not any(item["issues"] for item in plan["files"]), str(plan))
+    payload = run(project, *migrate, "--format", "change").stdout
+    expect("## 4. MODIFIED" in payload and "add-section" in payload, "No native change draft")
+    expect(not run(project, "git", "status", "--porcelain").stdout, "Preview modified the source")
+    run(project, *migrate, "--apply", plan["fingerprint"])
+    inventory = json.loads(run(project, *catalog, project / "openspec/specs", "--strict").stdout)
+    expect(len(inventory["inventory"]["by_source"]) == 3 and inventory["active"] == 2, str(inventory))
+    repeated = json.loads(run(project, *migrate[:-2]).stdout)
+    expect(repeated["status"] == "unchanged" and not repeated["needs_review"], "Migration not idempotent")
 
 
 def exercise(installed, project, route, openspec):
@@ -449,6 +483,8 @@ def main():
         installed = temp / "extension"
         with ZipFile(args.zip) as package:
             package.extractall(installed)
+        exercise_cases(installed, temp / "migration")
+        print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):
             exercise(installed, temp / route, route, openspec)
             print(f"PASS {route}: packaged init, feature planning, release merge, sync, verification, certification and successor rollover",

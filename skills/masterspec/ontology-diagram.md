@@ -38,7 +38,7 @@ graph TB
         API_EXT["Внешний API<br/><i>api-* (scope:external)</i>"]
         DATA["Схема данных<br/><i>data-*</i>"]
         LP["Профиль<br/>нагрузки<br/><i>lp-*</i>"]
-        TC_INT["Интеграционный<br/>тест<br/><i>tc-int-*</i>"]
+        TC_INT["Кейс<br/>спецификации<br/><i>tc-int-*</i>"]
         TC_FLT["Каталог<br/>отказов<br/><i>tc-flt-*</i>"]
     end
 
@@ -58,7 +58,7 @@ graph TB
     AS -->|"имеет модель данных"| CDM
     FN -.->|"группируется<br/>по блокам"| FN
     DICT -->|"опирается на<br/>сущность"| CDM
-    TC_ACC -->|"проверяет AC +<br/>живые OE-fixtures"| FN
+    TC_ACC -->|"проверяет AC и<br/>наблюдаемые исходы OE"| FN
     TC_ACC -->|"использует<br/>значения"| DICT
 
     %% Связи требования → спецификации
@@ -141,7 +141,7 @@ package "Слой спецификаций" as SPEC #dcfce7 {
     class "Внешний API\n<size:9>api-* (scope:external)</size>" as API_EXT #bbf7d0
     class "Схема данных\n<size:9>data-*</size>" as DATA #bbf7d0
     class "Профиль нагрузки\n<size:9>lp-*</size>" as LP #bbf7d0
-    class "Интеграционный тест\n<size:9>tc-int-*</size>" as TC_INT #bbf7d0
+    class "Кейс спецификации\n<size:9>tc-int-*</size>" as TC_INT #bbf7d0
     class "Каталог отказов\n<size:9>tc-flt-*</size>" as TC_FLT #bbf7d0
 }
 
@@ -161,7 +161,7 @@ AS "1" --> "1" CTX : отображается
 AS "1" --> "1" FD : отображается
 AS "1" --> "*" CDM : имеет модель
 DICT "*" --> "1" CDM : опирается на сущность
-TC_ACC "*" --> "1" FN : проверяет AC + OE-fixtures
+TC_ACC "*" --> "1" FN : проверяет AC и наблюдаемые исходы OE
 TC_ACC "*" ..> "*" DICT : использует значения
 
 ' ─── Связи требования → спецификации ───

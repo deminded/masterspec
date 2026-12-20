@@ -1,0 +1,21 @@
+# Только для снимка skills/import-from-openspec/examples/code-factory/after.
+# Основания и суммы сверены с fn-calculate-quote.
+tc-acc-quote-breakdown:
+  revision: 07047b6bdba4af49702e680a275284c13226c7dde138864652159868ab50c9b8
+  classification:
+    scope: function
+    objectives: [functional]
+    path: happy
+  observation: Внутренний потребитель видит базовую сумму, налог и итог предложения.
+  evidence:
+    s-c18b5d1555: [fn-calculate-quote#AC-03]
+tc-acc-taxed-quote:
+  revision: 28c3b0c8a68b0dd532cc9b7a36a1d92324494d5affceb2c80ff7bb9b4bab99e1
+  classification:
+    scope: function
+    objectives: [functional]
+    path: happy
+  observation: Внутренний потребитель сверяет итог предложения для двух допустимых базовых сумм.
+  evidence:
+    s-c67c75f066: [fn-calculate-quote#AC-01]
+    s-b40ded0b9b: [fn-calculate-quote#AC-02]
