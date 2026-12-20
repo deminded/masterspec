@@ -15,7 +15,7 @@ ROOT = HERE.parents[2]
 FIXTURES = HERE / "fixtures"
 sys.path.insert(0, str(ROOT / "skills/masterspec/scripts"))
 from case_migration import step_ids
-from case_index import CaseIndex, previous_evidence
+from case_index import CaseIndex, check_changes, previous_evidence
 from case_yaml import mapping
 from change_projection import header_text, require
 import change_test_plan as plan
@@ -29,6 +29,7 @@ STEP = DEMO + "#invalid-page"
 NFR = "nfr-demo#NFR-AUDIT-01"
 FAULT = "tc-flt-validation/FLT-003"
 DRAIN = "tc-int-drain#drain"
+DRAIN_PATH = "02-specifications/08-test-cases/tc-int-drain.md"
 QUEUE = "nfr-queue#NFR-PERF-01"
 
 
@@ -120,9 +121,47 @@ def snapshot(docs, fmt):
     # as a valid new case. Only recover obligations that could be lost.
     drain = docs["tc-int-drain.md"]
     require(drain.count("<!-- step:drain -->") == 1, "legacy address changed")
-    path = "02-specifications/08-test-cases/tc-int-drain.md"
-    ledger = previous_evidence(CaseIndex({path: drain.encode()}), path)
+    ledger = previous_evidence(CaseIndex({DRAIN_PATH: drain.encode()}), DRAIN_PATH)
     return observed, ledger["unassigned"], limit, line
+
+
+def check_drain(original, edited):
+    """Keep the original fragment and give its replacement the minimum valid migration context."""
+    sources = {
+        "01-requirements/02-functions/fn-send.md": (
+            "---\ntype: function\nslug: fn-send\nfactory: demo\nstatus: draft\n---\n"
+            "## Критерии приёмки\n- AC-01: Множества событий совпадают.\n").encode(),
+        "01-requirements/03-nfr/nfr-queue.md": (
+            "---\ntype: nfr\nslug: nfr-queue\nfactory: demo\nstatus: draft\n---\n"
+            "## Сроки\n- NFR-PERF-01: Очередь обработана за 30 минут.\n").encode(),
+    }
+    prefix = """---
+type: test-integration
+slug: tc-int-drain
+factory: demo
+criticality: medium
+status: draft
+---
+# Очередь
+
+## Классификация
+- scope: integration
+- objectives: [functional, performance]
+- path: happy
+- techniques: []
+- impact: isolated
+
+## Поверхности
+| Шаг | Роль | Поверхность | Условие |
+|---|---|---|---|
+| drain | observe | -> fn-send | Сверить события |
+
+## Шаги выполнения
+1. **Действие:** """
+    marker = "# Очередь\n1. "
+    require(edited.startswith(marker), "unexpected legacy excerpt")
+    migrated = prefix + edited.removeprefix(marker)
+    return check_changes({**sources, DRAIN_PATH: original.encode()}, {**sources, DRAIN_PATH: migrated.encode()}, "")
 
 
 def sixth_second(observations):
@@ -152,11 +191,12 @@ def analyze(base, edit):
             "incorrect original bindings")
     after, current, new_limit, new_line = snapshot({**docs, edit["replace"]: edit["content"]}, fmt)
     delta = compare(before, after)
-    dropped = sorted(set(prior) - set(current))
     invalidated = sorted(key.split("/")[1] for key in delta["review_required"])
-    if dropped:
-        delta["errors"].append(f"{DRAIN}: lost the last test step for {dropped}")
-        invalidated.append("drain")
+    if edit["replace"] == "tc-int-drain.md":
+        errors = check_drain(docs[edit["replace"]], edit["content"])
+        delta["errors"].extend(errors)
+        if errors:
+            invalidated.append("drain")
     if new_limit not in (5, 8):
         delta["errors"].append(f"{NFR}: outside the experimental change")
     verdict = "blocked" if delta["errors"] else "needs_review" if invalidated else "unchanged"
@@ -229,6 +269,8 @@ def run():
             errors.append(f"{record['id']}: sixth second")
         if operation == "DROP" and record["legacy"]["after"] != ["fn-send#AC-01"]:
             errors.append(f"{record['id']}: unrelated legacy obligation lost")
+        if operation == "DROP" and record["errors"] != [f"{QUEUE}: lost the last test step"]:
+            errors.append(f"{record['id']}: missing continuity diagnostic or unrelated rejection")
         if record["machine"] == "blocked" and expected["semantic_decision"] != "СТОП":
             errors.append(f"{record['id']}: false stop")
     summary = dict(machine=dict(Counter(r["machine"] for r in records)), errors=errors,

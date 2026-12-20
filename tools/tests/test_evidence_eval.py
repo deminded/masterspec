@@ -27,6 +27,19 @@ class EvidenceEvalTest(unittest.TestCase):
                 if row["oracle"]["operation"] == "TIME":
                     self.assertEqual(row["deadline_s"], [5, 8])
                     self.assertEqual(row["sixth_second"], ["FAIL", "PASS"])
+                if row["oracle"]["operation"] == "DROP":
+                    self.assertEqual(row["errors"], [ev.QUEUE + ": lost the last test step"])
+
+    def test_drop_probe_fails_when_the_production_continuity_gate_no_longer_blocks(self):
+        bases, edits = ev.corpus()
+        edit = next(e for e in edits if e["replace"] == "tc-int-drain.md")
+        base = bases[edit["base"]]
+        harmless = dict(edit, content=base["documents"][edit["replace"]].replace("100 событий", "101 событие"))
+        self.assertEqual(ev.analyze(base, harmless)["errors"], [])
+        with patch("case_index.check_continuity", return_value=[]) as gate:
+            summary = ev.run()["summary"]
+        self.assertTrue(gate.called)
+        self.assertEqual(len([s for s in summary["errors"] if "DROP" in s]), 4)
 
     def test_blind_export_reads_only_the_prompt_and_input(self):
         original = ev.read
