@@ -9,9 +9,31 @@ from unittest.mock import patch
 spec = spec_from_file_location("evidence_eval", Path(__file__).resolve().parents[1] / "evals/evidence/run.py")
 ev = module_from_spec(spec)
 spec.loader.exec_module(ev)
+matrix_spec = spec_from_file_location("markup_eval", Path(__file__).resolve().parents[1] / "evals/evidence/markup.py")
+markup = module_from_spec(matrix_spec)
+matrix_spec.loader.exec_module(markup)
 
 
 class EvidenceEvalTest(unittest.TestCase):
+    def test_formatting_preserves_expected_obligations_or_stops_for_the_expected_reason(self):
+        result = markup.run()
+        self.assertEqual(result["errors"][:5], [])
+        self.assertGreaterEqual(len(result["results"]), 785)
+        self.assertEqual(set(result["counts"]), {"preserved", "refused"})
+
+    def test_markup_evaluation_detects_disabled_production_checks_and_unrelated_errors(self):
+        with patch.object(markup.norms, "clause_changes", return_value={}), \
+                patch.object(markup.case_index, "check_continuity", return_value=[]), \
+                patch.object(markup.plan, "check_results", return_value=None):
+            result = markup.run()
+        missed = {r["test"].split("/")[0] for r in result["errors"] if r["status"] == "unsafe_green"}
+        self.assertTrue({"norm", "basis", "measurement", "verdict"}.issubset(missed), result["counts"])
+        records = []
+        with patch.object(markup.plan, "check_results", side_effect=ValueError("irrelevant")):
+            markup.profile(lambda name, status, detail=None: records.append(status))
+        self.assertIn("wrong_refusal", records)
+        self.assertIn("unexpected_refusal", records)
+
     def test_controlled_edits_exercise_both_formats_and_protect_legacy_addresses(self):
         report = ev.run()
         self.assertEqual(report["summary"]["errors"], [])

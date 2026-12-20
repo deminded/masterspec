@@ -99,11 +99,14 @@ python -m pip install pytest
 python tools/build_extension.py
 python -m pytest -q skills/masterspec/scripts/tests tools/tests
 python tools/evals/evidence/run.py
+python tools/evals/evidence/markup.py
 python tools/smoke_release.py dist/mspx-4.2.0.zip
 ```
 
 [Сценарии оценки](skills/masterspec/references/skill-evaluation.md#сценарии-поведенческой-оценки)
 разделяют машинную проверку и независимую вычитку. В исходниках `tools/evals/evidence/README.md`
-описывает проверку 24 редакций и переход со старых выпусков.
+описывает проверку 24 редакций, варианты разметки и переход со старых выпусков.
+Запускайте smoke из той же редакции исходников, из которой собран ZIP.
+До распаковки он сверяет весь состав поставки и содержимое файлов.
 
 Собранный файл — `dist/mspx-4.2.0.zip`. Для интеграционных тестов `openspec` должен быть в PATH. На Windows поставьте каталог `Git/bin` перед `Windows/System32` в PATH текущего терминала для проверок с Git Bash.
