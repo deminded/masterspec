@@ -37,16 +37,35 @@ def bad_references(text: str):
             yield token[1]
 
 
-def _clause_item(line: str, kind: str) -> str:
-    """Unwrap only a leading label. The rest, including code literals, identifies the norm."""
+LABELS = {
+    "rules": rf"R-{IDENTIFIER}", "nfr": rf"NFR-{IDENTIFIER}", "fn": rf"(?:AC-{IDENTIFIER}|A[0-9]+)",
+    "alg": r"[0-9]+[.)]", "scn": r"(?:[ВB][0-9]+|[0-9]+[.)])",
+}
+AC_SECTION = re.compile(r"(?:критерии при[её]мки|acceptance(?: criteria)?)(?:\s+\(ac\))?")
+
+
+def _clause_item(line: str, kind: str, number: int) -> str:
+    """Read only the first token as a possible label. Preserve literal values byte for byte."""
     item = re.sub(r"^(?:(?:#{1,6}|[-+*])\s+|\|\s*)", "", line.strip())
     if kind in ("rules", "nfr", "fn"):
         # Here a list number precedes the ID. In an algorithm or scenario
         # the number itself is the ID and the very next token is the value.
         item = re.sub(r"^\d+[.)]\s+", "", item)
-    if match := re.match(r"^((?:\*\*|__|`)+)([a-zA-ZВ0-9-]+[.):]?)", item):
-        # Close only the actual wrappers, in reverse order for **`R-01`**.
-        item = match[2] + item[match.end():].removeprefix(match[1][::-1])
+    head = re.match(r"[^\s|]+", item)
+    if kind not in LABELS or not head or not re.search(r"[`*_~<\[\]&\\]", head[0]):
+        return item
+    # Emphasis and code can close on opposite sides of the separator.
+    # Do not peel markers from the whole statement or count a link as a definition.
+    visible = inline_text(head[0])
+    label = LABELS[kind]
+    if (re.fullmatch(r"[A-Za-zВ0-9.:)—–`*_-]+", head[0])
+            and re.fullmatch(rf"{label}[:.)—–]?", visible)):
+        return visible + item[head.end():]
+    # A damaged prefix, HTML or a link may still display a real ID. Refuse
+    # it at the source instead of treating the edit as an empty delta.
+    suspect = re.sub(r"[`*_~\\]", "", inline_text(item)).lstrip("[ ")
+    if not re.match(label, item) and re.match(label, suspect):
+        raise ValueError(f"line {number}: ambiguous {kind} label. Put the plain ID and separator before the text.")
     return item
 
 
@@ -80,11 +99,15 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
             if setext:
                 line = " ".join(document.lines[pos:document.heading_end[pos] - 1])
             # Old AC paragraphs sometimes end immediately above a separator.
-            if not (setext and kind == "fn" and re.match(r"^(?:AC-|A\d)", _clause_item(line, kind))):
+            if not (setext and kind == "fn" and re.match(r"^(?:AC-|A\d)", _clause_item(line, kind, pos + 1))):
                 section = re.sub(r"^\d+[.)]\s+", "", document.sections[pos]).casefold()
                 if kind not in ("rules", "nfr"):
                     continue
-        item = _clause_item(line, kind)
+        # Only a definition context reserves the leading ID. Links and
+        # examples in unrelated sections remain ordinary prose.
+        active = (kind in ("rules", "nfr") or kind == "fn" and AC_SECTION.fullmatch(section or "")
+                  or kind == "alg" and section == "правила" or kind == "scn" and section == "ветвления")
+        item = _clause_item(line, kind, pos + 1) if active else ""
         clause = None
         destination = parts
         if kind == "alg" and section == "правила":
@@ -93,10 +116,8 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
         elif kind == "scn" and section == "ветвления":
             if match := re.match(rf"^(?:[ВB](\d+)\b(?:{DELIMITER})?|(\d+)[.)](?:\s+|$))", item):
                 clause = "branch-" + (match[1] or match[2])
-        elif kind in ("rules", "nfr") or (kind == "fn" and section and re.fullmatch(
-                r"(?:критерии при[её]мки|acceptance(?: criteria)?)(?:\s+\(ac\))?", section)):
-            prefix = {"rules": "R", "nfr": "NFR", "fn": "AC"}[kind]
-            id_pattern = prefix + "-" + IDENTIFIER + (r"|A[0-9]+" if kind == "fn" else "")
+        elif active:
+            id_pattern = LABELS[kind]
             # A bare mention such as "AC-03 см. выше" cannot define a criterion.
             separator = DELIMITER if kind == "fn" else rf"{DELIMITER}|\s+"
             if match := re.match(rf"^({id_pattern})(?:{separator}|$)", item):
@@ -153,26 +174,26 @@ def ac_opening(statement: str) -> str:
 
 LOCATOR = (r"(?:§|пп?\.|(?:(?:под)?пункт|протокол|документ|реестр|раздел|приложени|отч[её]т)\w*\b)")
 LOCATION_START = re.compile(rf"(?:(?:в|во|из|на|по|от|согласно)\s+(?:[\w-]+\s+)?)?{LOCATOR}", re.I)
-LOCATION_PART = re.compile(
-    rf"{LOCATOR}|[\s.,;:№!?–—-]+|\d+|«[^»]*»|„[^“]*“|“[^”]*”|\"[^\"]*\""
-    r"|\((?:[^()]|\([^()]*\))*\)|\[[^]]*\]"
-    r"|(?:от|к|встречи|заседания|совещания|комиссии|рабочей группы|согласования|требований(?: к [\w-]+)?|"
-    r"января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|года|г|"
-    r"копия (?:приложена|(?:доступна )?в архиве))\b", re.I)
+QUOTED_TITLE = re.compile(r'«[^»]*»|„[^“]*“|“[^”]*”|"[^"]*"|\[[^]]*\]')
+# Legacy descriptions of a link's behaviour. An arbitrary extension of a
+# document locator is not positive evidence. New authors can always state the
+# outcome explicitly instead of teaching the reader more names of documents.
+LINK_EFFECT = re.compile(
+    r"\b(?:(?:открывает|открывать|вед[её]т|переводит|переносит|показывает|приводит|меняет|становится)"
+    r"\s+\w+|(?:не)?видна|недоступна|выделена|подч[её]ркнута|подсвечивается)\b", re.I)
 
 
 def _citation(tail: str) -> bool:
-    """Reject only a complete locator. Text following it still needs a human decision."""
+    """A document location needs an explicit outcome or a stated link effect."""
     location = tail.lstrip(" \t:—–-").rstrip(".!?")
     if not location or re.fullmatch(r"выше|ниже|здесь|там же", location, re.I):
         return True
-    head = LOCATION_START.match(location)
-    if not head:
+    if not LOCATION_START.match(location):
         return False
-    pos = head.end()
-    while part := LOCATION_PART.match(location, pos):
-        pos = part.end()
-    return pos == len(location)
+    text = QUOTED_TITLE.sub(" ", location)
+    if marker := re.search(r"\bРезультат\s*:", text, re.I):
+        return not substantive(text[marker.end():], outcome=True)
+    return not LINK_EFFECT.search(text)
 
 
 def definition_error(key: str, statement: str) -> str | None:
@@ -195,6 +216,10 @@ def definition_error(key: str, statement: str) -> str | None:
             return message
         if pointer:
             tail = first[pointer.end():].strip()
+            for line in statement.splitlines()[1:]:
+                if not line.strip() or re.match(r"^(?:[-+*#|>]|\d+[.)]\s)", line):
+                    break
+                tail += " " + inline_text(line, omit_links=True).strip()
             if not substantive(tail) or _citation(tail) or re.match(
                     r"^(?:\.\d|(?:см\.?|смотри(?:те)?|see|refer to|ещ[её] предстоит|предстоит)\s+)", tail, re.I):
                 return message

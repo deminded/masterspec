@@ -45,6 +45,29 @@ AFTER = {**BASE, ALG: BASE[ALG].replace(b"1.", "1\n   и не больше 100."
 
 
 class CoverageTests(unittest.TestCase):
+    def test_formatted_definition_prefix_keeps_the_key_and_the_exact_body(self):
+        for slug, label, key in (
+            ("nfr-window", "## Сроки\n- **`NFR-PERF-01`:**", "NFR-PERF-01"),
+            ("rules-window", "### __`R-01`:__", "R-01"),
+            ("fn-list", "## Критерии приёмки\n- **`AC-06`:**", "AC-06"),
+            ("alg-page", "## Правила\n**`9`.**", "rule-9"),
+            ("scn-page", "## Ветвления\n**`3`.**", "branch-3"),
+        ):
+            with self.subTest(slug=slug):
+                path, address = slug + ".md", slug + "#" + key
+                condition = "`client__id` должен появиться за 5 секунд."
+                old = {path: (label + " " + condition).encode()}
+                after = {path: old[path].replace(b" 5 ", b" 8 ")}
+                self.assertEqual(clauses(slug, old[path]), {address: condition})
+                self.assertEqual(coverage_keys(old, after), [address])
+                self.assertIn(address, " ".join(check_coverage(old, after, "")))
+
+    def test_ambiguous_label_is_never_an_empty_delta(self):
+        for marker in ("<b>NFR-PERF-01</b>", "[NFR-PERF-01](doc.md)", "**NFR-PERF-01", "~~NFR-PERF-01~~"):
+            body = ("## Сроки\n\n- " + marker + ": 5 секунд.").encode()
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "nfr-window.md.*line 3"):
+                coverage_keys({"nfr-window.md": body}, {"nfr-window.md": body.replace(b"5", b"8")})
+
     def test_only_soft_wraps_within_one_paragraph_can_connect_a_reference(self):
         start = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:** Отказ 403."
         for text in (" ->\n   ", " →\u00a0", " ->\n   \u00a0", " ->\t"):
