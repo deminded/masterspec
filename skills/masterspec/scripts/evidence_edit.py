@@ -5,16 +5,14 @@ import argparse
 from dataclasses import dataclass
 from difflib import unified_diff
 import json
-import os
 from pathlib import Path
 import re
-import stat
 import sys
 from tempfile import TemporaryDirectory
 
 import workflow
 from case_index import CaseIndex, check_changes
-from case_migration import MigrationError, render_block, replace_file, stage
+from case_migration import MigrationError, publish_files, render_block
 from change_projection import (
     SCOPE, change_inputs, checked_review_plan, diff_entries, regular, require, safe_path, spec_slice,
 )
@@ -30,20 +28,6 @@ def hashes(files):
 def difference(path, prior, proposed):
     return "\n".join(unified_diff(prior.decode().splitlines(), proposed.decode().splitlines(),
                                   fromfile=path, tofile=path, lineterm=""))
-
-
-def replace_one(path, expected, candidate):
-    """Use the case migrator's same-directory staging and last byte/mode check."""
-    mode = stat.S_IMODE(regular(path).stat().st_mode)
-    if os.name == "nt" and not mode & stat.S_IWRITE:
-        raise PermissionError(f"Read-only destination: {path}")
-    temporary = {}
-    try:
-        prepared = stage(path, candidate, mode, temporary, "draft")
-        replace_file(path, expected, prepared)
-    finally:
-        for temp in temporary:
-            temp.unlink(missing_ok=True)
 
 
 @dataclass
@@ -276,12 +260,22 @@ def edit(root, name, request, ticket=None):
     if ticket is None or data is None:
         return result
     flow = draft.flow
+
+    def verify(expected):
+        try:
+            latest = load_draft(root, name)
+        except (ValueError, OSError) as exc:
+            raise Problem("stale_revision", "base_revision", f"Inputs changed during apply: {exc}", "read") from exc
+        if latest.token(latest.files) != expected:
+            raise Problem("stale_revision", "base_revision", "Inputs changed during apply", "read")
+
     with workflow.exclusive(flow.change.parent, ".mspx-sync.lock"), workflow.exclusive(flow.change):
-        latest = load_draft(root, name)
-        if latest.token(latest.files) != result["base_revision"]:
-            raise Problem("stale_revision", "base_revision", "Inputs changed during preview", "read")
-        dest = result["destination"]
-        replace_one(flow.change / dest, draft.files[dest], data)
+        # new/ is part of the revision. Keep temporary files outside that directory.
+        outcome = publish_files(flow.change, draft.files, {result["destination"]: data},
+                                lambda: verify(result["base_revision"]), lambda: verify(result["after_revision"]),
+                                staging=flow.change)
+        if outcome["cleanup_errors"]:
+            result.update(outcome)
     return dict(result, status="applied")
 
 

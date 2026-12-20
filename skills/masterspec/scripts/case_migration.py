@@ -278,9 +278,9 @@ def cleanup_files(specs: Path, temporary: Temporary, retained: dict[str, str]) -
     return errors
 
 
-def stage(path: Path, data: bytes, mode: int, temporary: Temporary, kind: str) -> Prepared:
+def stage(path: Path, data: bytes, mode: int, temporary: Temporary, kind: str, directory=None) -> Prepared:
     """Finish writing both versions before the first destination can change."""
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mspx-cases-", delete=False) as f:
+    with tempfile.NamedTemporaryFile(dir=directory or path.parent, prefix=".mspx-cases-", delete=False) as f:
         temp = Path(f.name)
         temporary[temp] = path, "incomplete", None
         f.write(data)
@@ -384,35 +384,47 @@ def migrate_cases(work, root: Path, selected=(), decisions=None, approval=None) 
 def publish(work, root, specs, source, index_hash, replacements, report):
     """Publish an approved migration under the caller's release lock, with rollback."""
     work.release.require_pre_release(root)
+
+    def before():
+        work.release.require_pre_release(root)
+        require(read_snapshot(specs) == source and index_digest(work, specs) == index_hash,
+                "specifications changed during migration")
+
+    def after():
+        require(read_snapshot(specs) == {**source, **replacements} and index_digest(work, specs) == index_hash,
+                "specifications changed during migration")
+
+    return dict(report, status="migrated", **publish_files(specs, source, replacements, before, after))
+
+
+def publish_files(root, source, replacements, before, after, *, staging=None):
+    """Run both snapshot guards under the caller's locks and roll back on a failed postcondition."""
     temporary, updates, backups, written = {}, {}, {}, []
     retained = {}
     try:
         for path, data in replacements.items():
-            dest = regular(specs / path)
+            dest = regular(root / path)
             mode = stat.S_IMODE(dest.stat().st_mode)
             # Windows cannot replace a read-only destination or unlink a
             # read-only temporary copy. Leave the user's file attributes alone.
             if os.name == "nt" and not mode & stat.S_IWRITE:
                 raise PermissionError(f"{dest}: read-only migration target")
-            updates[path] = stage(dest, data, mode, temporary, "draft")
-            backups[path] = stage(dest, source[path], mode, temporary, "backup")
-        work.release.require_pre_release(root)
-        require(read_snapshot(specs) == source and index_digest(work, specs) == index_hash,
-                "specifications changed during migration")
+            updates[path] = stage(dest, data, mode, temporary, "draft", staging)
+            backups[path] = stage(dest, source[path], mode, temporary, "backup", staging)
+        before()
         for path, update in updates.items():
-            replace_file(specs / path, source[path], update)
+            replace_file(root / path, source[path], update)
             written.append(path)
-        require(read_snapshot(specs) == {**source, **replacements} and index_digest(work, specs) == index_hash,
-                "specifications changed during migration")
+        after()
     except BaseException as exc:
         failed = {}
         if isinstance(exc, RecoveryRequired):
-            name = exc.destination.relative_to(specs).as_posix()
+            name = exc.destination.relative_to(root).as_posix()
             failed[name] = str(exc)
             retained[name] = str(exc.saved)
         for path in reversed(written):
             try:
-                replace_file(specs / path, replacements[path], backups[path])
+                replace_file(root / path, replacements[path], backups[path])
             except (OSError, ValueError) as error:
                 # Preserve the original for manual recovery if the directory
                 # became unwritable or the user edited an already published file.
@@ -420,9 +432,9 @@ def publish(work, root, specs, source, index_hash, replacements, report):
                 failed[path] = str(error)
                 if not isinstance(error, RecoveryRequired):
                     temporary.pop(backups[path].path, None)
-        warnings = cleanup_files(specs, temporary, retained)
+        warnings = cleanup_files(root, temporary, retained)
         if failed or warnings:
             raise MigrationError(exc, written, failed, retained, warnings) from exc
         raise
-    warnings = cleanup_files(specs, temporary, retained)
-    return dict(report, status="migrated", published=written, backups=retained, cleanup_errors=warnings)
+    warnings = cleanup_files(root, temporary, retained)
+    return dict(published=written, backups=retained, cleanup_errors=warnings)

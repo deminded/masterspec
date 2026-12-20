@@ -11,6 +11,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SCRIPTS / "tests"))
 import test_change_test_plan as suite
+import case_migration
 import evidence_commands as commands
 import evidence_edit as editor
 from change_projection import diff_blocks
@@ -304,17 +305,82 @@ class DraftTests(unittest.TestCase):
             editor.edit(self.root, "send", dict(req, deadline_s=10), ticket)
         self.assertEqual(exc.exception.detail["code"], "wrong_preview")
         self.assertEqual(self.snapshot(), before)
-        original = editor.stage
+        original = case_migration.stage
 
         def race(*args):
             prepared = original(*args)
             self.change.write_bytes(b"Other author")
             return prepared
 
-        with patch.object(editor, "stage", side_effect=race), self.assertRaisesRegex(ValueError, "changed"):
+        with patch.object(case_migration, "stage", side_effect=race), self.assertRaisesRegex(ValueError, "changed"):
             editor.edit(self.root, "send", req, ticket)
         self.assertEqual(self.change.read_bytes(), b"Other author")
         self.assertFalse(list(self.c.change.glob(".mspx-cases-*")))
+
+    def before_first_apply(self):
+        # Use the same persistent lock files before and after the attempted edit.
+        with (editor.workflow.exclusive(self.c.change.parent, ".mspx-sync.lock"),
+              editor.workflow.exclusive(self.c.change)):
+            pass
+        return self.snapshot()
+
+    def test_change_saved_after_the_last_read_is_restored(self):
+        request = self.req()
+        preview = editor.edit(self.root, "send", request)
+        swap = case_migration.exchange
+        before = self.before_first_apply()
+        other = self.change.read_bytes() + b"\nOther editor\n"
+        calls = []
+
+        def save(source, dest):
+            if not calls:
+                dest.write_bytes(other)
+            calls.append(dest)
+            return swap(source, dest)
+
+        with (patch.object(case_migration, "exchange", side_effect=save),
+              self.assertRaisesRegex(ValueError, "concurrent save restored")):
+            editor.edit(self.root, "send", request, preview["fingerprint"])
+        self.assertEqual(calls, [self.change, self.change])
+        self.assertEqual(self.snapshot(), {**before, self.change.relative_to(self.root): other})
+
+    def test_extra_consumer_while_staging_or_publishing_invalidates_the_entire_edit(self):
+        request = self.req()
+        preview = editor.edit(self.root, "send", request)
+        self.assertEqual(list(preview["review_required"]), [AUDIT])
+        case = self.c.specs / CASE
+        before = self.before_first_apply()
+        original = case.read_bytes()
+        nl = b"\r\n" if b"\r\n" in original else b"\n"
+        extra = original.rstrip() + nl + f"- extra: Подтверждение записано. -> {LIMIT}".encode() + nl
+        stage, exchange = case_migration.stage, case_migration.exchange
+        for phase in ("stage", "exchange"):
+            calls = []
+
+            def prepare(*args):
+                item = stage(*args)
+                if phase == "stage":
+                    case.write_bytes(extra)
+                return item
+
+            def publish(src, dest):
+                saved = exchange(src, dest)
+                if not calls:
+                    case.write_bytes(extra)
+                calls.append(dest)
+                return saved
+
+            with (self.subTest(phase=phase),
+                  patch.object(case_migration, "stage", side_effect=prepare),
+                  patch.object(case_migration, "exchange", side_effect=publish),
+                  self.assertRaises(commands.Problem) as raised):
+                editor.edit(self.root, "send", request, preview["fingerprint"])
+            self.assertEqual(raised.exception.detail["code"], "stale_revision")
+            self.assertEqual(calls, [] if phase == "stage" else [self.change, self.change])
+            self.assertEqual(self.snapshot(), {**before, case.relative_to(self.root): extra})
+            fresh = editor.edit(self.root, "send", self.req())
+            self.assertEqual(set(fresh["review_required"]), {AUDIT, STEP + "/extra"})
+            case.write_bytes(original)
 
     def test_invalid_sources_acceptance_and_failed_projection_never_change_files(self):
         before = self.snapshot()
