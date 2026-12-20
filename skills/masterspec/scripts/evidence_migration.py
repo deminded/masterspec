@@ -11,9 +11,9 @@ from case_index import CaseIndex, case_paths, previous_evidence, read_snapshot
 from case_migration import downgrade, index_digest, publish
 from case_model import case_actions, parse_case, sections
 from change_projection import body_start, require
-from evidence_commands import Problem, decode, observation, step_body
+from evidence_commands import Problem, decode
 from evidence_markdown import Document
-from evidence_profile import ADDRESS, IDENTIFIER, profile
+from evidence_profile import ADDRESS, IDENTIFIER, profile, render_deadline, render_observation, render_step
 from evidence_review import review
 from norm_coverage import step_fields
 
@@ -44,7 +44,7 @@ def case_sections(doc, old):
         address = f"{old.slug}#{name}"
         expected[address] = dict(action=action, data=data)
         expected[address + "/result"] = dict(expect=expect, refs=sorted(refs), depends_on=[])
-        body = step_body(action, data, [observation("result", expect, refs, [])])
+        body = render_step(action, data, [render_observation("result", expect, refs, [])])
         blocks.append(f"## Шаг {name}\n\n{body}")
         pos = line + 3
     require(blocks and not any(lines[pos:end]), f"line {pos + 1}: review the remaining steps content")
@@ -60,14 +60,26 @@ def norm_sections(doc, slug, norms):
             continue
         name, seconds = match.groups()
         positions.append(i)
-        blocks.append(f"## НФТ {name}\n\ndeadline_s: {seconds}")
+        blocks.append(f"## НФТ {name}\n\n{render_deadline(int(seconds))}")
         expected[f"{slug}#{name}"] = dict(deadline_s=int(seconds))
     require(positions and len(positions) == len(expected)
             and norms == {key: f"deadline_s: {v['deadline_s']}" for key, v in expected.items()},
             "Only explicit '- NFR-ID: deadline_s: N' entries can migrate. Review prose, units and conditions")
     start, end = positions[0], positions[-1] + 1
-    require(all(not raw[i] or i in positions for i in range(start, end)),
-            "Review content interleaved with the deadline list")
+    # A sibling H2 would silently detach a rule from the section that
+    # qualified it. Check the physical body, not just the recognized nodes.
+    # Never infer whether a free-form heading is a condition.
+    allowed = {f"# {slug}", "# NFR", "# Нефункциональные требования"}
+    title = False
+    items = set(positions)
+    for i in range(body_start(raw), len(raw)):
+        if not raw[i] or i in items:
+            continue
+        if not title and i < start and raw[i] in allowed:
+            title = True
+            continue
+        raise ValueError(f"line {i + 1}: review deadline scope; expected a standalone list "
+                         "with at most one neutral document title")
     return start, end, blocks, expected
 
 

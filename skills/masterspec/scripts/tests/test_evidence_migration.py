@@ -57,7 +57,7 @@ class ConversionTests(unittest.TestCase):
 
     def test_only_explicit_deadlines_can_be_converted_and_all_values_must_roundtrip(self):
         data = read_snapshot(DEMO)
-        header = data[NFR].decode().split("## НФТ")[0].replace("evidence: md-v1", "")
+        header = data[NFR].decode().split("# Срок")[0].replace("evidence: md-v1", "")
         first = "- NFR-AUDIT-01: deadline_s: 5\n"
         data[NFR] = (header + first + "- NFR-LAG-01. deadline_s: 8").encode()
         rows, changes = inventory(data, ["nfr-demo"])
@@ -65,12 +65,33 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(decode("nfr-demo", changes[NFR]).values,
                          {LIMIT: {"deadline_s": 5}, "nfr-demo#NFR-LAG-01": {"deadline_s": 8}})
         self.assertFalse(changes[NFR].endswith(b"\n"))
+        for title in ("# Нефункциональные требования", "# NFR", "# nfr-demo"):
+            with self.subTest(title=title):
+                src = (header + title + "\n\n" + first).replace("\n", "\r\n").encode("utf-8-sig")
+                rows, changes = inventory({**data, NFR: src}, ["nfr-demo"])
+                self.assertEqual(rows[0]["action"], "draft", rows)
+                self.assertIn((title + "\r\n\r\n## НФТ NFR-AUDIT-01").encode(), changes[NFR])
         for bad in ("5 с", "deadline_s: 0", "deadline_s: 8\r\n  для новых клиентов", "через 5 минут",
                     "deadline_s: 3\n- NFR-LAG-01: deadline_s: 4"):
             data[NFR] = (header + first + "- NFR-LAG-01: " + bad).encode()
             with self.subTest(bad=bad):
                 rows, changes = inventory(data, ["nfr-demo"])
                 self.assertEqual((rows[0]["action"], changes), ("review", {}))
+
+    def test_deadlines_must_not_leave_their_scope(self):
+        data = read_snapshot(DEMO)
+        header = data[NFR].decode().split("# Срок")[0].replace("evidence: md-v1", "")
+        first = "- NFR-AUDIT-01: deadline_s: 5\n"
+        other = "- NFR-LAG-01: deadline_s: 8\n"
+        for extra in ("## Только для повторного запроса", "### Retries", "# Только для А",
+                      "Другие клиенты\n---", "# NFR\n\n# NFR", "Условие.", "<!-- retry -->",
+                      "## НФТ", "> Условие", "## A\n\n### B", "<h2>On retry</h2>"):
+            for body in (extra + "\n\n" + first, first + "\n" + extra + "\n",
+                         first + "\n" + extra + "\n\n" + other):
+                with self.subTest(body=body):
+                    src = (header + body).encode()
+                    rows, changes = inventory({**data, NFR: src}, ["nfr-demo"])
+                    self.assertEqual((rows[0]["action"], changes), ("review", {}))
 
 
 class MigrationTests(unittest.TestCase):
@@ -84,6 +105,24 @@ class MigrationTests(unittest.TestCase):
         src = self.case.read_text(encoding="utf-8").replace("status: draft", "status: actual")
         self.case.write_bytes(src.replace("\n", "\r\n").encode("utf-8-sig"))
         self.c.commit("Before migration")
+
+    def test_conditional_scope_blocks_the_whole_selected_batch(self):
+        src = read_snapshot(DEMO)[NFR].decode().split("## НФТ")[0].replace("evidence: md-v1", "")
+        src = src.replace("# Срок регистрации причины отказа", "# Нефункциональные требования")
+        src += "## Только для повторного запроса\n\n- NFR-AUDIT-01: deadline_s: 5\n"
+        (self.specs / NFR).write_bytes(src.encode())
+        self.c.commit("Add a conditional deadline")
+        before = read_snapshot(self.specs)
+        selection = ["nfr-demo", ACCEPT]
+        report = migrate(self.root, selection)
+        self.assertEqual((report["status"], report["manual"], report["changed"]), ("review", ["nfr-demo"], 1))
+        row = next(x for x in report["files"] if x["slug"] == "nfr-demo")
+        self.assertIn(f"line {src.splitlines().index('## Только для повторного запроса') + 1}: review deadline scope",
+                      row["reason"])
+        with self.assertRaises(Problem) as exc:
+            migrate(self.root, selection, report["fingerprint"])
+        self.assertEqual(exc.exception.detail["code"], "manual_review")
+        self.assertEqual(read_snapshot(self.specs), before)
 
     def test_owner_selection_mandatory_and_second_inventory_is_empty(self):
         before = read_snapshot(self.specs)

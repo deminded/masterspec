@@ -462,6 +462,7 @@ def prepare_authoring_demo(installed, project):
     write(specs / "01-requirements/01-system/as-demo.md", "---\ntype: passport-as\nslug: as-demo\n---\n# Demo\n")
     limit = specs / "01-requirements/03-nfr/nfr-demo.md"
     replace(limit, "evidence: md-v1\n", "")
+    replace(limit, "# Срок регистрации причины отказа", "# Нефункциональные требования")
     replace(limit, "## НФТ NFR-AUDIT-01\n\ndeadline_s: 5", "- NFR-AUDIT-01: deadline_s: 5")
     run(project, "git", "init", "-q")
     run(project, "git", "config", "core.autocrlf", "false")
