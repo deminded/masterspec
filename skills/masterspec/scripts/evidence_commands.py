@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import json
 import re
 
-from change_projection import apply_block
+from change_projection import apply_block, body_start
 from evidence_markdown import Document
 from evidence_profile import ADDRESS, IDENTIFIER, SLUG, STEP_ID, deadlines, profile, steps
 
@@ -18,6 +18,7 @@ OBS_FIELDS = {"expect", "refs", "depends_on"}
 # Setting an observation is a partial edit. Adding one requires an explicit
 # decision about both its own bases and dependencies, even when empty.
 OPERATIONS = {
+    "initialize": (OWNER, {"norms", "steps"}),
     "set_deadline": (NORM, {"deadline_s"}),
     "add_deadline": (NORM, {"deadline_s"}),
     "set_step": (STEP, {"action", "data"}),
@@ -68,10 +69,45 @@ def validate(request):
         if not isinstance(request.get(key), str) or not re.fullmatch(regex, request[key]):
             raise Problem("invalid_request", key, f"Expected {key} from read", "read")
     fields = request.keys() - {"op", "target", "base_revision", "api"}
+    if op == "initialize":
+        name = "norms" if request["target"].startswith("nfr-") else "steps"
+        if fields != {name}:
+            raise Problem("invalid_request", name, f"Expected only {name} for initialization")
+        if name == "norms":
+            validate_items(request[name], name, {"deadline_s"}, rf"NFR-{IDENTIFIER}")
+        else:
+            validate_items(request[name], name, {"action", "data", "observations"}, STEP_ID)
+        return request
     if unknown := sorted(fields - allowed):
         raise Problem("invalid_request", unknown[0], f"Unknown fields for {op}: {unknown}")
     if not fields or (op.startswith("add_") and fields != allowed):
         raise Problem("invalid_request", sorted(allowed - fields)[0], f"Missing fields for {op}")
+    validate_values(request, fields)
+    return request
+
+
+def validate_items(items, path, fields, pattern):
+    if not isinstance(items, list) or not items:
+        raise Problem("invalid_request", path, "Expected a nonempty array")
+    seen = set()
+    for i, item in enumerate(items):
+        where = f"{path}[{i}]"
+        if not isinstance(item, dict) or item.keys() != fields | {"id"}:
+            raise Problem("invalid_request", where, f"Expected id and {sorted(fields)}")
+        key = item["id"]
+        if not isinstance(key, str) or not re.fullmatch(pattern, key) or key in seen:
+            raise Problem("invalid_request", where + ".id", "Expected a distinct local ID")
+        seen.add(key)
+        try:
+            validate_values(item, fields - {"observations"})
+        except Problem as exc:
+            exc.detail["field"] = where + "." + exc.detail["field"]
+            raise
+        if "observations" in fields:
+            validate_items(item["observations"], where + ".observations", OBS_FIELDS, STEP_ID)
+
+
+def validate_values(request, fields):
     for key in sorted(fields):
         value = request[key]
         if key == "deadline_s":
@@ -86,13 +122,28 @@ def validate(request):
         elif (not isinstance(value, str) or value.strip() != value or value.splitlines() != [value]
               or any(ord(c) < 32 for c in value) or "->" in value or "→" in value):
             raise Problem("invalid_request", key, "Expected one plain line. Supply links in refs")
-    return request
 
 
 @dataclass
 class Records:
     values: dict
     lines: dict
+    slot: int | None = None
+
+
+def initial_slot(slug, data):
+    """Only a physically empty template heading in a new draft can acquire a profile."""
+    doc = Document(data.decode("utf-8-sig"))
+    title = "SLA / SLO" if slug.startswith("nfr-") else "Шаги выполнения"
+    raw = doc.source.splitlines()
+    positions = [i for i, heading in doc.sections.items() if heading == title]
+    if len(positions) == 1:
+        i, = positions
+        first, end = doc.section_range(title)
+        if (raw[i] == "## " + title and first == i + 1 and not any(raw[first:end])
+                and not any(name.startswith(("Шаг ", "НФТ ")) for name in doc.sections.values())):
+            return Records({}, {}, i)
+    raise Problem("unsupported_profile", "evidence", f"Expected an empty ## {title} in a new draft", "inspect")
 
 
 def decode(slug: str, data: bytes) -> Records:
@@ -127,9 +178,46 @@ def step_body(action, data, observations):
     return f"Действие: {action}\n\nДанные: {data}\n\n" + "\n".join(observations)
 
 
+def initialize(data: bytes, records: Records, request: dict) -> bytes:
+    if records.slot is None:
+        raise Problem("already_exists", "target", "Initialization requires an empty ADDED draft", "read")
+    slug = request["target"]
+    blocks, expected = [], {}
+    for norm in request.get("norms", []):
+        expected[f"{slug}#{norm['id']}"] = {"deadline_s": norm["deadline_s"]}
+        blocks.append(f"## НФТ {norm['id']}\n\ndeadline_s: {norm['deadline_s']}")
+    for step in request.get("steps", []):
+        parent = f"{slug}#{step['id']}"
+        expected[parent] = dict(action=step["action"], data=step["data"])
+        items = []
+        for obs in step["observations"]:
+            key = parent + "/" + obs["id"]
+            expected[key] = {field: obs[field] for field in OBS_FIELDS}
+            items.append(observation(obs["id"], **expected[key]))
+        body = step_body(step["action"], step["data"], items)
+        blocks.append(f"## Шаг {step['id']}\n\n{body}")
+    text = data.decode()
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines(keepends=True)
+    header = body_start(text.splitlines())
+    end = newline if lines[records.slot].endswith("\n") else ""
+    lines[records.slot] = "\n\n".join(blocks).replace("\n", newline) + end
+    lines.insert(header - 1, "evidence: md-v1" + newline)
+    candidate = "".join(lines).encode()
+    try:
+        parsed = decode(slug, candidate)
+    except ValueError as exc:
+        raise Problem("invalid_evidence", "target", str(exc)) from exc
+    if list(parsed.values.items()) != list(expected.items()):
+        raise Problem("roundtrip", "target", "Initial records or their order changed", "inspect")
+    return candidate
+
+
 def rewrite(path: str, data: bytes, records: Records, request: dict) -> tuple[bytes, dict]:
     """Produce one existing change operation, never a freestanding normative file."""
     op, target = request["op"], request["target"]
+    if records.slot is not None:
+        raise Problem("empty_draft", "op", "Use initialize for this new document")
     slug, local = target.split("#")
     group, _, item = local.partition("/")
     parent = f"{slug}#{group}"

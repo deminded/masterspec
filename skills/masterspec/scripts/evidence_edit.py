@@ -18,7 +18,7 @@ from case_migration import MigrationError, render_block, replace_file, stage
 from change_projection import (
     SCOPE, change_inputs, checked_review_plan, diff_entries, regular, require, safe_path, spec_slice,
 )
-from evidence_commands import API, OWNER, Problem, decode, parse_request, rewrite
+from evidence_commands import API, OWNER, Problem, decode, initial_slot, initialize, parse_request, rewrite
 from evidence_review import review, revision
 from norm_coverage import TC_DIRS, clause_changes
 
@@ -182,7 +182,12 @@ def inspect(draft, slug):
     require(path.startswith(folder), f"{path}: unexpected folder for {slug}")
     meta = index.metadata(slug)
     index.active_source(slug)
-    records = decode(slug, draft.current[path])
+    if path not in draft.baseline and "evidence" not in meta and meta.get("status") == "draft":
+        if slug.startswith("nfr-") and index.norms(slug):
+            raise Problem("would_drop", "target", "An NFR already exists in this document", "inventory")
+        records = initial_slot(slug, draft.current[path])
+    else:
+        records = decode(slug, draft.current[path])
     return path, meta["type"], records
 
 
@@ -190,7 +195,7 @@ def read(root, name, slug):
     draft = load_draft(root, name)
     path, kind, records = inspect(draft, slug)
     return dict(status="read", slug=slug, path=path, type=kind, base_revision=draft.token(draft.files),
-                records=records.values, lines=records.lines)
+                records=records.values, lines=records.lines, can_initialize=records.slot is not None)
 
 
 def assessment(before, after):
@@ -216,8 +221,13 @@ def prepare(draft, path, kind, records, request, ticket):
             return dict(status="unchanged", target=target, base_revision=base, replay=True), None
         raise Problem("stale_revision", "base_revision", "Draft or specification changed", "read")
     prior = draft.current[path]
-    edited, block = rewrite(path, prior, records, request)
+    initial = request["op"] == "initialize"
+    if initial:
+        edited, block = initialize(prior, records, request), None
+    else:
+        edited, block = rewrite(path, prior, records, request)
     if path in draft.baseline:
+        require(not initial, "Initialization requires ADDED")
         dest = "change.md"
         data = amend(draft.files[dest], block, slug, kind) if block else draft.files[dest]
     else:
@@ -229,9 +239,12 @@ def prepare(draft, path, kind, records, request, ticket):
     fingerprint = revision([API, request, after_revision])
     if ticket is not None and ticket != fingerprint:
         raise Problem("wrong_preview", "fingerprint", "Inspect the preview for this exact operation", "preview")
-    result = dict(status="preview" if block else "unchanged", target=target, path=path, destination=dest,
+    changed = prior != edited
+    values = decode(slug, edited).values
+    result = dict(status="preview" if changed else "unchanged", target=target, path=path, destination=dest,
                   base_revision=base, after_revision=after_revision, fingerprint=fingerprint,
-                  before=records.values.get(target), after=decode(slug, edited).values[target],
+                  before=records.values if initial else records.values.get(target),
+                  after=values if initial else values[target],
                   diff=difference(dest, draft.files[dest], data))
     after = {**draft.current, path: edited}
     check_projection(draft, proposed, after)
@@ -248,7 +261,7 @@ def prepare(draft, path, kind, records, request, ticket):
     result.update(clauses=clauses, consumer_steps={key: matrix.get(key, []) for key in clauses},
                   impact={key: value["changes"] for key, value in delta["observations"].items() if value["changes"]},
                   review_required=combined["review_required"], next="route_and_test_plan")
-    return result, data if block else None
+    return result, data if changed else None
 
 
 def edit(root, name, request, ticket=None):

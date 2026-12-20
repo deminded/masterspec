@@ -29,6 +29,24 @@ def parsed(op, target, rev="a" * 64, **values):
 
 
 class ContractTests(unittest.TestCase):
+    def test_initialization_only_accepts_an_empty_physical_section_and_typed_children(self):
+        slug = "tc-int-new"
+        action = dict(id="read", action="Сверить ответ.", data="Номер запроса.")
+        item = dict(id="reason", expect="Совпала причина.", refs=[LIMIT], depends_on=[])
+        for steps in ([], [action], [dict(action, observations=[])],
+                      [dict(action, observations=[item, item])],
+                      [dict(action, observations=[dict(item, expect=False)])],
+                      [dict(action, observations=[dict(item, refs=[LIMIT, LIMIT])])],
+                      [dict(action, observations=[item])] * 2):
+            with self.subTest(steps=steps), self.assertRaises(commands.Problem):
+                parsed("initialize", slug, steps=steps)
+        with self.assertRaisesRegex(commands.Problem, "positive integer") as exc:
+            parsed("initialize", "nfr-other", norms=[{"id": "NFR-A", "deadline_s": True}])
+        self.assertEqual(exc.exception.detail["field"], "norms[0].deadline_s")
+        for content in ("<!-- Исходное пояснение -->", "Проверка.", "1. Ранее записанный кейс.", "## Шаг other"):
+            with self.subTest(content=content), self.assertRaises(commands.Problem):
+                commands.initial_slot(slug, ("# Заголовок\n## Шаги выполнения\n" + content).encode())
+
     def test_types_fields_addresses_and_duplicates_are_closed(self):
         for value in (None, 0, -1, "5", True, 1.0, [1], {}, float("nan"), float("inf")):
             with self.subTest(value=value), self.assertRaises(commands.Problem):
@@ -111,6 +129,78 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(result, dict(preview, status="applied"))
         return result
 
+    def add_shell(self, original, slug, kind, initial, tail):
+        source = DEMO / original
+        new = original.replace(source.stem, slug)
+        text = self.change.read_text(encoding="utf-8").replace(
+            "### 2.3.", f"| 1 | {kind} | {slug} | {new} | Новый документ |\n### 2.3.").replace(
+                "## 5. ADDED\n", f"## 5. ADDED\n- `new/{slug}.md`\n")
+        self.c.write(self.change, text.replace("Нет изменений.\n", ""))
+        staged = self.c.change / "new" / (slug + ".md")
+        body = source.read_text(encoding="utf-8").split(initial)[0].replace("evidence: md-v1\n", "")
+        self.c.write(staged, body.replace(source.stem, slug) + tail)
+        return staged
+
+    def test_new_norms_and_dependent_observations_need_no_handwritten_profile(self):
+        norm = self.add_shell(NFR, "nfr-other", "nfr", "## НФТ", "## SLA / SLO\n")
+        self.assertTrue(editor.read(self.root, "send", "nfr-other")["can_initialize"])
+        other = "nfr-other#NFR-AUDIT-02"
+        first = self.req("initialize", "nfr-other", norms=[dict(id="NFR-AUDIT-02", deadline_s=3),
+                                                         dict(id="NFR-SYNC-03", deadline_s=8)])
+        result = self.submit(first)
+        self.assertEqual(result["clauses"], {other: "added", "nfr-other#NFR-SYNC-03": "added"})
+        self.assertEqual(result["after"][other], dict(deadline_s=3))
+        self.assertTrue(norm.read_text(encoding="utf-8").endswith(
+            "## НФТ NFR-AUDIT-02\n\ndeadline_s: 3\n\n## НФТ NFR-SYNC-03\n\ndeadline_s: 8\n"))
+        self.assertTrue(editor.edit(self.root, "send", first, result["fingerprint"])["replay"])
+        self.assertIn(b"evidence: md-v1", norm.read_bytes())
+        new = "tc-int-other"
+        case = self.add_shell(CASE, new, "test-integration", "## Шаг ", "## Шаги выполнения\n\n## Связи\n")
+        prior = self.change.read_bytes()
+        obs = [dict(id="response", expect="Отказ HTTP 403 за размер.", refs=["alg-page#rule-9"], depends_on=[]),
+               dict(id="audit", expect="Причина в журнале аудита.", refs=[other], depends_on=["response"])]
+        step = dict(id="invalid-page", action="Запросите список.", data="page_size=151", observations=obs)
+        req = self.req("initialize", new, steps=[step])
+        result = self.submit(req)
+        addresses = {new + "#invalid-page/" + item["id"] for item in obs}
+        self.assertEqual(set(result["impact"]), addresses)
+        self.assertEqual(set(result["review_required"]), addresses)
+        self.assertEqual(self.change.read_bytes(), prior)
+        manual = ("## Шаг invalid-page\n\nДействие: Запросите список.\n\nДанные: page_size=151\n\n"
+                  "- response: Отказ HTTP 403 за размер. -> alg-page#rule-9\n"
+                  "- audit (зависит от response): Причина в журнале аудита. -> nfr-other#NFR-AUDIT-02\n\n## Связи\n")
+        self.assertTrue(case.read_text(encoding="utf-8").endswith(manual))
+        self.assertFalse(editor.read(self.root, "send", new)["can_initialize"])
+        with self.assertRaises(commands.Problem) as exc:
+            editor.edit(self.root, "send", self.req("initialize", new, steps=[step]))
+        self.assertEqual(exc.exception.detail["code"], "already_exists")
+
+    def test_initial_acceptance_preserves_postconditions_and_blocks_implementation_details(self):
+        slug = "tc-acc-other"
+        source = "01-requirements/08-test-cases/tc-acc-list.md"
+        path = self.add_shell(source, slug, "test-acceptance", "## Шаг ", "## Шаги выполнения\n\n## Постусловия\nИтог.\n")
+        observation = dict(id="reason", expect="Получен HTTP 403.", refs=["fn-list#AC-06"], depends_on=[])
+        item = dict(id="limit", action="Запросите список.", data="150 записей.", observations=[observation])
+        before = path.read_bytes()
+        with self.assertRaisesRegex(commands.Problem, "acceptance"):
+            editor.edit(self.root, "send", self.req("initialize", slug, steps=[item]))
+        self.assertEqual(before, path.read_bytes())
+        observation.update(expect="Инициатор видит причину отказа.")
+        candidate = self.submit(self.req("initialize", slug, steps=[item]))
+        self.assertEqual(list(candidate["review_required"]), [slug + "#limit/reason"])
+        self.assertEqual(path.read_text(encoding="utf-8").split("## Постусловия")[1], "\nИтог.\n")
+
+    def test_initialization_never_hides_a_legacy_deadline_or_overwrites_an_existing_owner(self):
+        body = "## Другие сроки\n- NFR-X: За 10 секунд.\n\n## SLA / SLO\n"
+        self.add_shell(NFR, "nfr-other", "nfr", "## НФТ", body)
+        before = self.snapshot()
+        with self.assertRaisesRegex(commands.Problem, "already exists"):
+            editor.read(self.root, "send", "nfr-other")
+        with self.assertRaisesRegex(commands.Problem, "empty ADDED"):
+            editor.edit(self.root, "send", self.req("initialize", "nfr-demo",
+                                                    norms=[dict(id="NFR-Y", deadline_s=1)]))
+        self.assertEqual(self.snapshot(), before)
+
     def test_preview_apply_and_replay_invalidate_only_audit(self):
         before = self.snapshot()
         req = self.req()
@@ -129,6 +219,21 @@ class DraftTests(unittest.TestCase):
         self.assertEqual((repeat["status"], repeat["replay"]), ("unchanged", True))
         self.assertEqual(editor.edit(self.root, "send", self.req())["status"], "unchanged")
         self.assertEqual(written, self.snapshot())
+
+    def test_recorded_plan_cannot_survive_an_edit_and_is_not_regenerated(self):
+        c = self.c
+        c.write_route()
+        plan = c.change / "test-plan.md"
+        c.write(plan, suite.fixtures.PLAN)
+        self.assertEqual(c.cli("record", "test-plan")["checks"]["test_plan"], "pass")
+        journal = c.change / ".mspx-state.json"
+        original = (plan.read_bytes(), journal.read_bytes())
+        self.submit(self.req())
+        self.assertEqual(original, (plan.read_bytes(), journal.read_bytes()))
+        status = c.cli("status")
+        self.assertEqual(status["checks"]["test_plan"], "stale")
+        self.assertEqual(status["next"], "test-plan")
+        c.cli("begin", "review", ok=False)
 
     def test_mixed_factory_includes_numbered_steps_without_inventing_observations(self):
         old = (DEMO / CASE).read_text(encoding="utf-8").split("## Шаг invalid-page")[0]

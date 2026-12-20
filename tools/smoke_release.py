@@ -456,6 +456,7 @@ def prepare_authoring_demo(installed, project):
     kernel = installed / "skills/masterspec"
     scripts = kernel / "scripts"
     run(project, PY, installed / "skills/init/scripts/init_project.py", "--project", project)
+    write(project / ".gitignore", "/request.json\n/.work/\n.mspx.lock\n.mspx-sync.lock\n")
     specs = project / "openspec/specs"
     shutil.copytree(kernel / "examples/evidence-md-v1", specs, dirs_exist_ok=True)
     write(specs / "01-requirements/01-system/as-demo.md", "---\ntype: passport-as\nslug: as-demo\n---\n# Demo\n")
@@ -517,6 +518,7 @@ def prepare_authoring_demo(installed, project):
 - [ ] A1. Регистрация причины того же отказа за 8 секунд удовлетворяет сроку.
 - [ ] A2. При регистрации позже 8 секунд срок нарушен.
 """)
+    commit(project, "Prepare empty audit delta for the structured authoring exercise")
     read = json.loads(run(project, *edit, "read", "audit", "nfr-demo").stdout)
     target = "nfr-demo#NFR-AUDIT-01"
     expect(read["records"] == {target: {"deadline_s": 5}}, "Unexpected initial deadline")
@@ -539,6 +541,8 @@ def exercise_authoring(installed, project):
     written = sha(change)
     repeat = json.loads(run(project, *apply).stdout)
     expect(repeat.get("replay") and written == sha(change) != old and sha(source) == baseline, str(repeat))
+    expect(run(project, "git", "status", "--porcelain").stdout.splitlines() == [" M openspec/changes/audit/change.md"],
+           "Expected only the demo draft in the working tree")
     read = json.loads(run(project, *edit, "read", "audit", "tc-int-demo").stdout)
     write(project / "request.json", json.dumps(dict(op="set_observation", target=audit, depends_on=[],
                                                     base_revision=read["base_revision"])))
@@ -731,7 +735,7 @@ def check_test_plan_artifacts(package):
         "skills/masterspec/references/evidence-edit.md": ("evidence-edit/v1", "## Миграция", "base_revision"),
         "skills/masterspec/scripts/evidence_profile.py": ("md-v1",),
         "skills/masterspec/scripts/evidence_review.py": ("review_required",),
-        "skills/masterspec/scripts/evidence_commands.py": ("evidence-edit/v1", "set_observation", "set_deadline"),
+        "skills/masterspec/scripts/evidence_commands.py": ("evidence-edit/v1", "initialize", "set_observation", "set_deadline"),
         "skills/masterspec/scripts/evidence_edit.py": ("check_projection", "base_revision"),
         "skills/masterspec/scripts/evidence_migration.py": ("case_sections", "norm_sections"),
     }
