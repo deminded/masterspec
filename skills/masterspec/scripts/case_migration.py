@@ -12,7 +12,7 @@ import tempfile
 
 from case_index import CaseIndex, case_paths, read_snapshot
 from case_model import KINDS, ROLES, TARGET, TAXONOMY, case_actions, fields, mapping, sections
-from change_projection import apply_block, diff_blocks, header_text, regular, require, section_range, visible_body_lines
+from change_projection import apply_block, diff_blocks, header_text, regular, require, section_range
 from norm_coverage import EVIDENCE, SLUG, STEP_ID, actions, step_fields
 
 
@@ -32,7 +32,7 @@ def step_ids(text: str) -> dict[int, str]:
         used.add(item.anchors[0])
     for item in items:
         if item.line not in ids:
-            body = re.sub(r"^\s*\d+\.\s*", "", item.block).strip()
+            body = re.sub(r"^\s*\d+\.\s*", "", item.source).strip()
             base = "s-" + sha256(body.encode()).hexdigest()[:10]
             marker = base
             serial = 1
@@ -47,7 +47,6 @@ def step_ids(text: str) -> dict[int, str]:
 def marked_body(text: str, ids: dict, evidence: dict) -> str:
     """Return a replace-section payload for the actual step section only."""
     lines = text.splitlines()
-    visible = visible_body_lines(text)
     start, end, _ = section_range(text, "## Шаги выполнения")
     require(isinstance(evidence, dict) and evidence.keys() <= set(ids.values()), "unknown evidence step")
     for action in actions(text):
@@ -60,9 +59,10 @@ def marked_body(text: str, ids: dict, evidence: dict) -> str:
                 f"{marker}: expected unique clause or FLT keys")
         additions = [key for key in keys if key not in EVIDENCE.findall(step_fields(action.block)[2])]
         if additions:
-            limit = action.line + len(action.block.splitlines())
-            last = max(i for i in range(action.line, limit) if visible[i].strip())
-            require(visible[last] == lines[last], f"{marker}: add evidence next to markup manually")
+            visible = action.source.splitlines()
+            offset = max(i for i, line in enumerate(visible) if line.strip())
+            last = action.line + offset
+            require(visible[offset] == lines[last], f"{marker}: add evidence next to markup manually")
             lines[last] += "".join(f" -> {key}" for key in additions)
     return "\n".join(lines[start:end]).strip("\n")
 

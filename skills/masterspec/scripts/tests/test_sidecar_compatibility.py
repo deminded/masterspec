@@ -156,7 +156,7 @@ class DependencyTest(unittest.TestCase):
         machine = t.specs / (prefix + "shared.openapi.yaml")
         t.write(machine, "version: one\n")
         status = t.cli("status")
-        self.assertEqual(status["next"], "review")
+        self.assertEqual(status["next"], "test-plan")
         self.assertIn("shared sidecar", " ".join(status["warnings"]))
         t.approved()
         t.write(machine, "version: two\n")

@@ -225,6 +225,29 @@ class CaseMigrationTests(unittest.TestCase):
         self.assertEqual(len(ids), 2)
         self.assertEqual(ids[1], ids[0] + "-2")
 
+    def test_migration_keeps_code_samples_untouched_and_marks_only_the_live_result(self):
+        text = self.original.decode()
+        sample = ("       3. **Действие:** Образец.\n       **Тестовые данные:** 1.\n"
+                  "       **Ожидаемый результат:** Пример.")
+        text = text.replace("## Постусловия", sample + "\n\n## Постусловия")
+        ids = step_ids(text)
+        self.assertEqual(len(ids), 2)
+        key = "fn-calculate-quote#AC-02"
+        payload = case_migration.marked_body(text, ids, {list(ids.values())[-1]: [key]})
+        self.assertIn(sample, payload)
+        self.assertIn("итоговая сумма 0. -> " + key, payload)
+        self.assertEqual(payload.count("<!-- step:"), 2)
+
+    def test_migration_adds_evidence_to_the_result_before_a_link_definition(self):
+        source = self.original.decode()
+        key = "fn-calculate-quote#AC-02"
+        definition = f'   [архив]: ./old.md "Пример -> {key} в версии 4.1"'
+        text = source.replace("## Постусловия", definition + "\n\n## Постусловия")
+        ids = step_ids(text)
+        self.assertEqual(ids, step_ids(source))
+        payload = case_migration.marked_body(text, ids, {list(ids.values())[-1]: [key]})
+        self.assertIn("итоговая сумма 0. -> " + key + "\n\n" + definition, payload)
+
     def test_ambiguous_or_malformed_steps_block_the_batch_without_partial_writes(self):
         for old, replacement in (("Запросите расчёт предложения.", "Запросите. <!-- step:same -->"),
                                  ("1. **Действие:**", "1. Произвольный шаг"),

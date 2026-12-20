@@ -12,7 +12,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 from case_catalog import catalogue, main, markdown
 from case_index import CaseIndex, check_changes, operations, read_snapshot
-from case_model import mapping, parse_case
+from case_model import mapping, parse_case, sections
 from norm_coverage import TC_DIRS, check_coverage, check_step, coverage_keys
 sys.path.pop(0)
 
@@ -73,6 +73,31 @@ class CaseCatalogTests(unittest.TestCase):
         self.assertNotIn(KEY, report["inventory"]["without_step"])
         self.assertIn("нет приёмочного шага", markdown(report))
 
+    def test_inventory_and_step_resolution_share_setext_boundaries(self):
+        source = self.data[CHECKSUM].decode()
+        for header in ("Постусловия\n---", "Итог\n===", "После\nвыполнения\n---"):
+            with self.subTest(header=header):
+                text = source.replace("## Шаги выполнения", "## Шаги выполнения\n\n" + header + "\n")
+                self.assertFalse(sections(text)["Шаги выполнения"])
+                self.assertFalse(parse_case(CHECKSUM, text.encode()).steps)
+                self.assertTrue(check_step({CHECKSUM: text.encode()}, "tc-acc-checksum#equal"))
+        setext = source.replace("## Шаги выполнения", "Шаги выполнения\n---")
+        self.assertEqual(parse_case(CHECKSUM, setext.encode()).steps, {"equal": ["fn-calculate-checksum#AC-01"]})
+        with self.assertRaisesRegex(ValueError, "duplicate section"):
+            sections(source + "\nШаги выполнения\n---\n")
+
+    def test_unrelated_hidden_faults_do_not_change_case_sources_or_bindings(self):
+        original = self.data[FAULT].decode()
+        case = parse_case(FAULT, original.encode())
+        extra = "-> tc-flt-other/FLT-999 в версии 4.1"
+        for tail in (f' [архив](./old.md "{extra}")', f'\n\n   [архив]: ./old.md "{extra}"',
+                     f"\n\n   <div><pre><code>{extra}</code></pre></div>"):
+            with self.subTest(tail=tail):
+                edited = parse_case(FAULT, (original.rstrip() + tail).encode())
+                self.assertEqual(edited.sources, case.sources)
+                self.assertEqual(edited.steps, case.steps)
+                self.assertFalse(edited.errors)
+
     def test_acceptance_excludes_mechanics_but_allows_a_participant_audit(self):
         for phrase in ("-> scn-send-notification", "api-notification-channel", "Заглушку канала",
                        "Fidelity: synthetic", "Проверьте диагностический журнал", "HTTP 200",
@@ -131,6 +156,15 @@ class CaseCatalogTests(unittest.TestCase):
         self.assertNotIn(KEY, case.references)
         data = self.edited(ACCEPTANCE, "-> " + KEY, "обработка завершена")
         self.assertIn("AC-02", " ".join(check_changes(self.data, data, "")))
+
+    def test_code_sample_does_not_add_a_duplicate_step_or_owner_to_inventory(self):
+        sample = ("## Шаги выполнения\n\n    1. **Действие:** Образец. <!-- step:equal -->\n"
+                  "       **Тестовые данные:** 1.\n       **Ожидаемый результат:** Отказ. -> fn-absent#AC-01\n")
+        data = self.edited(CHECKSUM, "## Шаги выполнения", sample)
+        case = CaseIndex(data).case(CHECKSUM)
+        self.assertEqual(case.errors, [])
+        self.assertEqual(case.steps, {"equal": ["fn-calculate-checksum#AC-01"]})
+        self.assertNotIn("fn-absent", case.sources)
 
     def test_local_criterion_id_does_not_substitute_for_another_function(self):
         path = TC_DIRS[0] + "tc-acc-checksum.md"
@@ -242,7 +276,8 @@ class CaseCatalogTests(unittest.TestCase):
         before[FAULT] = before[FAULT].replace("## Классификация".encode(), b"## Legacy")
         self.assertTrue(CaseIndex(before).case(FAULT).legacy)
         after = {**before, FUNCTION: before[FUNCTION].replace(b"- AC-02:", "- AC-02: Теперь".encode())}
-        route = f"## Покрытие норм\n| {KEY} | {MANUAL}#pending | История доступна. |\n"
+        route = (f"## Покрытие норм\n| {KEY} | {MANUAL}#pending | История доступна. "
+                 "| tc-flt-send-notification/FLT-001 |\n")
         self.assertEqual(check_coverage(before, after, route), [])
         for path, old, new, reason in (
             (API, b"operationId: publishNotification", b"operationId: other", "unresolved API operation"),
@@ -468,6 +503,20 @@ class CaseCatalogTests(unittest.TestCase):
         self.assertEqual(self.query("АТ", "ready", plan=plan)["matched"], 0)
         self.assertEqual(self.query("АТ", "blocked", plan=plan)["cases"][0]["variants"][0]["blockers"],
                          [row["reason"]])
+
+    def test_a_valid_step_in_a_broken_case_still_protects_its_evidence(self):
+        lost = self.edited(LOAD, " -> " + PERFORMANCE, "")
+        elsewhere = self.edited(CONTRACT, "-> " + KEY, "-> " + KEY + " -> " + PERFORMANCE)
+        for old, new in (("20 000 заданий CRM", "После tc-flt-send-notification/FLT-001: 20 000 заданий CRM"),
+                         ("step:backlog", "step:peak"), ("1. **Действие:**", "1. **Проверка:**")):
+            with self.subTest(old=old):
+                before = self.edited(LOAD, old, new)
+                self.assertTrue(CaseIndex(before).case(LOAD).errors)
+                self.assertIn(PERFORMANCE + ": lost the last test step", check_changes(before, lost, ""))
+                self.assertFalse(check_changes(before, self.data, ""))
+                self.assertFalse(check_changes(before, {**lost, CONTRACT: elsewhere[CONTRACT]}, ""))
+        ambiguous = self.edited(LOAD, "step:backlog", "step:drain")
+        self.assertFalse(check_changes(ambiguous, lost, ""))
 
     def test_lost_last_evidence_is_distinct_from_existing_gaps_and_removed_norms(self):
         lost = self.edited(LOAD, " -> " + PERFORMANCE, "")

@@ -212,7 +212,7 @@ def check_rollover(root, data):
             f"Complete archive rollover before opening features: {sorted(required - found)}")
 
 
-def signatures(root, items):
+def signatures(root, items, previous=None):
     work = kernel()
     result = {}
     for name in items:
@@ -227,8 +227,14 @@ def signatures(root, items):
         inputs = {p: work.digest(work.optional(work.child(change, p)))
                   for p in (".openspec.yaml", "proposal.md", "design.md", "import-map.json",
                             "source-inventory.json", "import-review.md")}
+        journal = json.loads(work.optional(work.child(change, ".mspx-state.json")) or b"{}")
+        if journal.get("review_format") == work.PLAN_FORMAT:
+            inputs["test-plan.md"] = work.digest(work.optional(work.child(change, "test-plan.md")))
         staged = [(p.relative_to(change).as_posix(), work.file_hash(p)) for p in work.files(work.child(change, "new"))]
         task_plan, _ = work.tasks_info(work.child(change, "tasks.md"))
+        if previous and name in previous:
+            task_plan = work.published_task_hash(root, change, journal, task_plan,
+                lambda value: work.key(canonical, inputs, staged, value) == previous[name])
         result[name] = work.key(canonical, inputs, staged, task_plan)
     return result
 
@@ -238,7 +244,7 @@ def baseline_intact(root, data):
                allow_failure=True).returncode == 0
 
 
-def context(root, name, meta):
+def context(root, name, meta, *, inspect_plan=True):
     root = Path(root).resolve(strict=True)
     current = branch_name(root)
     data = registry(root)
@@ -264,7 +270,7 @@ def context(root, name, meta):
     elif current == data["branch"] and owner == release and meta.get("mspx_feature_branch") == feature:
         plan = data.get("plan")
         ctx.update(role="release", reason="Prepare the release sync plan")
-        if plan:
+        if plan and inspect_plan:
             members = changes(root)
             ctx["order"] = plan["order"]
             if set(plan["order"]) != set(members) or wrong_owners(members, data):
@@ -272,7 +278,7 @@ def context(root, name, meta):
             elif dirty(root, REGISTRY) or git(root, "ls-files", "--error-unmatch", "--", REGISTRY,
                                               allow_failure=True).returncode:
                 ctx["reason"] = "Commit the release plan before sync"
-            elif plan.get("inputs") != signatures(root, members):
+            elif plan.get("inputs") != signatures(root, members, plan.get("inputs")):
                 ctx["reason"] = "An integrated package changed; review it and update the release plan"
             else:
                 first = kernel().child(root, "openspec", "changes", plan["order"][0], ".mspx-state.json")
@@ -346,9 +352,12 @@ def start(root, release, source=None, branch=None):
             previous = plan.get("order", [])
             require(set(previous) == set(members), "Previous release contains packages outside its plan")
             for name in previous:
-                require(work.Workflow(root, name).ready_for_rollover(),
+                package = work.Workflow(root, name)
+                require(package.ready_for_rollover(),
                         f"Complete verification/certification of {name} before rollover; inspect /mspx-status {name}")
                 folder = f"openspec/changes/{name}/"
+                if package.uses_test_plan:
+                    require_tracked(root, folder + "test-plan.md")
                 require_tracked(root, *(folder + doc for doc in (
                     ".mspx-state.json", ".openspec.yaml", "change.md", "apply-transaction.json",
                     "apply-report.md", "implementation-verification.md", "certification-report.md")))
@@ -452,11 +461,14 @@ def plan_release(root, order, dependencies, resolutions):
             last_published = flow
         else:
             checks = flow.checks()
-            require(checks["approval"] == "pass" and checks["tasks"] == "pass" and
+            require(checks["test_plan"] in ("pass", "legacy") and
+                    checks["approval"] == "pass" and checks["tasks"] == "pass" and
                     (flow.route != "implementation" or checks["design"] == "pass"),
-                    f"Complete proposal, review, approval and planning for {name} before integrating it")
+                    f"Complete proposal, test-plan, review, approval and planning for {name} before integrating it")
             folder = f"openspec/changes/{name}/"
             documents = [".openspec.yaml", ".mspx-state.json", "change.md", "proposal.md", "verify-report.md", "tasks.md"]
+            if flow.uses_test_plan:
+                documents.append("test-plan.md")
             if flow.route == "implementation":
                 documents.append("design.md")
             require_tracked(root, *(folder + doc for doc in documents),
@@ -473,7 +485,7 @@ def plan_release(root, order, dependencies, resolutions):
     else:
         require(baseline_intact(root, data),
                 "Feature PRs must preserve openspec/specs until sync; restore the release baseline")
-    inputs = signatures(root, items)
+    inputs = signatures(root, items, previous.get("inputs"))
     for name in applied:
         require(inputs[name] == previous["inputs"][name], f"Published package changed: {name}")
     edges = []

@@ -29,7 +29,8 @@ if yaml is not None:
         sys.path.insert(0, scripts)
     from case_index import CaseIndex, case_paths, read_snapshot
     from case_model import classification, sections
-    from norm_coverage import clauses, definition_error
+    from evidence_markdown import Document
+    from norm_coverage import actions, clauses, definition_error, step_fields
 
     _CONTRACT_SPEC = importlib.util.spec_from_file_location(
         "masterspec_contract_validation", Path(__file__).with_name("contract_validation.py")
@@ -42,6 +43,11 @@ if yaml is not None:
 def dependency_error(scope: str) -> str | None:
     """Check the selected layer's runtime before reading factory artifacts."""
     error = _YAML_IMPORT_ERROR
+    if error is None:
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError as exc:
+            error = str(exc)
     if error is None and scope in ("spec", "code"):
         try:
             from jsonschema import validators
@@ -656,51 +662,22 @@ def paths_of_type(root: Path, relative: str, kind: str) -> list[Path]:
     return result
 
 
-def validate_step_contract(text: str, path: Path) -> list[str]:
-    """Validate the deterministic part of the industrial tc step contract."""
-    errors: list[str] = []
-    lines = markdown_lines(text)
-    headings = headings_in(lines)
-    steps_heading = next((h for h in headings if h.title == "Шаги выполнения"), None)
-    if steps_heading is None:
+def validate_step_contract(document: Document, path: Path) -> list[str]:
+    """Use the same fields as coverage, including in unmarked legacy cases."""
+    if "Шаги выполнения" not in document.sections.values():
         return [f"{path}: missing 'Шаги выполнения' section"]
-    body = section_lines(lines, steps_heading, headings)
-    starts = [
-        index
-        for index, line in enumerate(body)
-        if re.match(r"^\s*\d+\.\s+\*\*Действие:\*\*\s*\S", line)
-    ]
-    if not starts:
+    steps = list(actions(document))
+    if not steps:
         return [f"{path}: no executable steps with '**Действие:**'"]
-    starts.append(len(body))
-    for position, (start, end) in enumerate(zip(starts, starts[1:]), 1):
-        block = "\n".join(body[start:end])
-        action = re.search(r"\*\*Действие:\*\*\s*(.+)", block)
-        test_data = re.search(r"\*\*Тестовые данные:\*\*\s*(.*)", block)
-        expected = re.search(r"\*\*Ожидаемый результат:\*\*\s*(.*)", block)
-        if not action or not clean(action.group(1)):
-            errors.append(f"{path}: step {position} has empty action")
-        if not test_data or not clean(test_data.group(1)):
-            errors.append(f"{path}: step {position} has empty testData")
-        if test_data and re.match(r"^N/A\s*$", test_data.group(1), re.I):
-            errors.append(f"{path}: step {position} testData N/A has no reason")
-        if not expected:
-            errors.append(f"{path}: step {position} has no expectedResult")
-        else:
-            expected_value = clean(expected.group(1))
-            tail = block[expected.end() :]
-            if not expected_value:
-                expected_value = " ".join(
-                    clean(line)
-                    for line in tail.splitlines()
-                    if bullet_body(line) is not None and clean(line)
-                )
-            if not expected_value:
-                errors.append(f"{path}: step {position} has empty expectedResult")
-            elif GENERIC_EXPECTED.search(expected_value):
-                errors.append(
-                    f"{path}: step {position} expectedResult uses a generic phrase without an oracle"
-                )
+    errors = []
+    for position, step in enumerate(steps, 1):
+        try:
+            _, _, expected = step_fields(step.block)
+        except ValueError as exc:
+            errors.append(f"{path}: step {position}: {exc}")
+            continue
+        if GENERIC_EXPECTED.search(expected):
+            errors.append(f"{path}: step {position} expectedResult uses a generic phrase without an oracle")
     return errors
 
 
@@ -723,21 +700,26 @@ def parse_test_cases(paths: list[Path], evidence_functions: set[str] | None = No
         text = path.read_text(encoding="utf-8-sig")
         kind = artifact_type(text)
         criticality = criticality_of(text, path, errors)
+        try:
+            document = Document(text)
+        except ValueError as exc:
+            errors.append(f"{path}: {exc}")
+            continue
+        visible = "\n".join(document.case_lines())
         result.append(
             TestCase(
                 slug=path.stem,
                 kind=kind,
                 criticality=criticality,
                 path=path,
-                function_refs=set(FN_REF.findall("\n".join(markdown_lines(text)))),
-                oe_refs=refs_in([path]),
-                scenario_refs=set(SCN_REF.findall("\n".join(markdown_lines(text)))),
-                fault_refs={(m.group(1), m.group("fault")) for m in FAULT_REF.finditer("\n".join(markdown_lines(text)))},
+                function_refs=set(FN_REF.findall(visible)),
+                oe_refs={(m.group(1), m.group("oe")) for m in OE_REF.finditer(visible)},
+                scenario_refs=set(SCN_REF.findall(visible)),
+                fault_refs={(m.group(1), m.group("fault")) for m in FAULT_REF.finditer(visible)},
             )
         )
-        errors.extend(validate_step_contract(text, path))
+        errors.extend(validate_step_contract(document, path))
 
-        visible = "\n".join(markdown_lines(text))
         descriptions = [heading.title for heading in headings_in(visible.splitlines())]
         descriptions.extend(
             parsed[1] for line in visible.splitlines() if (parsed := field_start(line, ("Путь",)))
@@ -745,7 +727,7 @@ def parse_test_cases(paths: list[Path], evidence_functions: set[str] | None = No
         # A structured path supersedes legacy prose. Diagnostics belong to explicit
         # requirements, not to every negative test or every word "failure" in a title.
         try:
-            labels = sections(text).get("Классификация", [])
+            labels = sections(document).get("Классификация", [])
         except ValueError as exc:
             errors.append(f"{path}: {exc}")
             labels = []
