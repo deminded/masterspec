@@ -81,7 +81,7 @@ class ContractTests(unittest.TestCase):
             req = parsed("set_observation", AUDIT, expect="Причина сохранена в журнале.")
             out, _ = commands.rewrite(CASE, data, records, req)
             self.assertEqual(out, data.replace(records.values[AUDIT]["expect"].encode(), req["expect"].encode()))
-            with patch.object(commands, "step_body", return_value=commands.step_body(
+            with patch.object(commands, "render_step", return_value=commands.render_step(
                     "Другая команда.", records.values[STEP]["data"], ["- audit: Иное. -> " + LIMIT])):
                 with self.assertRaisesRegex(commands.Problem, "meaning"):
                     commands.rewrite(CASE, data, records, req)
@@ -245,6 +245,28 @@ class DraftTests(unittest.TestCase):
         preview = editor.edit(self.root, "send", self.req())
         self.assertEqual(preview["consumer_steps"], {LIMIT: [STEP, "tc-int-old#invalid-page"]})
         self.assertEqual(list(preview["review_required"]), [AUDIT])
+
+    def test_manual_paste_after_typed_edit_cannot_merge_two_observations(self):
+        text = "Метаданные: идентификатор принят, статус OPEN."
+        applied = self.submit(self.req("set_observation", RESPONSE, expect=text))
+        self.assertEqual(applied["impact"], {AUDIT: ["depends_on"], RESPONSE: ["expect"]})
+        original = self.change.read_bytes()
+        self.assertEqual(original.count(text.encode()), 1)
+        for tail in (" - request_id: Получен номер.", " – status: HTTP 403."):
+            with self.subTest(tail=tail):
+                req = self.req("set_observation", RESPONSE, expect=text + tail)
+                with self.assertRaises(commands.Problem) as exc:
+                    editor.edit(self.root, "send", req)
+                self.assertEqual(exc.exception.detail["code"], "invalid_evidence")
+                self.assertEqual(self.change.read_bytes(), original)
+                self.change.write_bytes(original.replace(text.encode(), (text + tail).encode()))
+                snapshot = self.snapshot()
+                with self.assertRaisesRegex(ValueError, "each field or observation"):
+                    editor.read(self.root, "send", "tc-int-demo")
+                report = self.c.cli("coverage", ok=False)
+                self.assertRegex(json.dumps(report), r"md-v1 line \d+: start each field or observation")
+                self.assertEqual(snapshot, self.snapshot())
+                self.change.write_bytes(original)
 
     def test_repeated_operations_reuse_the_section_and_track_cumulative_impact(self):
         self.submit(self.req())

@@ -7,7 +7,8 @@ import re
 
 from change_projection import apply_block, body_start
 from evidence_markdown import Document
-from evidence_profile import ADDRESS, IDENTIFIER, SLUG, STEP_ID, deadlines, profile, steps
+from evidence_profile import (ADDRESS, IDENTIFIER, SLUG, STEP_ID, deadlines, profile, render_deadline,
+                              render_observation, render_step, steps)
 
 API = "evidence-edit/v1"
 OWNER = rf"(?:nfr|tc-int|tc-acc)-{SLUG}"
@@ -169,15 +170,6 @@ def decode(slug: str, data: bytes) -> Records:
     return Records(values, lines)
 
 
-def observation(name, expect, refs, depends_on):
-    tail = " (зависит от " + ", ".join(depends_on) + ")" if depends_on else ""
-    return f"- {name}{tail}: {expect} -> " + (" -> ".join(refs) if refs else "—")
-
-
-def step_body(action, data, observations):
-    return f"Действие: {action}\n\nДанные: {data}\n\n" + "\n".join(observations)
-
-
 def initialize(data: bytes, records: Records, request: dict) -> bytes:
     if records.slot is None:
         raise Problem("already_exists", "target", "Initialization requires an empty ADDED draft", "read")
@@ -185,7 +177,7 @@ def initialize(data: bytes, records: Records, request: dict) -> bytes:
     blocks, expected = [], {}
     for norm in request.get("norms", []):
         expected[f"{slug}#{norm['id']}"] = {"deadline_s": norm["deadline_s"]}
-        blocks.append(f"## НФТ {norm['id']}\n\ndeadline_s: {norm['deadline_s']}")
+        blocks.append(f"## НФТ {norm['id']}\n\n{render_deadline(norm['deadline_s'])}")
     for step in request.get("steps", []):
         parent = f"{slug}#{step['id']}"
         expected[parent] = dict(action=step["action"], data=step["data"])
@@ -193,8 +185,8 @@ def initialize(data: bytes, records: Records, request: dict) -> bytes:
         for obs in step["observations"]:
             key = parent + "/" + obs["id"]
             expected[key] = {field: obs[field] for field in OBS_FIELDS}
-            items.append(observation(obs["id"], **expected[key]))
-        body = step_body(step["action"], step["data"], items)
+            items.append(render_observation(obs["id"], **expected[key]))
+        body = render_step(step["action"], step["data"], items)
         blocks.append(f"## Шаг {step['id']}\n\n{body}")
     text = data.decode()
     newline = "\r\n" if "\r\n" in text else "\n"
@@ -239,7 +231,7 @@ def rewrite(path: str, data: bytes, records: Records, request: dict) -> tuple[by
     operation = "replace-section"
     if slug.startswith("nfr-"):
         section = "## НФТ " + group
-        payload = f"deadline_s: {value['deadline_s']}"
+        payload = render_deadline(value["deadline_s"])
         if prior is None:
             payload = f"{section}\n\n{payload}"
             section = "## НФТ " + next(reversed(records.values)).split("#")[1]
@@ -253,8 +245,8 @@ def rewrite(path: str, data: bytes, records: Records, request: dict) -> tuple[by
                 label, _, text = items[target].partition(": ")
                 items[target] = label + ": " + value["expect"] + text[len(prior["expect"]):]
             else:
-                items[target] = observation(item, **value)
-        payload = step_body(**(records.values[parent] if item else value), observations=items.values())
+                items[target] = render_observation(item, **value)
+        payload = render_step(**(records.values[parent] if item else value), observations=items.values())
     block = dict(path=path, section=section, operation=operation, after=payload)
     try:
         candidate = apply_block(data, block)
