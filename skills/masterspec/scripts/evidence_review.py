@@ -179,7 +179,7 @@ def _current(index, scope, keys, diagnostics):
 def review(before, after, checks, route):
     """Limit the comparison to changed cases, selected steps and affected consumers."""
     selected, ac = select(checks, route)
-    old, new = CaseIndex(before), CaseIndex(after)
+    old, new = CaseIndex(before, baseline=True), CaseIndex(after)
     changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
     owners = {PurePosixPath(path).name.split(".", 1)[0] for path in changed}
     # A legacy sentence can have exactly the same spelling as a typed

@@ -51,7 +51,14 @@ def _clause_item(line: str, kind: str, number: int) -> str:
     if kind in ("rules", "nfr", "fn"):
         # Here a list number precedes the ID. In an algorithm or scenario
         # the number itself is the ID and the very next token is the value.
-        item = re.sub(r"^\d+[.)]\s+", "", item)
+        ordinal = re.match(r"[`*_\d.)]+\s+", item)
+        if ordinal and re.fullmatch(r"\d+[.)]", inline_text(ordinal[0].rstrip())):
+            item = item[ordinal.end():]
+        # The value can touch the colon. Render only the decorated ID,
+        # never the attached literal (including its own markup or sign).
+        decorated = re.match(rf"[`*_]+{LABELS[kind]}[`*_]+(?=[:|—–])", item)
+        if decorated and re.fullmatch(LABELS[kind], clean := inline_text(decorated[0])):
+            return clean + item[decorated.end():]
     head = re.match(r"[^\s|]+", item)
     if kind not in LABELS or not head or re.fullmatch(r"(?:[^\W_]|[.:)—–-])+", head[0]):
         return item
@@ -74,12 +81,15 @@ def _clause_item(line: str, kind: str, number: int) -> str:
         probe = inline_text(probe)
     probe = re.sub(r"^(?:>\s*|\[[ xX]\]\s+|[-+*]\s+|#{1,6}\s+|\|\s*)+", "", probe)
     suspect = re.sub(r"[`*_~\\]", "", probe).lstrip("[ ")
+    if kind in ("rules", "nfr", "fn"):
+        suspect = re.sub(r"^(?:\d+[.)]\s*)+", "", suspect)
     if re.match(label, suspect) and not re.match(rf"{label}(?=\s|$|{DELIMITER})", item):
         raise ValueError(f"line {number}: ambiguous {kind} label. Put the plain ID and separator before the text.")
     return item
 
 
-def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None) -> dict[str, list[str]]:
+def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None,
+                 *, baseline=False) -> dict[str, list[str]]:
     """Keep each occurrence, including an empty definition next to a valid one."""
     kind = slug.split("-", 1)[0]
     parts = {}
@@ -89,7 +99,7 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
     document = Document(data.decode("utf-8-sig"))
     if kind == "nfr" and profile(document.source, slug):
         return {f"{slug}#{key}": [f"deadline_s: {seconds}"]
-                for key, (seconds, _) in deadlines(document).items()}
+                for key, (seconds, _) in deadlines(document, old_spacing=baseline).items()}
     for pos, line in enumerate(document.lines):
         if pos in document.heading_tails:
             continue
@@ -163,9 +173,9 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
             for key, entries in parts.items()}
 
 
-def clauses(slug: str, data: bytes, *, reject_duplicates: bool = False) -> dict[str, str]:
+def clauses(slug: str, data: bytes, *, reject_duplicates: bool = False, baseline=False) -> dict[str, str]:
     result = {}
-    for key, entries in _definitions(slug, data).items():
+    for key, entries in _definitions(slug, data, baseline=baseline).items():
         if reject_duplicates and len(entries) > 1:
             raise ValueError(f"ambiguous clause: {key}")
         result[key] = "\n".join(entries)
@@ -248,7 +258,7 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
             continue
         old_invalid, new_invalid = {}, {}
         with source_location(path):
-            old = _definitions(slug, baseline.get(path, b""), old_invalid)
+            old = _definitions(slug, baseline.get(path, b""), old_invalid, baseline=True)
             new = _definitions(slug, data, new_invalid)
         for key in sorted(old.keys() | new.keys() | old_invalid.keys() | new_invalid.keys()):
             if old.get(key) != new.get(key) or old_invalid.get(key) != new_invalid.get(key):
@@ -562,8 +572,9 @@ def fault_sources(after: Snapshot, ref: str, tc: str) -> list[str]:
 class SourceIndex:
     """Resolve the same projected definitions for the route, case inventory and surfaces."""
 
-    def __init__(self, snapshot: Snapshot):
+    def __init__(self, snapshot: Snapshot, *, baseline=False):
         self.data = snapshot
+        self.baseline = baseline
         self.paths = {}
         self.duplicates = set()
         for name in snapshot:
@@ -612,7 +623,7 @@ class SourceIndex:
         if slug not in self._clauses:
             path = self.source(slug)
             with source_location(path):
-                self._clauses[slug] = clauses(slug, self.data[path], reject_duplicates=True)
+                self._clauses[slug] = clauses(slug, self.data[path], reject_duplicates=True, baseline=self.baseline)
         return self._clauses[slug]
 
     def active_source(self, ref: str, factory: str | None = None, *, kind: str = "source") -> dict:

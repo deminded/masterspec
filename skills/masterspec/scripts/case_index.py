@@ -95,8 +95,8 @@ def fault_rows(path: str, data: bytes):
 
 
 class CaseIndex(SourceIndex):
-    def __init__(self, snapshot: Snapshot):
-        super().__init__(snapshot)
+    def __init__(self, snapshot: Snapshot, *, baseline=False):
+        super().__init__(snapshot, baseline=baseline)
         self.cases = {}
 
     def prior_case(self, name: str) -> Case:

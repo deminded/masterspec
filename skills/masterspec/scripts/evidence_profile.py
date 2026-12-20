@@ -205,9 +205,9 @@ def steps(document: Document, *, old_spacing=False) -> tuple[Step, ...]:
     return tuple(result)
 
 
-def deadlines(document: Document) -> dict[str, tuple[int, int]]:
+def deadlines(document: Document, *, old_spacing=False) -> dict[str, tuple[int, int]]:
     result = {}
-    for key, start, raw in _blocks(document, "НФТ", rf"NFR-{IDENTIFIER}"):
+    for key, start, raw in _blocks(document, "НФТ", rf"NFR-{IDENTIFIER}", old_spacing=old_spacing):
         deadline = re.fullmatch(r"deadline_s: ([1-9][0-9]*)", raw[0][1])
         require(len(raw) == 1 and deadline, f"md-v1 line {raw[-1][0]}: {key}: expected one positive deadline_s")
         result[key] = (int(deadline[1]), raw[0][0])

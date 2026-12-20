@@ -638,7 +638,7 @@ class PlanWorkflowTests(unittest.TestCase):
         c.staged()
         c.write_route()
 
-    def prepare_observations(self, *, history=False, extra_blanks=False):
+    def prepare_observations(self, *, history=False, extra_blanks=False, spaced_deadline=False):
         c = self.c
         c.fixture(open_release=False)
         example = Path(__file__).resolve().parents[2] / "examples/evidence-md-v1"
@@ -646,6 +646,8 @@ class PlanWorkflowTests(unittest.TestCase):
             body = path.read_text(encoding="utf-8")
             if extra_blanks and path.name == "tc-int-demo.md":
                 body = body.replace("\nДанные:", "\n\nДанные:").replace("\n- audit", "\n\n- audit")
+            if spaced_deadline and path.name == "nfr-demo.md":
+                body = body.replace("\ndeadline_s:", "\n\ndeadline_s:")
             if history and path.name == "tc-int-demo.md":
                 body = body.replace("\n\n## Шаг invalid-page",
                                     "\n| history | observe | -> nfr-demo/NFR-AUDIT-01 | Причина отказа |\n\n## Шаг invalid-page")
@@ -856,6 +858,25 @@ status: draft
             {"path": path, "before_sha256": old, "after_sha256": flow.file_hash(c.specs / path)}]}))
         c.cli("record", "sync")
         c.commit("Publish the revised steps")
+
+    def test_replace_section_can_repair_old_deadline_spacing_with_an_existing_consumer(self):
+        self.prepare_observations(spaced_deadline=True)
+        c = self.c
+        path = "01-requirements/03-nfr/nfr-demo.md"
+        limit = "nfr-demo#NFR-AUDIT-01"
+        step = "tc-int-demo#invalid-page"
+        c.staged(outcome="deadline_s: 5")
+        draft = c.change / "change.md"
+        c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, path)
+                .replace("function | fn-send", "nfr | nfr-demo").replace("## Delivery", "## НФТ NFR-AUDIT-01"))
+        c.write_route("nfr-demo")
+        c.start_review(f"{limit}, {step}, tc-flt-validation/FLT-003")
+        report = c.cli("coverage", "--test-plan")
+        self.assertEqual(report["clauses"], [])
+        self.assertFalse(report["evidence"]["review_required"])
+        self.assertEqual(report["evidence"]["facts"][step + "/audit"]["deadlines"], {limit: 5})
+        c.write_review()
+        self.assertEqual(c.cli("record", "review")["next"], "approval")
 
     def test_replace_section_can_repair_a_previously_legal_observation_list(self):
         self.prepare_observations(extra_blanks=True)

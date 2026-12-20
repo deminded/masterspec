@@ -57,6 +57,27 @@ def clauses(record):
             forms.update(h1=("", "\n==="), h2=("", "\n---"))
         if slug.startswith(("alg-", "scn-")):
             forms = {"item": ("", "")}
+        else:
+            for marker in ("**1.**", "`1.`", "__2)__", "1."):
+                for wrap in ("", "**", "`"):
+                    test = f"ordinal-norm/{label}/{marker}/{wrap}"
+                    formatted = f"## {section}\n\n{marker} {wrap}{label}{wrap}:5 секунд.\n"
+                    repaired = f"## {section}\n\n- {label}: 5 секунд.\n"
+                    before = {path: formatted.encode()}
+                    try:
+                        repair = norms.clause_changes(before, {path: repaired.encode()})
+                        after = {path: formatted.replace(":5", ":8").encode()}
+                        changed = norms.clause_changes(before, after)
+                        errors = norms.check_coverage(before, after, "")
+                    except ValueError as exc:
+                        record(test, "unexpected_refusal", str(exc))
+                        continue
+                    if not repair and changed == {address: "modified"} and any(
+                            e.startswith(address + ": changed clause") for e in errors):
+                        record(test, "preserved")
+                    else:
+                        record(test, "wrong_refusal" if errors else "unsafe_green",
+                               {"repair": repair, "delta": changed, "errors": errors})
         for name, (prefix, tail) in forms.items():
             for style, title, supported in labels(label, sign):
                 test = f"norm/{label}/{name}/{style}"
