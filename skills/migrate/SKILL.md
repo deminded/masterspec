@@ -3,6 +3,7 @@ name: migrate
 description: >
   Получить план перехода тест-кейсов фабрики на профиль 4.2, выгрузить блоки для дельты
   или применить просмотренный план до открытия релиза.
+  Проверить перенос сроков НФТ и результатов шагов в md-v1 по запросу evidence.
   Переразложить отдельный артефакт фабрики на текущую schema-first / нотационную форму:
   api/data → машинный сайдкар (OpenAPI/AsyncAPI/JSON Schema), scn → notation, alg → form.
   Трансформация ФОРМЫ без обогащения — содержание артефакта уже полно, migrate детерминированно
@@ -13,7 +14,7 @@ when_to_use: >
   перевести артефакт на schema-first форму, догенерировать машинный сайдкар к готовой спеке
   (api/data без sidecar), определить notation сценария или form алгоритма, переразложить legacy
   md-first артефакт (api-, data-, scn-, alg-) на текущую форму, migrate scn/alg
-argument-hint: "cases [--case <slug>]... [--decisions <путь.yaml>] [--apply <fingerprint> | --format change] | sidecar <путь-от-openspec/specs> [--apply <fingerprint>] | artifact=<путь к .md> | factory=<путь к папке фабрики> [dry-run]"
+argument-hint: "cases [--case <slug>]... [--decisions <путь.yaml>] [--apply <fingerprint> | --format change] | evidence [--slug <slug>]... [--apply <fingerprint>] | sidecar <путь-от-openspec/specs> [--apply <fingerprint>] | artifact=<путь к .md> | factory=<путь к папке фабрики> [dry-run]"
 allowed-tools:
   - Read
   - Write
@@ -22,6 +23,14 @@ allowed-tools:
 ---
 
 # mspx:migrate — переразложение формы артефакта
+
+Для `evidence` открой [правила пилота](../masterspec/references/evidence-edit.md#миграция).
+Запусти `python "<kernel>/scripts/evidence_edit.py" --root "<project>" migrate`
+с аргументами после `evidence`. Покажи `manual`, исходные связи, диффы, потребность
+в вычитке и `fingerprint`. При `preview_only` доступна только инвентаризация.
+До первого релиза применяй просмотренный набор только по явным `--slug` и `--apply`.
+При `partial` покажи `unrestored` и `backups`. При `reindex_required` после переноса
+пересобери индекс. Заверши эту команду без запуска других режимов миграции.
 
 При `cases` используй [порядок миграции тест-кейсов](../masterspec/references/test-management.md#миграция-фабрики).
 Вызови `python "<kernel>/scripts/release_flow.py" --root "<project>" migrate-cases`

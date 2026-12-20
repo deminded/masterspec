@@ -134,6 +134,7 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
         self.assertEqual(read_snapshot(self.specs), before)
         fixtures.flow.release.start(self.root, "one")
+        self.assertIn("before release start", migrate(self.root, selection)["preview_only"])
         with self.assertRaisesRegex(ValueError, "before release start"):
             migrate(self.root, selection, token)
         self.assertEqual(read_snapshot(self.specs), before)

@@ -118,6 +118,7 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(preview["impact"], {AUDIT: ["sources"]})
         self.assertEqual(preview["clauses"], {LIMIT: "modified"})
+        self.assertEqual(preview["consumer_steps"], {LIMIT: [STEP]})
         self.assertEqual(preview["before"]["deadline_s"], 5)
         self.assertEqual(preview["after"]["deadline_s"], 8)
         self.assertEqual(set(preview["review_required"]), {AUDIT})
@@ -128,6 +129,17 @@ class DraftTests(unittest.TestCase):
         self.assertEqual((repeat["status"], repeat["replay"]), ("unchanged", True))
         self.assertEqual(editor.edit(self.root, "send", self.req())["status"], "unchanged")
         self.assertEqual(written, self.snapshot())
+
+    def test_mixed_factory_includes_numbered_steps_without_inventing_observations(self):
+        old = (DEMO / CASE).read_text(encoding="utf-8").split("## Шаг invalid-page")[0]
+        old = old.replace("tc-int-demo", "tc-int-old").replace("evidence: md-v1\n", "")
+        old += ("## Шаги выполнения\n1. **Действие:** Сверьте причину. <!-- step:invalid-page -->\n"
+                "   **Тестовые данные:** Номер запроса.\n"
+                f"   **Ожидаемый результат:** Причина в журнале аудита. -> {LIMIT}\n")
+        self.c.write(self.c.specs / CASE.replace("tc-int-demo", "tc-int-old"), old)
+        preview = editor.edit(self.root, "send", self.req())
+        self.assertEqual(preview["consumer_steps"], {LIMIT: [STEP, "tc-int-old#invalid-page"]})
+        self.assertEqual(list(preview["review_required"]), [AUDIT])
 
     def test_repeated_operations_reuse_the_section_and_track_cumulative_impact(self):
         self.submit(self.req())
@@ -141,7 +153,8 @@ class DraftTests(unittest.TestCase):
         last = self.submit(self.req("set_step", STEP, data="page_size=160"))
         self.assertEqual(set(last["impact"]), {extra, RESPONSE, AUDIT})
         new = "nfr-demo#NFR-SECOND-02"
-        self.submit(self.req("add_deadline", new, deadline_s=3))
+        gap = self.submit(self.req("add_deadline", new, deadline_s=3))
+        self.assertEqual(gap["consumer_steps"], {new: []})
         self.submit(self.req("set_deadline", new, deadline_s=9))
         blocks = diff_blocks(self.change.read_text(encoding="utf-8"))
         self.assertEqual([b["path"] for b in blocks], [suite.fixtures.TARGET, NFR, CASE, NFR])

@@ -79,8 +79,10 @@ def load_draft(root: Path, name: str) -> Draft:
         require(set(files) == {"change.md"} and not list(diff_entries(flow.change_text))
                 and files["change.md"].decode("utf-8-sig") == flow.change_text, "Expected an empty draft")
         baseline = current = spec_slice(flow.specs, review=True)
-    context = revision([str(flow.root), name, flow.branch, flow.read_meta(), flow.state,
-                        workflow.file_hash(flow.change / "proposal.md"), hashes(baseline)])
+    supporting = [flow.meta, flow.state_file, flow.change / "proposal.md", flow.change / "test-plan.md",
+                  *flow.change.glob("route-run-*.md")]
+    context = revision([str(flow.root), name, flow.branch, flow.state,
+                        {p.name: workflow.file_hash(regular(p)) for p in supporting if p.exists()}, hashes(baseline)])
     return Draft(flow, files, baseline, current, context)
 
 
@@ -173,6 +175,8 @@ def inspect(draft, slug):
     if not re.fullmatch(OWNER, slug):
         raise Problem("unknown_target", "slug", "Expected nfr-*, tc-int-* or tc-acc-*", "read")
     index = CaseIndex(draft.current)
+    if slug not in index.paths or slug in index.duplicates:
+        raise Problem("unknown_target", "slug", f"Unknown or ambiguous owner {slug}", "read")
     path = index.source(slug)
     folder = "01-requirements/03-nfr/" if slug.startswith("nfr-") else TC_DIRS[int(slug.startswith("tc-int-"))]
     require(path.startswith(folder), f"{path}: unexpected folder for {slug}")
@@ -237,7 +241,11 @@ def prepare(draft, path, kind, records, request, ticket):
     combined = review(draft.baseline, after, {}, "")
     if combined["errors"]:
         raise Problem("invalid_evidence", "change", "\n".join(combined["errors"]), "review_change")
-    result.update(clauses=clause_changes(draft.current, after),
+    clauses = clause_changes(draft.current, after)
+    # Older numbered steps still contribute to the route even without their
+    # own observation addresses. An empty consumer list is an open gap.
+    matrix = CaseIndex(after).trace()["by_source"] if clauses else {}
+    result.update(clauses=clauses, consumer_steps={key: matrix.get(key, []) for key in clauses},
                   impact={key: value["changes"] for key, value in delta["observations"].items() if value["changes"]},
                   review_required=combined["review_required"], next="route_and_test_plan")
     return result, data if block else None
@@ -295,7 +303,7 @@ def main(argv=None):
     except MigrationError as exc:
         print(json.dumps(dict(api=API, **exc.report)), file=sys.stderr)
         return 1
-    except (ValueError, OSError, KeyError, workflow.yaml.YAMLError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, workflow.yaml.YAMLError) as exc:
         detail = exc.detail if isinstance(exc, Problem) else dict(
             code="invalid_input", field="change", message=str(exc), next="inspect")
         print(json.dumps(dict(api=API, status="blocked", target=detail.get("target", target), error=detail)),

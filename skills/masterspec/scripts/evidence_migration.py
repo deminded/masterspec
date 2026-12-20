@@ -170,10 +170,16 @@ def migrate(root: Path, selected=(), approval=None):
                          {p: workflow.digest(body) for p, body in source.items()},
                          {p: workflow.digest(body) for p, body in replacements.items()})
     status = "review" if unresolved else "planned" if replacements else "unchanged"
+    reindex = any(row.get("status") == "actual" and row["action"] == "draft" for row in entries)
     report = dict(status=status, files=entries, changed=len(replacements), manual=unresolved, fingerprint=token,
-                  review_required=affected, reindex_required=any(row.get("status") == "actual"
-                  and row["action"] == "draft" for row in entries))
+                  review_required=affected, reindex_required=reindex)
     if approval is None:
+        if replacements:
+            try:
+                workflow.release.require_pre_release(root)
+            except (ValueError, OSError) as exc:
+                # Inspection is also useful on snapshots without a Git checkout.
+                report["preview_only"] = str(exc)
         return report
     if not selected or unresolved:
         raise Problem("manual_review", "slug", "Select only inspected, unambiguous documents with --slug", "inventory")
