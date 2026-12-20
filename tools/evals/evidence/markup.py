@@ -118,9 +118,26 @@ def legacy(record):
         record(test, status, {"links": links, "errors": case.errors})
 
     for gap in (" ", "\n   ", "<br>", "\n   - ", "\n\n   ", "\n   > "):
-        for stub in ("TODO: проверить срок.", "DEFERRED", "**OPEN**", "`TBD`", "MIGRATE-TODO",
+        for stub in ("TODO: проверить срок.", "DEFERRED", "**OPEN**", "`TBD`", "MIGRATE-TODO", "...", "…",
                      "[DEFERRED](todo.md)", "<a href='task'>TODO</a>"):
             result(f"pending/{gap!r}/{stub}", f" Множества совпадают. -> {AC}{gap}{stub} -> {LIMIT}", False)
+    # A fully populated row for the AC must not lend its outcome to the NFR.
+    for arrow in ("->", "→"):
+        basis = f"{arrow} {LIMIT}"
+        ac = f"Множества совпадают. -> {AC}"
+        result(f"header/md/{arrow}", f"\n\n   | Итог | Срок {basis} |\n   |---|---|\n   | {ac} | |", False)
+        for start, end in (("<tr><th>", "</th></tr>"), ("<thead><tr><td>", "</td></tr></thead>"),
+                           ("<caption>", "</caption>")):
+            result(f"header/html/{start}/{arrow}", f"\n\n   <table>{start}Срок {basis}{end}"
+                   f"<tr><td>{ac}</td></tr></table>", False)
+    for label in ("№", "№ п/п", "#", "Номер строки", "Код", "Число записей"):
+        for value in ("", "30 минут"):
+            valid = bool(value) or label in ("Код", "Число записей")
+            result(f"ordinal/md/{label}/{value}", f"\n\n   | {label} | Итог | Основание |\n   |---|---|---|\n"
+                   f"   | 1 | {value} | -> {LIMIT} -> {AC} |", valid)
+            result(f"ordinal/html/{label}/{value}", f"\n\n   <table><tr><th>{label}</th><th>Итог</th>"
+                   f"<th>Основание</th></tr><tr><td>1</td><td>{value}</td><td> -> {LIMIT} -> {AC}</td></tr></table>",
+                   valid)
     for title in ("", "**Таблица 1. Сверка**", "Результаты обработки", "`Сводка`"):
         preface = ("\n\n   " + title if title else "") + "\n\n   "
         for value, status, valid in (("", "", False), ("успешно", "корректно", False),

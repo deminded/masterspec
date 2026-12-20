@@ -80,7 +80,13 @@ class Paragraph(NamedTuple):
     end: int
     text: str
     prose: str  # Links and table headings masked at the same offsets as in text.
-    rows: tuple[tuple[int, int], ...] = ()  # body row spans, in characters
+    rows: tuple[tuple[int, int], ...] = ()  # independent table rows and labels, in characters
+
+
+def ordinal_column(title: str) -> bool:
+    """A row locator cannot stand in for the result. Counts and codes can."""
+    name = " ".join(title.casefold().strip(" .:").split())
+    return bool(re.fullmatch(r"(?:№|#|no|n|номер|п\s*/?\s*п)(?:\s*(?:п\s*/?\s*п|строки|шага|позиции))?", name))
 
 
 class _HTML(HTMLParser):
@@ -94,6 +100,10 @@ class _HTML(HTMLParser):
         self.code_depth = 0
         self.links = 0
         self.headers = 0
+        self.columns = set()
+        self.column = 0
+        self.ordinal = False
+        self.cell_start = None
         self.fragment()
 
     def fragment(self):
@@ -104,6 +114,9 @@ class _HTML(HTMLParser):
         self.prose = []
         self.rows = []
         self.row_start = None
+        self.header_start = 0 if self.headers else None
+        if self.cell_start is not None:
+            self.cell_start = 0
 
     def newline(self):
         if not self.hidden:
@@ -117,6 +130,8 @@ class _HTML(HTMLParser):
 
     def paragraph(self, end):
         self.finish_row()
+        if self.header_start is not None:
+            self.rows.append((self.header_start, len(self.parts)))
         rows = ()
         if self.rows:
             offsets = list(accumulate(map(len, self.parts), initial=0))
@@ -131,9 +146,16 @@ class _HTML(HTMLParser):
             if tag in ("br", "hr"):
                 self.newline()
             return
+        if tag == "table":
+            self.columns.clear()
         if tag == "tr":
             self.finish_row()
             self.newline()
+            self.column = 0
+        if tag in ("td", "th"):
+            self.cell_start = len(self.parts)
+            self.ordinal = self.column in self.columns
+            self.column += 1
         if tag == "td" and not self.hidden and not self.headers and self.row_start is None:
             self.row_start = len(self.parts)
         if tag == "code":
@@ -141,6 +163,8 @@ class _HTML(HTMLParser):
         if tag == "a":
             self.links += 1
         if tag in ("th", "thead", "caption"):
+            if not self.headers:
+                self.header_start = len(self.parts)
             self.headers += 1
         if (self.hidden or tag in ("pre", "script", "style", "textarea", "template", "title", "head")
                 or "hidden" in attrs or str(attrs.get("aria-hidden")).lower() == "true"
@@ -149,12 +173,22 @@ class _HTML(HTMLParser):
             self.hidden.append(tag)
 
     def handle_endtag(self, tag):
+        if tag in ("th", "td") and self.cell_start is not None:
+            if self.headers and ordinal_column("".join(self.parts[self.cell_start:])):
+                self.columns.add(self.column - 1)
+            self.ordinal = False
+            self.cell_start = None
         if tag == "code" and self.code_depth:
             self.code_depth -= 1
         if tag == "a" and self.links:
             self.links -= 1
         if tag in ("th", "thead", "caption") and self.headers:
             self.headers -= 1
+            if not self.headers:
+                # Keep the address for the old-obligation ledger, but check it
+                # against the masked label alone, never a body row.
+                self.rows.append((self.header_start, len(self.parts)))
+                self.header_start = None
         if self.hidden and self.hidden[-1] == tag:
             self.hidden.pop()
         if tag in ("tr", "table"):
@@ -168,7 +202,7 @@ class _HTML(HTMLParser):
             # boundaries (<br>, cells and blocks) are emitted separately.
             data = data.replace("\n", " ")
             self.parts.append(data)
-            self.prose.append(" " * len(data) if self.links or self.headers else data)
+            self.prose.append(" " * len(data) if self.links or self.headers or self.ordinal else data)
 
     def block(self, token):
         self.fragment()
@@ -228,7 +262,7 @@ def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[s
                 parts[wrap] = prose[wrap] = "\n"
             wrap = None
         parts.append(value)
-        prose.append(" " * len(value) if linked or html.links or html.headers else value)
+        prose.append(" " * len(value) if linked or html.links or html.headers or html.ordinal else value)
     return html.paragraph(token.map[1]), comments
 
 
@@ -256,6 +290,8 @@ class Document:
         tokens = parser().parse("\n".join(lines) + "\n", self.env)
         step_start = None
         html = _HTML()
+        ordinals = set()
+        column = 0
         for i, token in enumerate(tokens):
             # Markdown blocks between raw HTML tags are still children of
             # the enclosing container. Mask them for line-based consumers
@@ -305,22 +341,30 @@ class Document:
                 # Table labels do not establish an outcome, but any explicit
                 # references in them must survive a later comparison.
                 cell = tokens[i - 1].type
+                if cell in ("td_open", "th_open"):
+                    column += 1
                 if cell == "th_open":
+                    if ordinal_column(paragraph.text):
+                        ordinals.add(column)
                     if "->" not in paragraph.text and "→" not in paragraph.text:
                         continue
-                    paragraph = Paragraph(paragraph.end, paragraph.text, " " * len(paragraph.text))
+                if cell == "th_open" or cell == "td_open" and column in ordinals:
+                    paragraph = paragraph._replace(prose=" " * len(paragraph.text))
                 if cell in ("td_open", "th_open") and begin in self.paragraphs:
                     left = self.paragraphs[begin]
                     paragraph = Paragraph(paragraph.end, left.text + "\n" + paragraph.text,
                                           left.prose + "\n" + paragraph.prose)
-                if cell == "td_open":
+                if cell in ("td_open", "th_open"):
                     paragraph = paragraph._replace(rows=((0, len(paragraph.text)),))
                 self.paragraphs[begin] = paragraph
                 if begin in self.list_items:
                     self.item_comments[begin] = comments
-            elif token.type == "table_open" and token.level:
-                self.nested_tables.add(token.map[0])
+            elif token.type == "table_open":
+                ordinals.clear()
+                if token.level:
+                    self.nested_tables.add(token.map[0])
             elif token.type == "tr_open" and not html.hidden:
+                column = 0
                 self.table_rows.add(token.map[0])
             elif token.type in ("fence", "code_block"):
                 begin, end = token.map

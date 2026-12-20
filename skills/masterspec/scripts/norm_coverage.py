@@ -286,6 +286,7 @@ class StepBlock(NamedTuple):
     text: str
     prose: str
     rows: tuple[tuple[int, int], ...] = ()
+    nested_bases: frozenset[int] = frozenset()
 
 
 class Action(NamedTuple):
@@ -347,19 +348,28 @@ def actions(text: str | Document, *, strict: bool = False, old_spacing=False):
         # A list item's line range also includes invisible definitions, raw
         # HTML and examples. Only its paragraphs can supply fields or links.
         end = _action_end(document, index)
-        paragraphs = [document.paragraphs[i] for i in range(index, end) if i in document.paragraphs]
+        paragraphs = []
+        nested_bases = set()
         rows = []
         offset = len(prefix[0])
-        for paragraph in paragraphs:
+        for i in range(index, end):
+            if i not in document.paragraphs:
+                continue
+            paragraph = document.paragraphs[i]
+            # A reference explicitly nested under a result item belongs to
+            # that parent. A sibling or a new paragraph gets no such credit.
+            if i in document.list_depth and document.list_depth[i] > document.list_depth[index] + 2:
+                nested_bases.add(offset)
+            paragraphs.append(paragraph)
             rows.extend((offset + a, offset + b) for a, b in paragraph.rows)
             offset += len(paragraph.text) + 1
         block = StepBlock(prefix[0] + "\n".join(p.text for p in paragraphs),
-                          prefix[0] + "\n".join(p.prose for p in paragraphs), tuple(rows))
+                          prefix[0] + "\n".join(p.prose for p in paragraphs), tuple(rows), frozenset(nested_bases))
         # A misindented numbered neighbour can be a lazy continuation in
         # CommonMark. It must not finish the preceding step's paragraph.
         if paragraphs[-1].end > end and (cut := re.search(r"\n[ \t]*\d+[.)]\s+", block.text)):
             block = StepBlock(block.text[:cut.start()], block.prose[:cut.start()],
-                              tuple((a, b) for a, b in rows if b <= cut.start()))
+                              tuple((a, b) for a, b in rows if b <= cut.start()), block.nested_bases)
         yield Action(index, anchors, block, "\n".join(lines[index:min(end, paragraphs[-1].end)]))
 
 
@@ -388,7 +398,9 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
         raise ValueError(f"{sorted(misplaced)}: missing fault reference on the linked step result")
     # A linked placeholder is still pending. Check visible labels before
     # masking link text, without reserving words inside a valid address.
-    if OPEN_RESULT.search(EVIDENCE.sub(" ", fields[3])):
+    # Test a detached ellipsis before masking its neighbour. An ellipsis
+    # attached to a reference is also legal sentence punctuation.
+    if OPEN_RESULT.search(EVIDENCE.sub(" ", fields[3])) or re.search(r"(?<!\w)(?:…|\.{3,})(?!\w)", fields[3]):
         raise ValueError("a pending check is not an observable result: resolve it or move it to an open question")
     # Mask the whole reference, including its arrow when the ID is linked.
     observation = list(step.prose[fields.start(3):])
@@ -404,10 +416,20 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
         if EVIDENCE.search(block[start:end]) and not substantive(row, outcome=True):
             raise ValueError("table row with a basis needs an observable result")
         observation[a:b] = row
-    # Do not let a second placeholder turn the first one into a sentence.
-    # Pure address continuations are allowed in old steps with a real outcome.
-    parts = [s for s in "".join(observation).splitlines() if s.strip(DECORATION)]
-    if not parts or any(not substantive(s, outcome=True) for s in parts):
+    # Soft wraps are already joined. Each remaining boundary starts an
+    # independent assertion, even when it contains only a reference.
+    visible = "".join(observation)
+    found = False
+    pos = 0
+    for part in visible.split("\n"):
+        end = pos + len(part)
+        standalone = fields.start(3) + pos not in step.nested_bases
+        if part.strip(DECORATION) or (standalone and EVIDENCE.search(fields[3][pos:end])):
+            if not substantive(part, outcome=True):
+                raise ValueError("missing, generic or reference-only text is not an observable result")
+            found = True
+        pos = end + 1
+    if not found:
         raise ValueError("missing, generic or reference-only text is not an observable result")
     return fields[1].strip(), fields[2].strip(), fields[3].strip()
 

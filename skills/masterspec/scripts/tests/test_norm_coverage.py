@@ -45,6 +45,28 @@ AFTER = {**BASE, ALG: BASE[ALG].replace(b"1.", "1\n   и не больше 100."
 
 
 class CoverageTests(unittest.TestCase):
+    def test_header_ordinal_and_separate_empty_assertions_carry_debt_but_cannot_cover(self):
+        start = CASE + STEP.partition("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
+        real = f"Отказ 403. -> {FAULT}"
+        for result in (
+            f"\n\n   | Итог | Срок -> {KEY} |\n   |---|---|\n   | {real} | |",
+            f"\n\n   <table><caption>Срок -> {KEY}</caption><tr><td>{real}</td></tr></table>",
+            f"\n\n   <table><tr><th>Срок -> {KEY}</th><td>{real}</td></tr></table>",
+            f"\n\n   | № | Итог | Основание |\n   |---|---|---|\n   | 1 | | -> {KEY} -> {FAULT} |",
+            f"\n\n   <table><tr><th>№</th><th>Итог</th></tr><tr><td>1</td><td> -> {KEY} -> {FAULT}</td></tr></table>",
+            *(f" {real}{gap}{pending} -> {KEY}" for gap in ("\n   - ", "<br>", "\n\n   ")
+              for pending in ("", "...", "…")),
+            f" {real}\n   … -> {KEY}",
+        ):
+            with self.subTest(result=result):
+                unassigned = set()
+                self.assertEqual(resolvable_evidence(start + result, unassigned=unassigned), {})
+                self.assertEqual(unassigned, {KEY, FAULT})
+                self.assertIn("observable result", " ".join(check_step({TC: (start + result).encode()}, LINK)))
+        for head, value in (("Число записей", "1"), ("Код", "403")):
+            body = start + f"\n\n   | № | {head} | Основание |\n   |---|---|---|\n   | 1 | {value} | -> {KEY} |"
+            self.assertEqual(resolvable_evidence(body), {"invalid-page": [KEY]})
+
     def test_formatted_definition_prefix_keeps_the_key_and_the_exact_body(self):
         for slug, label, key in (
             ("nfr-window", "## Сроки\n- **`NFR-PERF-01`:**", "NFR-PERF-01"),

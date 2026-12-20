@@ -131,6 +131,7 @@ python tools/evals/evidence/mutations.py dist/mspx-4.2.0.zip --report mutations.
 python tools/evals/evidence/mutations.py dist/mspx-4.2.0.zip --simulate-reader-pass --report independent.json
 python tools/evals/evidence/replay.py dist/mspx-4.2.0.zip --report transition.json
 python tools/evals/evidence/replay.py dist/mspx-4.2.0.zip --last-obligation --report lost-nfr.json
+python tools/evals/evidence/replay.py dist/mspx-4.2.0.zip --nfr-results --report empty-nfr.json
 ```
 
 - Запускайте smoke и `mutations.py` из чистого дерева проверяемой редакции.
@@ -155,7 +156,10 @@ python tools/evals/evidence/replay.py dist/mspx-4.2.0.zip --last-obligation --re
 - `replay.py` создаёт полные сертификаты на `c1f0cbf`. Обычный исход и видимая таблица
   сохраняют `release-complete`. Ещё девять случаев возвращаются на `verify`.
   Для `--last-obligation` используется `9b9c77b` и тестовый сценарий удаления таблицы.
-  В обоих запусках старая реализация действительно выполняет `record certify`,
+  Для `--nfr-results` используется `cb7e900`. Адрес в шапке Markdown или HTML,
+  порядковый номер и многоточие возвращают выпуск на `verify`. Строка с реальным
+  сроком сохраняет сертификат.
+  В каждом запуске старая реализация действительно выполняет `record certify`,
   кандидат читает `status`, а проверка сравнивает Git и байты файлов до и после чтения.
 - Измеряйте длительность полного машинного цикла отдельно от времени вычитки.
   Цель для основного цикла с тестами, сборкой и smoke — пять минут на контрольной

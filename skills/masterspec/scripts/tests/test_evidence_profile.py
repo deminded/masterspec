@@ -441,7 +441,11 @@ class ObservationReviewTest(unittest.TestCase):
         self.assertEqual(resolvable_evidence(text + "успешно<br>корректно"), {})
         self.assertTrue(check_step({CASE: (text + "Отказ<h2>Пример</h2> -> " + FAULT).encode()}, LINK))
         value = text + "Отклонено.\n\n   | Отказ | -> " + FAULT + " |\n   |---|---|\n   | 403 | Проверено |\n"
-        self.assertEqual(resolvable_evidence(value), {"invalid-page": [FAULT]})
+        pending = set()
+        self.assertEqual(resolvable_evidence(value, unassigned=pending), {})
+        self.assertEqual(pending, {FAULT})
+        linked = value.replace("-> " + FAULT, "Основание").replace("Проверено", "-> " + FAULT)
+        self.assertEqual(resolvable_evidence(linked), {"invalid-page": [FAULT]})
 
     def test_move_preserves_both_pairs_even_when_forward_dependency(self):
         first, second = TEXT.splitlines()[-2:]

@@ -787,7 +787,7 @@ class PlanWorkflowTests(unittest.TestCase):
         case.write_bytes(original)
         self.assertEqual(c.cli("status")["next"], "release-complete")
 
-    def prepare_drain(self, *, drop=True, previous_result=None):
+    def prepare_drain(self, *, drop=True, previous_result=None, proposed_result=None):
         c = self.c
         c.fixture(open_release=False)
         path = "02-specifications/08-test-cases/tc-int-drain.md"
@@ -829,6 +829,8 @@ status: draft
         c.commit("Release")
         flow.release.feature(c.root, "send")
         proposed = step if drop else step.replace("Сверьте", "Сопоставьте") + table
+        if proposed_result is not None:
+            proposed = step.partition("**Ожидаемый результат:**")[0] + "**Ожидаемый результат:**" + proposed_result
         c.staged(outcome=proposed)
         draft = c.change / "change.md"
         c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, path)
@@ -895,6 +897,15 @@ status: draft
                     link = result["evidence"]["case_ledger"][path]
                     self.assertIn("nfr-queue#NFR-PERF-01", link["before"]["steps"]["drain"])
                     self.assertNotIn("nfr-queue#NFR-PERF-01", link["after"]["steps"]["drain"])
+
+    def test_an_empty_nfr_cannot_borrow_the_ac_outcome_at_review(self):
+        path, _ = self.prepare_drain(proposed_result=(
+            "\n\n   | Итог | Срок -> nfr-queue#NFR-PERF-01 |\n   |---|---|\n"
+            "   | Множества совпадают. -> fn-send#AC-01 | |"))
+        report = self.c.cli("coverage", "--test-plan", ok=False)
+        self.assertIn("observable result", str(report["errors"]))
+        self.assertNotIn("drain", report["evidence"]["case_ledger"][path]["after"]["steps"])
+        self.assertIn("observable result", self.c.cli("record", "review", ok=False)["error"])
 
     def test_wrapping_the_original_result_cannot_waive_the_last_nfr_at_review(self):
         self.prepare_drain(previous_result="Сверка завершилась\n   успешно. ->\n   \u00a0nfr-queue#NFR-PERF-01")
