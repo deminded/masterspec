@@ -11,7 +11,7 @@ from change_projection import SCOPE, declared_review_sidecar, h2_title, header_t
 from evidence_markdown import Document, inline_text
 from evidence_profile import (
     ARROW, CLAUSE, DECORATION, FAULT, IDENTIFIER, SLUG, STEP_ID, Step, deadlines, plain as _plain, profile, steps,
-    OPEN_RESULT, source_location, substantive,
+    pending_result, source_location, substantive,
 )
 
 
@@ -410,7 +410,7 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
     # masking link text, without reserving words inside a valid address.
     # Test a detached ellipsis before masking its neighbour. An ellipsis
     # attached to a reference is also legal sentence punctuation.
-    if OPEN_RESULT.search(EVIDENCE.sub(" ", fields[3])) or re.search(r"(?<!\w)(?:…|\.{3,})(?!\w)", fields[3]):
+    if pending_result(EVIDENCE.sub(" ", fields[3])) or re.search(r"(?<!\w)(?:…|\.{3,})(?!\w)", fields[3]):
         raise ValueError("a pending check is not an observable result: resolve it or move it to an open question")
     # Mask the whole reference, including its arrow when the ID is linked.
     observation = list(step.prose[fields.start(3):])

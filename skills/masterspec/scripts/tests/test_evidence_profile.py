@@ -3,6 +3,7 @@ from itertools import combinations, permutations
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -50,6 +51,41 @@ def updated(text):
 
 
 class ProfileTest(unittest.TestCase):
+    def test_exact_rendering_is_checked_for_every_deadline_and_step(self):
+        with patch("evidence_profile.render_deadline", return_value="deadline_s: 8"):
+            with self.assertRaisesRegex(ValueError, "line 14: noncanonical"):
+                clauses("nfr-demo", DATA[NFR])
+        with patch("evidence_profile.render_observation", return_value="- unused: Нет проверки. -> —"):
+            with self.assertRaisesRegex(ValueError, "line 33: noncanonical"):
+                steps(Document(TEXT))
+        for source in (TEXT.replace("150\n", "150\r\n"),
+                       TEXT.replace("150\n", "150\u2028")):
+            with self.subTest(source=source[-240:]), self.assertRaisesRegex(ValueError, "noncanonical"):
+                steps(Document(source))
+
+    def test_literal_open_state_and_compound_words_are_not_reserved_markers(self):
+        for phrase in ("Метаданные: HTTP 403", "Взаимодействие: HTTP 403", "Присвоен статус OPEN.",
+                       "Заявка перешла в состояние «OPEN».", "Заявка перешла в статус OPEN."):
+            with self.subTest(phrase=phrase):
+                after = updated(TEXT.replace("HTTP 403", phrase))
+                self.assertFalse(check_changes(DATA, after, ""))
+                self.assertEqual(set(review.review(DATA, after, CHECKS, "")["review_required"]), {RESPONSE, AUDIT})
+                self.assertTrue(plan._explanation(phrase))
+        for phrase in ("OPEN", "Отказ. OPEN", "Присвоен статус OPEN. DEFERRED", "Метаданные: TODO"):
+            with self.subTest(phrase=phrase):
+                self.assertTrue(check_changes(DATA, updated(TEXT.replace("HTTP 403", phrase)), ""))
+                self.assertFalse(plan._explanation(phrase))
+
+    def test_old_joined_text_can_be_replaced_but_never_counted_as_a_current_result(self):
+        for marker in ("- request_id:", "– status:", "• запрос:", "—request.ID："):
+            with self.subTest(marker=marker):
+                damaged = updated(TEXT.replace("HTTP 403", "HTTP 403. " + marker + " Есть номер."))
+                with self.assertRaisesRegex(ValueError, "line 33:.*own line"):
+                    review.review(DATA, damaged, CHECKS, "")
+                fixed = review.review(damaged, DATA, CHECKS, "")
+                self.assertEqual(set(fixed["review_required"]), {RESPONSE, AUDIT})
+                self.assertEqual(fixed["case_ledger"][CASE]["before"]["steps"]["invalid-page"], [RULE, LIMIT, FAULT])
+
     def test_native_replace_roundtrip_cannot_swallow_the_next_section(self):
         text = TEXT + "\nПостусловия\n-------------\nСостояние восстановлено.\n"
         section = "## Шаг invalid-page"
@@ -203,6 +239,9 @@ class ProfileTest(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, rf"{NFR}.*line {number}\b"):
                     read()
         for text, number in ((TEXT.replace("evidence: md-v1", '"evidence": md-v2'), 9),
+                             (TEXT.replace("evidence: md-v1", "evidence: [md-v1"), 9),
+                             (TEXT.replace("## Шаг invalid-page", "## шаг invalid-page")
+                              .replace("Данные:", "**Данные:**"), 27),
                              (TEXT.replace("## Шаг invalid-page", "### Шаг invalid-page"), 27),
                              (TEXT.replace("slug: tc-int-demo", "slug: tc-int-other"), 3),
                              (TEXT.replace("evidence: md-v1", 'evidence: md-v1\n"evidence": md-v1'), 10),

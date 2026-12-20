@@ -143,6 +143,9 @@ def legacy(record):
                      "[DEFERRED](todo.md)", "<a href='task'>TODO</a>"):
             result(f"pending/{gap!r}/{stub}", f" Множества совпадают. -> {AC}{gap}{stub} -> {LIMIT}", False)
     # A fully populated row for the AC must not lend its outcome to the NFR.
+    for state in ("состояние «OPEN»", "статус OPEN", 'статус "OPEN"'):
+        result(f"state/{state}", f" Заявка перешла в {state}. -> {AC} -> {LIMIT}", True)
+        result(f"pending/{state}", f" Заявка перешла в {state}. -> {AC} OPEN -> {LIMIT}", False)
     for arrow in ("->", "→"):
         basis = f"{arrow} {LIMIT}"
         ac = f"Множества совпадают. -> {AC}"
@@ -233,11 +236,12 @@ def profile_edits(record):
         record("repair/" + field, "unexpected_refusal" if errors or view["errors"] else (
             "preserved" if ok else "unsafe_green"), [ledger, errors, view["errors"]])
     for before, after, line in (("## Шаг ", "### Шаг ", 27), ("slug: tc-int-demo", "slug: tc-int-other", 3),
+                                ("## Шаг ", "## шаг ", 27), ("evidence: md-v1", "evidence: [md-v1", 9),
                                 ("evidence: md-v1", "evidence: md-v1\nevidence: md-v1", 10)):
         changed = {**data, path: source.replace(before, after).encode()}
         errors = case_index.check_changes(data, changed, "")
         located = any(path in e and f"line {line}" in e for e in errors)
-        record(f"location/{line}", "refused" if located else ("wrong_refusal" if errors else "unsafe_green"), errors)
+        record(f"location/{line}/{after!r}", "refused" if located else ("wrong_refusal" if errors else "unsafe_green"), errors)
 
 
 def profile(record):
@@ -246,18 +250,29 @@ def profile(record):
     path = "02-specifications/08-test-cases/tc-int-demo.md"
     for space in (" ", "  ", "\u2009", "\u00a0", ""):
         for gap in ("", " ", "   "):
-            for label in ("status", "status (зависит от response)"):
-                item = f"HTTP 403. -{space}{label}:{gap}Код 403."
+            for marker, label in (("-", "status"), ("-", "status (зависит от response)"),
+                                  ("-", "request_id"), ("–", "status"), ("•", "request_id"), ("—", "статус")):
+                item = f"HTTP 403. {marker}{space}{label}:{gap}Код 403."
                 edited = data[path].replace(b"HTTP 403", item.encode())
                 if edited == data[path]:
                     raise ValueError("missing response fixture")
                 case = case_index.CaseIndex({**data, path: edited}).case(path)
                 located = any("line 33" in e and "own line" in e for e in case.errors)
-                record(f"joined/{space!r}/{gap!r}/{label}", "refused" if located else (
+                record(f"joined/{space!r}/{gap!r}/{marker}/{label}", "refused" if located else (
                     "wrong_refusal" if case.errors else "unsafe_green"), case.errors)
 
     step = "tc-int-demo#invalid-page"
     checks = {"D1": plan.Check((step,), "блокер", "Запрос", "Отказ")}
+    for text in ("Метаданные: HTTP 403", "Взаимодействие: HTTP 403", "Присвоен статус OPEN."):
+        after = {**data, path: data[path].replace(b"HTTP 403", text.encode())}
+        try:
+            actual = evidence_review.review(data, after, checks, "")
+            required = actual["review_required"]
+            observed = actual["observations"][step + "/response"]["after"]["expect"]
+            ok = not actual["errors"] and observed.startswith(text) and set(required) == {step + "/response", step + "/audit"}
+            record("literal/" + text, "preserved" if ok else "unsafe_green", actual["errors"])
+        except ValueError as exc:
+            record("literal/" + text, "unexpected_refusal", str(exc))
     facts = evidence_review.review(data, data, checks, "")["facts"]
     if facts != {step + "/response": {"checks": ["D1"], "deadlines": {}},
                  step + "/audit": {"checks": ["D1"], "deadlines": {"nfr-demo#NFR-AUDIT-01": 5}}}:
