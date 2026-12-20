@@ -656,6 +656,12 @@ class PlanWorkflowTests(unittest.TestCase):
         flow.release.feature(c.root, "send")
 
     def test_implementation_requires_measured_facts_on_the_verified_revision(self):
+        self.verify_measured_fact("5,0")
+
+    def test_implementation_distinguishes_decimal_measurements_and_verdict_only_facts(self):
+        self.verify_measured_fact("4.25. 1 запись по запросу 42.")
+
+    def verify_measured_fact(self, value):
         c = self.c
         self.prepare_observations()
         step = "tc-int-demo#invalid-page"
@@ -684,9 +690,13 @@ class PlanWorkflowTests(unittest.TestCase):
             c.write(report, body.replace("elapsed_s=6", "elapsed_s=" + measured))
             self.assertIn("elapsed_s", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
             c.cli("record", "certify", "--verdict", "pass", ok=False)
-        c.write(report, body.replace("elapsed_s=6", "elapsed_s=5,0"))
+        measured = body.replace("elapsed_s=6", "elapsed_s=" + value)
+        c.write(report, measured.replace("По запросу 42 получен 403 из-за размера", "PASS<br>OK"))
+        self.assertIn("actual evidence", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
+        c.cli("record", "certify", "--verdict", "pass", ok=False)
+        c.write(report, measured)
         self.assertEqual(c.cli("record", "verify", "--verdict", "pass")["next"], "certify")
-        c.commit("Verified the boundary")
+        c.commit("Verified a decimal measurement")
         self.assertEqual(c.certified()["next"], "release-complete")
         c.write(c.root / "source.txt", "Changed implementation")
         self.assertEqual(c.cli("status")["checks"]["verify"], "stale")

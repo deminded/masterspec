@@ -6,7 +6,7 @@ import re
 from typing import NamedTuple
 
 from change_projection import SCOPE, h2_title, require, visible_body_lines
-from evidence_markdown import Document, inline_text
+from evidence_markdown import Document, inline_text, report_cell
 from norm_coverage import (CLAUSE, END, FAULT, SLUG, STEP, SourceIndex, clause_changes, rows,
                            step_faults, substantive, table_cells)
 
@@ -62,7 +62,7 @@ def sections(document: Document, *titles):
     return result
 
 
-def table(document, lines, header):
+def table(document, lines, header, *, located=False):
     """Keep IDs visible and unambiguous across multiple groups of checks."""
     state = "header"
     for i, line in lines:
@@ -91,7 +91,7 @@ def table(document, lines, header):
             # Markdown may also render a pipe-delimited paragraph, or pad a
             # short row. Require both a rendered row and the exact source width.
             require(i in document.table_rows, f"Expected a Markdown table at line {i + 1}: {line}")
-            yield cells
+            yield (i + 1, cells) if located else cells
     require(state != "divider", "Missing table divider")
 
 
@@ -278,10 +278,15 @@ def check_tasks(tasks: str | TaskDocument, checks):
             f"unknown {sorted(links - checks.keys())}")
 
 
-def _explanation(document, text):
-    value = inline_text(text, document.env, omit_links=True, report=True).strip()
-    return (substantive(value, outcome=True)
-            and not re.fullmatch(r"PASS|OK|FAIL|OBSERVED|N/A|https?://\S+|[a-f0-9]{64}", value, re.I))
+def _explanation(value):
+    # Raw HTML was rejected when reading the cell. A visible XML payload
+    # in code is data, unlike a template placeholder such as <факт>.
+    if re.match(r"<([a-zA-Z_][\w.:-]*)(?:\s[^>]*)?>.+?</\1>", value):
+        return True
+    # Neither repeating a verdict nor separating the verdicts with <br>
+    # turns them into an observation. Ignore bare URLs and revision hashes.
+    value = re.sub(r"\b(?:PASS|OK|FAIL|OBSERVED|N/A|[a-f0-9]{64})\b|https?://\S+", " ", value, flags=re.I)
+    return substantive(value, outcome=True)
 
 
 def check_review(body, required):
@@ -292,7 +297,8 @@ def check_review(body, required):
     for address, revision, verdict, reason in table(document, sections(document, title).get(title, []), REVIEW):
         require(address in required and address not in seen, f"Unexpected or duplicate review: {address}")
         require(revision == required[address], f"Stale review: {address}")
-        require(verdict == "PASS" and _explanation(document, reason), f"Explain the review decision: {address}")
+        require(verdict == "PASS" and _explanation(report_cell(reason, document.env).prose),
+                f"Explain the review decision: {address}")
         seen.add(address)
     require(seen == required.keys(), f"Missing ## Вычитка оснований: {sorted(required.keys() - seen)}")
 
@@ -302,8 +308,14 @@ def _measurement(value: str) -> str | None:
     if value.count("elapsed_s") != 1:
         return None
     match = re.search(r"(?:^|[\s;,])elapsed_s=([0-9]+(?:[.,][0-9]+)?)(?=$|;|\s|[.,]\s|\.$)", value)
-    if not match or re.match(r"\s*(?:[.,]\s*)?\d", value[match.end():]):
-        return None  # a separated digit or fraction makes the value ambiguous
+    if not match:
+        return None
+    suffix = value[match.end():]
+    if re.match(r"\s*(?:[.,]\s*)?\d", suffix):
+        # A complete fraction followed by a sentence or a second named
+        # quantity is unambiguous. A detached digit ("5, 9") is not.
+        if (match[1].isdigit() or not re.match(r"[.,]\s+\d+\s+[^\W\d_]", suffix)):
+            return None
     return match[1]
 
 
@@ -313,10 +325,14 @@ def _check_facts(document, facts, outcomes, route):
     expected = {(name, address) for address, item in facts.items() for name in item["checks"]}
     seen = set()
     origin = {"implementation": "исполнение", "spec-only": "сверка"}.get(route)
-    for name, address, source, result, fact in table(document, sections(document, title).get(title, []), FACTS):
+    for line, row in table(document, sections(document, title).get(title, []), FACTS, located=True):
+        name, address, source, result, fact = row
         pair = (name, address)
         require(pair in expected and pair not in seen, f"Unexpected or duplicate observation: {pair}")
-        require(source == origin and _explanation(document, fact), f"{pair}: expected {origin} and actual evidence")
+        cell = report_cell(fact, document.env)
+        where = f"implementation-verification.md line {line}: {pair}"
+        require(source == origin and _explanation(cell.prose),
+                f"{where}: expected {origin} and actual evidence. Describe the observed result.")
         allowed = {"PASS": ("PASS",), "FAIL": ("PASS", "FAIL"), "OBSERVED": ("OBSERVED",)}
         require(result in allowed[outcomes[name]], f"{pair}: {result} contradicts {outcomes[name]}")
         deadlines = facts[address]["deadlines"]
@@ -324,10 +340,10 @@ def _check_facts(document, facts, outcomes, route):
             # Only a typed deadline has a machine-comparable bound. The
             # verifier still checks the cause, event identity and evidence.
             # A link must neither supply a measurement nor hide its fractional part.
-            elapsed = _measurement(inline_text(fact, document.env, omit_links=True, report=True))
-            require(elapsed is not None and elapsed == _measurement(inline_text(fact, document.env, report=True))
+            elapsed = _measurement(cell.prose)
+            require(elapsed is not None and elapsed == _measurement(cell.visible)
                     and Decimal(elapsed.replace(",", ".")) <= min(deadlines.values()),
-                    f"{pair}: expected elapsed_s within {deadlines}")
+                    f"{where}: expected elapsed_s within {deadlines}. Use a single value like elapsed_s=4.25.")
         seen.add(pair)
     require(expected == seen, f"Missing ## Факты наблюдений: {sorted(expected - seen)}")
 
@@ -349,7 +365,8 @@ def check_results(body, checks, change=None, *, facts=None, route=None):
         require(result in allowed[checks[name].level], f"{name}: cannot accept {result} for {checks[name].level}")
         # A precise link to a run is an allowed legacy receipt. Per-observation
         # facts and review decisions below still need an explicit explanation.
-        require(substantive(inline_text(evidence, document.env, report=True), outcome=True),
+        cell = report_cell(evidence, document.env)
+        require((cell.receipt and cell.visible) or re.fullmatch(ISSUE_URL, cell.visible) or _explanation(cell.prose),
                 f"{name}: provide test-plan evidence")
         if result == "PASS":
             confirmed.update(checks[name].basis)

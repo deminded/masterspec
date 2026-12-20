@@ -332,6 +332,30 @@ class ObservationReviewTest(unittest.TestCase):
                 plan.check_results(RESULTS + FACTS.replace("Отказ 403 из-за размера", text),
                                    CHECKS, route="implementation", facts=facts)
 
+    def test_report_keeps_receipts_and_code_but_requires_a_fact_beyond_statuses(self):
+        facts = review.review(DATA, DATA, CHECKS, "")["facts"]
+
+        def fact(text):
+            body = FACTS.replace("Отказ 403 из-за размера", text).replace("elapsed_s=6", "elapsed_s=4")
+            plan.check_results(RESULTS + body, CHECKS, route="implementation", facts=facts)
+
+        for text in ("[Успешно](runs/42.md)", "[OK](run.md#response)", "<https://example.org/run/42>"):
+            with self.subTest(receipt=text):
+                plan.check_results(RESULTS.replace("Оба исхода установлены", text), CHECKS)
+                with self.assertRaisesRegex(ValueError, "actual evidence"):
+                    fact(text)
+        for text in ("`<status>OK</status>` получен", "`<status>403</status>`", "PASS<br/>Ответ 403"):
+            with self.subTest(literal=text):
+                plan.check_results(RESULTS.replace("Оба исхода установлены", text), CHECKS)
+                fact(text)
+        for text in ("PASS<br>OK", "PASS<br /> **OK**", "OK, PASS", "OK<br>Успешно", "PASS; FAIL",
+                     "PASS<br>OK<br/>[Протокол](run.md#42)", "OK и OK", "OK<br/>N/A", "`OK`. PASS"):
+            with self.subTest(empty=text), self.assertRaisesRegex(ValueError, "actual evidence"):
+                fact(text)
+        for text in ("[Успешно]()", "Успешно", "`<факт>`", "<span hidden>Данные</span>[OK](run.md)"):
+            with self.subTest(invalid=text), self.assertRaises(ValueError):
+                plan.check_results(RESULTS.replace("Оба исхода установлены", text), CHECKS)
+
     def test_measurement_is_a_single_complete_decimal_literal(self):
         facts = review.review(DATA, DATA, CHECKS, "")["facts"]
 
@@ -339,12 +363,14 @@ class ObservationReviewTest(unittest.TestCase):
             body = RESULTS + FACTS.replace("elapsed_s=6", "elapsed_s=" + measurement)
             plan.check_results(body, CHECKS, route="implementation", facts=facts)
 
-        for value in ("0", "4,999", "5,000", "5.0.", "5,0, замер один", "5; запись найдена", "5. Причина верна."):
+        for value in ("0", "4,999", "5,000", "5.0.", "5,0, замер один", "5; запись найдена", "5. Причина верна.",
+                      "4.25. 1 запись по запросу 42.", "4,25. 1 запись", "4.25, 403 получен по запросу 42"):
             with self.subTest(value=value):
                 verify(value)
         for value in ("5,9", "5.9", "5,000000000000000000001", "5,9.1", "5.0,9", "5, 9", "5,",
                       "5..9", "5e2", "5 с, elapsed_s=4", "5[,9](result.md)", "5,9 с", "5,9, факт",
-                      "5. 9", "5 , 9", "5 . 9", "5[,0](result.md)", "5,\u00a09"):
+                      "5. 9", "5 , 9", "5 . 9", "5[,0](result.md)", "5,\u00a09", "5,0. 9", "5.0 9 с",
+                      "5.00001. 1 запись", "5,9, 403 получен", "5.0,<br>9"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "elapsed_s"):
                 verify(value)
 
