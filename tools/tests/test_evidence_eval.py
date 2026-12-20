@@ -37,9 +37,10 @@ class EvidenceEvalTest(unittest.TestCase):
     def test_formatting_preserves_expected_obligations_or_stops_for_the_expected_reason(self):
         result = markup.run()
         self.assertEqual(result["errors"][:5], [])
-        self.assertGreaterEqual(len(result["results"]), 1089)
+        self.assertGreaterEqual(len(result["results"]), 1119)
         families = {row["test"].split("/")[0] for row in result["results"]}
-        self.assertTrue({"metadata", "ordinal", "header", "ordinal-norm", "joined", "measurement"} <= families)
+        self.assertTrue({"metadata", "ordinal", "header", "ordinal-norm", "joined", "measurement", "cell", "item"}
+                        <= families)
         self.assertEqual(set(result["counts"]), {"preserved", "refused"})
 
     def test_markup_evaluation_detects_disabled_production_checks_and_unrelated_errors(self):

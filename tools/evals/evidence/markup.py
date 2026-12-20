@@ -149,6 +149,13 @@ def legacy(record):
     for arrow in ("->", "→"):
         basis = f"{arrow} {LIMIT}"
         ac = f"Множества совпадают. -> {AC}"
+        for value in ("", "Успешно", "PASS", "ПРОЙДЕНО", "30 минут"):
+            valid = value == "30 минут"
+            result(f"cell/md/{arrow}/{value}", f"\n\n   | Итог | Срок |\n   |---|---|\n"
+                   f"   | {ac} | {value} {basis} |", valid)
+            result(f"cell/html/{arrow}/{value}", f"\n\n   <table><tr><th>Срок</th><th>Итог</th></tr>"
+                   f"<tr><td>{value} {basis}</td><td>{ac}</td></tr></table>", valid)
+            result(f"item/{arrow}/{value}", f"\n   - {ac}\n   - {value} {basis}", valid)
         result(f"header/md/{arrow}", f"\n\n   | Итог | Срок {basis} |\n   |---|---|\n   | {ac} | |", False)
         for start, end in (("<tr><th>", "</th></tr>"), ("<thead><tr><td>", "</td></tr></thead>"),
                            ("<caption>", "</caption>")):

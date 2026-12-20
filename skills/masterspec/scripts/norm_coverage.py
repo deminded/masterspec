@@ -419,16 +419,16 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
     observation = list(step.prose[fields.start(3):])
     for match in references:
         observation[match.start():match.end()] = " " * len(match[0])
-    # A body row is one assertion. A quantity can qualify a generic status
-    # in that row, but a caption or a neighbouring row cannot fill it.
+    # An explicit basis column binds the row. A reference in an individual
+    # result cell must have its own outcome, even with a valid sibling cell.
     for start, end in step.rows:
         if start < fields.start(3):
             continue
         a, b = start - fields.start(3), end - fields.start(3)
         row = "".join(observation[a:b]).replace("\n", " ")
         if EVIDENCE.search(block[start:end]) and not substantive(VERDICT_TOKEN.sub(" ", row), outcome=True):
-            raise ValueError("table row with a basis needs an observable result in Итог, Результат, "
-                             "Ожидаемый результат or a measurement column")
+            raise ValueError("table row or cell with a basis needs an observable result in Итог, Результат, "
+                             "Ожидаемый результат or a measurement column. Use Основание for row references.")
         observation[a:b] = row
     # Soft wraps are already joined. Each remaining boundary starts an
     # independent assertion, even when it contains only a reference.
@@ -439,7 +439,7 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
         end = pos + len(part)
         standalone = fields.start(3) + pos not in step.nested_bases
         if part.strip(DECORATION) or (standalone and EVIDENCE.search(fields[3][pos:end])):
-            if not substantive(part, outcome=True):
+            if not substantive(VERDICT_TOKEN.sub(" ", part), outcome=True):
                 raise ValueError("missing, generic or reference-only text is not an observable result")
             found = True
         pos = end + 1
