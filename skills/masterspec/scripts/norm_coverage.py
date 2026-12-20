@@ -388,7 +388,7 @@ def check_step(after: Snapshot, link: str) -> list[str]:
     return []
 
 
-def table_cells(line: str) -> list[str]:
+def table_cells(line: str, *, keep_last_markup=False) -> list[str]:
     """Split unescaped pipes before removing either optional outer delimiter."""
     fields = re.split(r"(?<!\\)\|", line.strip())
     if len(fields) == 1:
@@ -397,7 +397,8 @@ def table_cells(line: str) -> list[str]:
         fields.pop(0)
     if fields and not fields[-1]:
         fields.pop()
-    return [re.sub(r"^`([^`]+)`$", r"\1", cell.strip()) for cell in fields]
+    return [cell.strip() if keep_last_markup and i == len(fields) - 1
+            else re.sub(r"^`([^`]+)`$", r"\1", cell.strip()) for i, cell in enumerate(fields)]
 
 
 def rows(text: str, section: str):

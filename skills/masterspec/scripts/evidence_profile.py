@@ -125,7 +125,7 @@ def _blocks(document: Document, title: str, pattern: str):
 
 def _literal(value: str, line: int, *, data=False, outcome=False):
     tokens = parser().parseInline(value)[0].children
-    require(value == value.strip() and not re.search(r"->|→|[<`\\\t]", value)
+    require(value == value.strip() and not re.search(r"->|→|[`\\\t]", value)
             and all(token.type == "text" for token in tokens)
             and "".join(token.content for token in tokens) == value
             and substantive(value, allow_na=data, outcome=outcome),

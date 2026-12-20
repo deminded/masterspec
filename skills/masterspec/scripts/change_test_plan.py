@@ -70,7 +70,7 @@ def table(document, lines, header):
             require(state != "divider", "Missing table divider")
             state = "header"
             continue
-        cells = tuple(table_cells(line))
+        cells = tuple(table_cells(line, keep_last_markup=header in (RESULTS, FACTS, REVIEW)))
         if state == "header" and cells != header:
             # Prose can contain pipes. Reject an orphaned ID row, divider or
             # malformed header instead of silently turning it into a paragraph.
@@ -271,8 +271,8 @@ def check_tasks(tasks: str | TaskDocument, checks):
 
 
 def _explanation(document, text):
-    value = inline_text(text, document.env, omit_links=True).strip()
-    return (not re.search(r"<[^>]*>", text) and substantive(value, outcome=True)
+    value = inline_text(text, document.env, omit_links=True, report=True).strip()
+    return (substantive(value, outcome=True)
             and not re.fullmatch(r"PASS|OK|FAIL|OBSERVED|N/A|https?://\S+|[a-f0-9]{64}", value, re.I))
 
 
@@ -287,6 +287,15 @@ def check_review(body, required):
         require(verdict == "PASS" and _explanation(document, reason), f"Explain the review decision: {address}")
         seen.add(address)
     require(seen == required.keys(), f"Missing ## Вычитка оснований: {sorted(required.keys() - seen)}")
+
+
+def _measurement(value):
+    """Read the entire decimal, including a Russian decimal comma, or fail closed."""
+    if value.count("elapsed_s") != 1:
+        return None
+    match = re.search(r"(?:^|[\s;,])elapsed_s=([0-9]+(?:[.,][0-9]+)?)"
+                      r"(?=$|;|\.(?:\s|$)|,\s+[^\s\d]|\s+(?![\s\d]|[.,]\d))", value)
+    return Decimal(match[1].replace(",", ".")) if match else None
 
 
 def _check_facts(document, facts, outcomes, route):
@@ -305,9 +314,10 @@ def _check_facts(document, facts, outcomes, route):
         if deadlines and route == "implementation" and result == "PASS":
             # Only a typed deadline has a machine-comparable bound. The
             # verifier still checks the cause, event identity and evidence.
-            visible = inline_text(fact, document.env, omit_links=True)
-            times = re.findall(r"(?:^|[\s;,])elapsed_s=([0-9]+(?:\.[0-9]+)?)(?=$|\s|[;,]|\.(?:\s|$))", visible)
-            require(len(times) == 1 and visible.count("elapsed_s") == 1 and Decimal(times[0]) <= min(deadlines.values()),
+            # A link must neither supply a measurement nor hide its fractional part.
+            elapsed = _measurement(inline_text(fact, document.env, omit_links=True, report=True))
+            require(elapsed is not None and elapsed == _measurement(inline_text(fact, document.env, report=True))
+                    and elapsed <= min(deadlines.values()),
                     f"{pair}: expected elapsed_s within {deadlines}")
         seen.add(pair)
     require(expected == seen, f"Missing ## Факты наблюдений: {sorted(expected - seen)}")
@@ -330,7 +340,7 @@ def check_results(body, checks, change=None, *, facts=None, route=None):
         require(result in allowed[checks[name].level], f"{name}: cannot accept {result} for {checks[name].level}")
         # A precise link to a run is an allowed legacy receipt. Per-observation
         # facts and review decisions below still need an explicit explanation.
-        require(substantive(evidence, outcome=True) and not re.search(r"</?[a-zA-Z][\w-]*(?:\s[^>]*)?>", evidence),
+        require(substantive(inline_text(evidence, document.env, report=True), outcome=True),
                 f"{name}: provide test-plan evidence")
         if result == "PASS":
             confirmed.update(checks[name].basis)

@@ -671,10 +671,11 @@ class PlanWorkflowTests(unittest.TestCase):
             "\n## Факты наблюдений\n\n| Проверка | Наблюдение | Источник | Результат | Факт |\n|---|---|---|---|---|\n"
             f"| D1 | {step}/response | исполнение | PASS | По запросу 42 получен 403 из-за размера |\n"
             f"| D1 | {step}/audit | исполнение | PASS | Причина для запроса 42 записана, elapsed_s=6 |\n")
-        c.write(report, body)
-        self.assertIn("elapsed_s", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
-        c.cli("record", "certify", "--verdict", "pass", ok=False)
-        c.write(report, body.replace("elapsed_s=6", "elapsed_s=5"))
+        for measured in ("6", "5,9"):
+            c.write(report, body.replace("elapsed_s=6", "elapsed_s=" + measured))
+            self.assertIn("elapsed_s", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
+            c.cli("record", "certify", "--verdict", "pass", ok=False)
+        c.write(report, body.replace("elapsed_s=6", "elapsed_s=5,0"))
         self.assertEqual(c.cli("record", "verify", "--verdict", "pass")["next"], "certify")
         c.commit("Verified the boundary")
         self.assertEqual(c.certified()["next"], "release-complete")

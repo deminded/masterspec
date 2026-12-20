@@ -256,6 +256,38 @@ class ObservationReviewTest(unittest.TestCase):
             plan.check_results(RESULTS + FACTS.replace("Отказ 403 из-за размера", "[Архив](old.md)"),
                                CHECKS, route="implementation", facts=review.review(DATA, SLOWER, CHECKS, "")["facts"])
 
+    def test_comparisons_links_literals_and_line_breaks_are_not_hidden_markup(self):
+        for data in ("page_size < 1", "x < 10 и y > 20"):
+            with self.subTest(data=data):
+                self.assertEqual(steps(Document(TEXT.replace("page_size=150", data)))[0].data, data)
+        facts = review.review(DATA, SLOWER, CHECKS, "")["facts"]
+        for text in ("Условия x < 10 и y > 20 выполнены.", "Причина указана, см. <https://example.org/run/42>",
+                     "Ответ содержит `<status>OK</status>`", "Запрос выполнен, код 200.<br>Ответ сохранён."):
+            with self.subTest(text=text):
+                plan.check_results(RESULTS.replace("Оба исхода установлены", text), CHECKS)
+                plan.check_results(RESULTS + FACTS.replace("Отказ 403 из-за размера", text),
+                                   CHECKS, route="implementation", facts=facts)
+        for text in ("<https://example.org/run/42>", "<br/>", "<span hidden>Получен ответ</span>",
+                     'Результат<br style="display:none">записан', "<i>403</i>"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                plan.check_results(RESULTS + FACTS.replace("Отказ 403 из-за размера", text),
+                                   CHECKS, route="implementation", facts=facts)
+
+    def test_measurement_is_a_single_complete_decimal_literal(self):
+        facts = review.review(DATA, DATA, CHECKS, "")["facts"]
+
+        def verify(measurement):
+            body = RESULTS + FACTS.replace("elapsed_s=6", "elapsed_s=" + measurement)
+            plan.check_results(body, CHECKS, route="implementation", facts=facts)
+
+        for value in ("0", "4,999", "5,000", "5.0.", "5,0, замер один", "5; запись найдена"):
+            with self.subTest(value=value):
+                verify(value)
+        for value in ("5,9", "5.9", "5,000000000000000000001", "5,9.1", "5.0,9", "5, 9", "5,",
+                      "5..9", "5e2", "5 с, elapsed_s=4", "5[,9](result.md)", "5,9 с", "5,9, факт"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "elapsed_s"):
+                verify(value)
+
     def test_html_break_is_a_boundary_between_outcomes(self):
         text = ("## Шаги выполнения\n1. **Действие:** Запрос. <!-- step:invalid-page -->\n"
                 "   **Тестовые данные:** 150\n   **Ожидаемый результат:** ")

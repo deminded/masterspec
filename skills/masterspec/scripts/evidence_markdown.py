@@ -34,13 +34,19 @@ def parser():
     return md
 
 
-def inline_text(text: str, env=None, *, omit_links=False) -> str:
+def inline_text(text: str, env=None, *, omit_links=False, report=False) -> str:
     """Read displayed IDs across emphasis, code spans, entities and link labels."""
     parts = []
     linked = False
     for token in parser().parseInline(text, env)[0].children:
         if token.type in ("link_open", "link_close"):
             linked = token.type == "link_open"
+        elif report and token.type == "html_inline":
+            # Only a plain line break is allowed in a report cell. Comparisons,
+            # code spans and autolinks have their own tokens, even with '<'.
+            if not re.fullmatch(r"<br\s*/?>", token.content, re.I):
+                return ""
+            parts.append("\n")
         elif token.type in ("text", "code_inline") and not (linked and omit_links):
             parts.append(token.content)
     return "".join(parts)
