@@ -221,7 +221,7 @@ class CaseMigrationTests(unittest.TestCase):
         self.addCleanup(self.case.chmod, 0o644)
         ticket = self.migrate()["fingerprint"]
         if os.name == "nt":
-            with (patch.object(case_migration.os, "replace", wraps=os.replace) as publish,
+            with (patch.object(case_migration, "exchange", wraps=case_migration.exchange) as publish,
                   self.assertRaisesRegex(PermissionError, "read-only migration target")):
                 self.migrate(approval=ticket)
             publish.assert_not_called()
@@ -358,7 +358,7 @@ class CaseMigrationTests(unittest.TestCase):
             return allocate(*args, **kwargs)
 
         with (patch.object(case_migration.tempfile, "NamedTemporaryFile", side_effect=full),
-              patch.object(case_migration.os, "replace", wraps=os.replace) as publish,
+              patch.object(case_migration, "exchange", wraps=case_migration.exchange) as publish,
               self.assertRaisesRegex(OSError, "disk full")):
             self.migrate(approval=preview["fingerprint"])
         publish.assert_not_called()
@@ -372,7 +372,7 @@ class CaseMigrationTests(unittest.TestCase):
         original = target.read_bytes()
         mode = stat.S_IMODE(target.stat().st_mode)
         ticket = self.migrate()["fingerprint"]
-        replace, create, chmod = os.replace, tempfile.NamedTemporaryFile, Path.chmod
+        replace, create, chmod = case_migration.exchange, tempfile.NamedTemporaryFile, Path.chmod
         published = []
 
         def track(source, dest):
@@ -386,7 +386,7 @@ class CaseMigrationTests(unittest.TestCase):
                 raise OSError(errno.ENOSPC, "cannot allocate during rollback")
             return create(*args, **kwargs)
 
-        with (patch.object(case_migration.os, "replace", side_effect=track),
+        with (patch.object(case_migration, "exchange", side_effect=track),
               patch.object(case_migration.tempfile, "NamedTemporaryFile", side_effect=allocate),
               self.assertRaisesRegex(OSError, "publish failed")):
             self.migrate(approval=ticket)
@@ -403,7 +403,7 @@ class CaseMigrationTests(unittest.TestCase):
     def apply_with_directory_failure(self, limit):
         self.init()
         ticket = self.migrate()["fingerprint"]
-        replace, unlink = os.replace, Path.unlink
+        replace, unlink = case_migration.exchange, Path.unlink
         published, attempts = [], []
 
         def publish(source, dest):
@@ -411,8 +411,9 @@ class CaseMigrationTests(unittest.TestCase):
                 return replace(source, dest)
             if len(published) == limit:
                 raise PermissionError(errno.EACCES, "rename denied", str(dest))
-            replace(source, dest)
+            saved = replace(source, dest)
             published.append(dest)
+            return saved
 
         def cleanup(path, *args, **kwargs):
             if path.name.startswith(".mspx-cases-") and len(published) == limit:
@@ -420,7 +421,7 @@ class CaseMigrationTests(unittest.TestCase):
                 raise PermissionError(errno.EACCES, "cleanup denied", str(path))
             return unlink(path, *args, **kwargs)
 
-        with (patch.object(case_migration.os, "replace", side_effect=publish),
+        with (patch.object(case_migration, "exchange", side_effect=publish),
               patch.object(Path, "unlink", autospec=True, side_effect=cleanup)):
             report = json.loads(self.cli("--apply", ticket, expected=1 if limit == 1 else 0))
         self.assertEqual(len(published), limit)
@@ -445,7 +446,7 @@ class CaseMigrationTests(unittest.TestCase):
         self.assertEqual(Path(report["backups"][OTHER]).read_bytes(), original)
         self.assertEqual(Path(report["backups"][CASE]).read_bytes(), self.original)
         self.assertCountEqual([(e["path"], e["kind"]) for e in report["cleanup_errors"]],
-                              [(CASE, "draft"), (CASE, "backup")])
+                              [(CASE, "draft"), (CASE, "backup"), (OTHER, "displaced")])
         retained = set(report["backups"].values()) | {e["file"] for e in report["cleanup_errors"]}
         self.assertEqual(retained, {str(p) for p in self.specs.rglob(".mspx-cases-*")})
 
@@ -454,7 +455,8 @@ class CaseMigrationTests(unittest.TestCase):
         report = self.apply_with_directory_failure(2)
         self.assertEqual(report["status"], "migrated")
         self.assertCountEqual(report["published"], originals)
-        self.assertCountEqual([e["path"] for e in report["cleanup_errors"]], originals)
+        self.assertCountEqual([(e["path"], e["kind"]) for e in report["cleanup_errors"]],
+                              [(path, kind) for path in originals for kind in ("displaced", "backup")])
         for path, data in originals.items():
             self.assertNotEqual((self.specs / path).read_bytes(), data)
             self.assertEqual(Path(report["backups"][path]).read_bytes(), data)
@@ -533,7 +535,7 @@ class CaseMigrationTests(unittest.TestCase):
         self.init()
         ticket = self.migrate()["fingerprint"]
         first = self.specs / OTHER
-        before, replace = first.read_bytes(), os.replace
+        before, replace = first.read_bytes(), case_migration.exchange
 
         def intervene(source, dest):
             if dest == self.case:
@@ -541,7 +543,7 @@ class CaseMigrationTests(unittest.TestCase):
                 raise OSError("second publish failed")
             return replace(source, dest)
 
-        with (patch.object(case_migration.os, "replace", side_effect=intervene),
+        with (patch.object(case_migration, "exchange", side_effect=intervene),
               self.assertRaisesRegex(ValueError, "second publish failed.*rollback failed.*changed during migration")
               as caught):
             self.migrate(approval=ticket)
@@ -550,6 +552,96 @@ class CaseMigrationTests(unittest.TestCase):
         self.assertEqual(backup.read_bytes(), before)
         self.assertEqual(first.read_bytes(), b"edited concurrently")
         self.assertEqual(self.case.read_bytes(), self.original)
+
+    def test_save_in_last_read_window_restores_the_actual_file_and_rolls_back_batch(self):
+        self.init()
+        originals = read_snapshot(self.specs)
+        ticket = self.migrate()["fingerprint"]
+        swap = case_migration.exchange
+        with_save = self.original + b"\nAnother editor\n"
+        for atomic_save in (False, True):
+            attempted = []
+
+            def race(source, dest):
+                if dest == self.case and not attempted:
+                    attempted.append(dest)
+                    if atomic_save:
+                        other = self.root / "new-version"
+                        other.write_bytes(with_save)
+                        os.replace(other, dest)
+                    else:
+                        dest.write_bytes(with_save)
+                return swap(source, dest)
+
+            with (self.subTest(atomic_save=atomic_save),
+                  patch.object(case_migration, "exchange", side_effect=race),
+                  self.assertRaisesRegex(ValueError, "concurrent save restored")):
+                self.migrate(approval=ticket)
+            self.assertEqual(attempted, [self.case])
+            self.assertEqual(read_snapshot(self.specs), {**originals, CASE: with_save})
+            self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
+            self.case.write_bytes(self.original)
+
+    def test_conflicting_recovery_keeps_both_external_saves(self):
+        self.init()
+        ticket = self.migrate()["fingerprint"]
+        swap, writes = case_migration.exchange, iter((b"first", b"second"))
+
+        def race(source, dest):
+            if dest == self.case:
+                dest.write_bytes(next(writes))
+            return swap(source, dest)
+
+        with patch.object(case_migration, "exchange", side_effect=race):
+            report = json.loads(self.cli("--apply", ticket, expected=1))
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["unrestored"], [CASE])
+        self.assertEqual(self.case.read_bytes(), b"first")
+        saved = Path(report["backups"][CASE])
+        self.assertEqual(saved.read_bytes(), b"second")
+        self.assertEqual(list(self.specs.rglob(".mspx-cases-*")), [saved])
+
+    def test_save_during_rollback_keeps_original_as_reported_backup(self):
+        self.init()
+        first = self.specs / OTHER
+        original = first.read_bytes()
+        ticket = self.migrate()["fingerprint"]
+        swap, attempted = case_migration.exchange, []
+
+        def race(source, dest):
+            if dest == self.case:
+                raise OSError("second publish failed")
+            if len(attempted) == 1:
+                dest.write_bytes(b"edited during rollback")
+            attempted.append(dest)
+            return swap(source, dest)
+
+        with patch.object(case_migration, "exchange", side_effect=race):
+            report = json.loads(self.cli("--apply", ticket, expected=1))
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["unrestored"], [OTHER])
+        self.assertEqual(first.read_bytes(), b"edited during rollback")
+        backup = Path(report["backups"][OTHER])
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(list(self.specs.rglob(".mspx-cases-*")), [backup])
+
+    def test_final_index_change_rolls_back_every_published_file(self):
+        self.init()
+        ticket = self.migrate()["fingerprint"]
+        originals = read_snapshot(self.specs)
+        index, swap = self.specs / "00-masterspec-index.md", case_migration.exchange
+
+        def race(source, dest):
+            previous = swap(source, dest)
+            index.write_bytes(b"concurrent save")
+            return previous
+
+        with (patch.object(case_migration, "exchange", side_effect=race),
+              self.assertRaisesRegex(ValueError, "specifications changed")):
+            self.migrate(approval=ticket)
+        self.assertEqual(read_snapshot(self.specs), originals)
+        self.assertEqual(index.read_bytes(), b"concurrent save")
+        self.assertFalse(list(self.specs.rglob(".mspx-cases-*")))
 
     def test_index_edit_during_preparation_cancels_the_batch(self):
         self.init()
@@ -561,7 +653,7 @@ class CaseMigrationTests(unittest.TestCase):
             return stage(*args)
 
         with (patch.object(case_migration, "stage", side_effect=edit),
-              patch.object(case_migration.os, "replace", wraps=os.replace) as publish,
+              patch.object(case_migration, "exchange", wraps=case_migration.exchange) as publish,
               self.assertRaisesRegex(ValueError, "specifications changed")):
             self.migrate(approval=ticket)
         publish.assert_not_called()

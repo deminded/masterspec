@@ -14,6 +14,7 @@ from case_index import CaseIndex, case_paths, read_snapshot
 from case_model import KINDS, ROLES, TARGET, TAXONOMY, case_actions, fields, mapping, sections
 from change_projection import apply_block, diff_blocks, header_text, regular, require, section_range
 from evidence_profile import profile
+from file_exchange import RecoveryRequired, exchange
 from norm_coverage import EVIDENCE, SLUG, STEP_ID, actions, step_fields
 
 
@@ -241,9 +242,10 @@ class Prepared:
     path: Path
     data: bytes
     mode: int
+    temporary: Temporary
 
 
-Temporary = dict[Path, tuple[Path, str]]
+Temporary = dict[Path, tuple[Path, str, bytes | None]]
 
 
 class MigrationError(ValueError):
@@ -263,14 +265,16 @@ class MigrationError(ValueError):
 def cleanup_files(specs: Path, temporary: Temporary, retained: dict[str, str]) -> list[dict]:
     """Try every disposable file. A failed cleanup must never replace a publication outcome."""
     errors = []
-    for temp, (dest, kind) in temporary.items():
+    for temp, (dest, kind, expected) in temporary.items():
         try:
+            if expected is not None:
+                require(regular(temp).read_bytes() == expected, "saved file changed; inspect before deleting")
             temp.unlink(missing_ok=True)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             path = dest.relative_to(specs).as_posix()
             errors.append(dict(path=path, kind=kind, file=str(temp), error=str(exc)))
             if kind == "backup":
-                retained[path] = str(temp)
+                retained.setdefault(path, str(temp))
     return errors
 
 
@@ -278,21 +282,44 @@ def stage(path: Path, data: bytes, mode: int, temporary: Temporary, kind: str) -
     """Finish writing both versions before the first destination can change."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mspx-cases-", delete=False) as f:
         temp = Path(f.name)
-        temporary[temp] = path, "incomplete"
+        temporary[temp] = path, "incomplete", None
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
     temp.chmod(mode)
-    temporary[temp] = path, kind
-    return Prepared(temp, data, mode)
+    temporary[temp] = path, kind, data
+    return Prepared(temp, data, mode, temporary)
+
+
+def check_version(path, data, mode):
+    require(regular(path).read_bytes() == data and stat.S_IMODE(path.stat().st_mode) == mode,
+            f"{path}: changed during migration")
 
 
 def replace_file(path: Path, expected: bytes, prepared: Prepared):
-    """Never overwrite a concurrent edit or allocate a new file during rollback."""
-    for candidate, content in ((prepared.path, prepared.data), (path, expected)):
-        require(regular(candidate).read_bytes() == content and stat.S_IMODE(candidate.stat().st_mode) == prepared.mode,
-                f"{candidate}: changed during migration")
-    os.replace(prepared.path, path)
+    """Verify the displaced version as well as the last pre-write snapshot."""
+    check_version(prepared.path, prepared.data, prepared.mode)
+    check_version(path, expected, prepared.mode)
+    saved = exchange(prepared.path, path)
+    _, kind, _ = prepared.temporary.pop(prepared.path)
+    try:
+        check_version(saved, expected, prepared.mode)
+    except (OSError, ValueError) as conflict:
+        # A save slipped between the last read and exchange. Restore exactly
+        # that save. Keep both versions for the owner if another writer races us.
+        try:
+            check_version(path, prepared.data, prepared.mode)
+            saved = exchange(saved, path)
+            check_version(saved, prepared.data, prepared.mode)
+        except RecoveryRequired:
+            raise
+        except (OSError, ValueError) as failure:
+            raise RecoveryRequired(path, saved, failure) from conflict
+        if kind == "backup":
+            raise RecoveryRequired(path, saved, "concurrent save restored during rollback") from conflict
+        prepared.temporary[saved] = path, kind, prepared.data
+        raise ValueError(f"{path}: changed during migration; concurrent save restored") from conflict
+    prepared.temporary[saved] = path, "displaced", expected
 
 
 def index_digest(work, specs):
@@ -375,18 +402,24 @@ def publish(work, root, specs, source, index_hash, replacements, report):
         for path, update in updates.items():
             replace_file(specs / path, source[path], update)
             written.append(path)
-            del temporary[update.path]
+        require(read_snapshot(specs) == {**source, **replacements} and index_digest(work, specs) == index_hash,
+                "specifications changed during migration")
     except BaseException as exc:
         failed = {}
+        if isinstance(exc, RecoveryRequired):
+            name = exc.destination.relative_to(specs).as_posix()
+            failed[name] = str(exc)
+            retained[name] = str(exc.saved)
         for path in reversed(written):
             try:
                 replace_file(specs / path, replacements[path], backups[path])
             except (OSError, ValueError) as error:
                 # Preserve the original for manual recovery if the directory
                 # became unwritable or the user edited an already published file.
-                retained[path] = str(backups[path].path)
+                retained[path] = str(error.saved if isinstance(error, RecoveryRequired) else backups[path].path)
                 failed[path] = str(error)
-            del temporary[backups[path].path]
+                if not isinstance(error, RecoveryRequired):
+                    temporary.pop(backups[path].path, None)
         warnings = cleanup_files(specs, temporary, retained)
         if failed or warnings:
             raise MigrationError(exc, written, failed, retained, warnings) from exc
