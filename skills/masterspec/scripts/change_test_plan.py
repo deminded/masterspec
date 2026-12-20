@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from change_projection import SCOPE, h2_title, require, visible_body_lines
 from evidence_markdown import Document, inline_text, report_cell
+from evidence_profile import VERDICT_TOKEN
 from norm_coverage import (CLAUSE, END, FAULT, SLUG, STEP, SourceIndex, clause_changes, rows,
                            step_faults, substantive, table_cells)
 
@@ -278,9 +279,6 @@ def check_tasks(tasks: str | TaskDocument, checks):
             f"unknown {sorted(links - checks.keys())}")
 
 
-VERDICT_TOKEN = re.compile(
-    r"\b(?:PASS(?:ED)?|OK|FAIL(?:ED)?|SUCCESS|OBSERVED|N/A|ОК|ПРОЙДЕН[АОЫ]?|УСПЕХ|[a-f0-9]{64})\b"
-    r"|https?://\S+", re.I)
 XML_EMPTY = re.compile(
     r"""<[a-zA-Z_][\w.:-]*(?:\s+[\w.:-]+\s*=\s*(?:"[^"]*"|'[^']*'))*\s*/>""")
 

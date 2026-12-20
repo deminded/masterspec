@@ -154,7 +154,7 @@ def legacy(record):
                            ("<caption>", "</caption>")):
             result(f"header/html/{start}/{arrow}", f"\n\n   <table>{start}Срок {basis}{end}"
                    f"<tr><td>{ac}</td></tr></table>", False)
-    for label in ("№", "№ п/п", "#", "Номер строки", "Код", "Число записей"):
+    for label in ("№", "№ п/п", "#", "Номер строки", "№ теста", "Код", "Число записей"):
         for value in ("", "30 минут"):
             valid = bool(value) or label in ("Код", "Число записей")
             result(f"ordinal/md/{label}/{value}", f"\n\n   | {label} | Итог | Основание |\n   |---|---|---|\n"
@@ -162,6 +162,15 @@ def legacy(record):
             result(f"ordinal/html/{label}/{value}", f"\n\n   <table><tr><th>{label}</th><th>Итог</th>"
                    f"<th>Основание</th></tr><tr><td>1</td><td>{value}</td><td> -> {LIMIT} -> {AC}</td></tr></table>",
                    valid)
+    for label, cell in (("ID", "T1"), ("Действие", "Запросите расчёт."), ("Показатель", "Срок обработки"),
+                        ("Шаг", "drain"), ("Кто проверяет", "Тестировщик"), ("Условие", "Без ошибок.")):
+        for observation in ("", "PASS", "Успешно", "За 30 минут"):
+            valid = observation == "За 30 минут"
+            result(f"metadata/md/{label}/{observation}", f"\n\n   | {label} | Ожидаемый результат | Основание |\n"
+                   f"   |---|---|---|\n   | {cell} | {observation} | -> {LIMIT} -> {AC} |", valid)
+            result(f"metadata/html/{label}/{observation}", f"\n\n   <table><tr><th>{label}</th>"
+                   f"<th>Ожидаемый результат</th><th>Основание</th></tr><tr><td>{cell}</td>"
+                   f"<td>{observation}</td><td> -> {LIMIT} -> {AC}</td></tr></table>", valid)
     for title in ("", "**Таблица 1. Сверка**", "Результаты обработки", "`Сводка`"):
         preface = ("\n\n   " + title if title else "") + "\n\n   "
         for value, status, valid in (("", "", False), ("успешно", "корректно", False),
