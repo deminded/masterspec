@@ -665,7 +665,10 @@ class PlanWorkflowTests(unittest.TestCase):
     def test_implementation_distinguishes_decimal_measurements_and_verdict_only_facts(self):
         self.verify_measured_fact("4.25. 1 запись по запросу 42.")
 
-    def verify_measured_fact(self, value):
+    def test_implementation_verifies_literal_xml_and_a_second_percentage(self):
+        self.verify_measured_fact("4.25. 100% записей сохранены.", '`<response code="403"/>`')
+
+    def verify_measured_fact(self, value, response="По запросу 42 получен 403 из-за размера"):
         c = self.c
         self.prepare_observations()
         step = "tc-int-demo#invalid-page"
@@ -695,10 +698,11 @@ class PlanWorkflowTests(unittest.TestCase):
             self.assertIn("elapsed_s", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
             c.cli("record", "certify", "--verdict", "pass", ok=False)
         measured = body.replace("elapsed_s=6", "elapsed_s=" + value)
-        c.write(report, measured.replace("По запросу 42 получен 403 из-за размера", "PASS<br>OK"))
-        self.assertIn("actual evidence", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
+        for verdict in ("OK", "ПРОЙДЕНО", "PASSED", "SUCCESS"):
+            c.write(report, measured.replace("По запросу 42 получен 403 из-за размера", "PASS<br>" + verdict))
+            self.assertIn("actual evidence", c.cli("record", "verify", "--verdict", "pass", ok=False)["error"])
         c.cli("record", "certify", "--verdict", "pass", ok=False)
-        c.write(report, measured)
+        c.write(report, measured.replace("По запросу 42 получен 403 из-за размера", response))
         self.assertEqual(c.cli("record", "verify", "--verdict", "pass")["next"], "certify")
         c.commit("Verified a decimal measurement")
         self.assertEqual(c.certified()["next"], "release-complete")

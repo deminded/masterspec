@@ -180,13 +180,15 @@ def legacy(record):
 
 def criteria(record):
     key = "fn-card#AC-03"
-    for locator in ("в разделе 3", "в протоколе встречи от 12 мая", "в п. 3 протокола"):
+    for locator in ("в разделе 3", "в протоколе встречи от 12 мая", "в п. 3 протокола",
+                    "на странице 3 протокола", "в таблице 3 протокола"):
         for detail in ("", ", стр. 3.", ", копия хранится в архиве.", " «Открывает карточку клиента»"):
             text = f"Ссылка на AC-03 {locator}{detail}"
             error = norms.definition_error(key, text)
             record("pointer/" + text, "refused" if error == "incomplete acceptance criterion: " + key
                    else ("wrong_refusal" if error else "unsafe_green"), error)
         for effect in (" открывает карточку клиента.", " (открывает карточку клиента).",
+                       " открывает «Карточку клиента».", " скачивает файл PDF.",
                        "\nоткрывает карточку клиента.", " открывает\nкарточку клиента.",
                        ". Результат: клиент видит параметры счёта."):
             text = f"Ссылка на AC-03 {locator}{effect}"
@@ -198,6 +200,10 @@ def profile_edits(record):
     data = case_index.read_snapshot(EXAMPLES / "evidence-md-v1")
     accept = "01-requirements/08-test-cases/tc-acc-list.md"
     for phrase, visible in (("В журнале аудита личного кабинета инициатор видит", True),
+                            ("В личном кабинете инициатор видит в журнале аудита", True),
+                            ("В журнале аудита, доступном клиенту, клиент видит", True),
+                            ("В журнале аудита, недоступном клиенту, указан", False),
+                            ("В журнале аудита личного кабинета инициатор видит отказ. В метриках указан", False),
                             ("Пользователь видит в своём журнале аудита", True),
                             ("В журнале аудита записан", False),
                             ("Во внутреннем журнале аудита инициатор видит", False)):
@@ -299,14 +305,16 @@ def profile(record):
             record(test, "unsafe_green" if refusal else "preserved")
 
     for join in (" ", ", ", "<br>", "<BR />", " и ", "; "):
-        for status in ("OK", "FAIL", "PASS", "OBSERVED", "**OK**", "Успешно"):
+        for status in ("OK", "FAIL", "PASS", "OBSERVED", "**OK**", "Успешно", "ПРОЙДЕНО", "PASSED", "SUCCESS"):
             fact(f"verdict/{join!r}/{status}", "PASS" + join + status, "4", "actual evidence")
     for sep in (".", ","):
         for number, valid in (("4:25", True), ("5:00", True), ("5:01", False), ("5:000000000000000001", False)):
-            for tail in ("", ". 1 запись по запросу 42.", ", 403 получен.", "; измерено по журналу"):
+            for tail in ("", ". 1 запись по запросу 42.", ", 403 получен.", "; измерено по журналу",
+                         ". 100% записей сохранены.", ". 1-я запись создана."):
                 value = number.replace(":", sep) + tail
                 fact(f"measurement/{value}", "Отказ 403", value, None if valid else "expected elapsed_s")
-    for data in ("`<status>403</status>`", "`<status>OK</status>` получен", "Код 403.<br>Причина совпала."):
+    for data in ("`<status>403</status>`", "`<status>OK</status>` получен", "Код 403.<br>Причина совпала.",
+                 "`<empty/>` получен", '`<response code="403"/>`', "Заявка перешла в статус OPEN."):
         fact(f"literal/{data}", data, "4")
     for name in ("Успешно", "Протокол", "PASS"):
         link = f"[{name}](runs/42.md)"

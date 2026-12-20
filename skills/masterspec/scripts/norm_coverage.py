@@ -192,14 +192,15 @@ def ac_opening(statement: str) -> str:
     return inline_text(first).strip()
 
 
-LOCATOR = (r"(?:§|пп?\.|(?:(?:под)?пункт|протокол|документ|реестр|раздел|приложени|отч[её]т)\w*\b)")
+LOCATOR = (r"(?:§|(?:пп?|стр|табл)\.|(?:(?:под)?пункт|протокол|документ|реестр|раздел|"
+           r"приложени|отч[её]т|страниц|таблиц)\w*\b)")
 LOCATION_START = re.compile(rf"(?:(?:в|во|из|на|по|от|согласно)\s+(?:[\w-]+\s+)?)?{LOCATOR}", re.I)
 QUOTED_TITLE = re.compile(r'«[^»]*»|„[^“]*“|“[^”]*”|"[^"]*"|\[[^]]*\]')
 # Legacy descriptions of a link's behaviour. An arbitrary extension of a
 # document locator is not positive evidence. New authors can always state the
 # outcome explicitly instead of teaching the reader more names of documents.
 LINK_EFFECT = re.compile(
-    r"\b(?:(?:открывает|открывать|вед[её]т|переводит|переносит|показывает|приводит|меняет|становится)"
+    r"\b(?:(?:открывает|открывать|скачивает|вед[её]т|переводит|переносит|показывает|приводит|меняет|становится)"
     r"\s+\w+|(?:не)?видна|недоступна|выделена|подч[её]ркнута|подсвечивается)\b", re.I)
 
 
@@ -210,7 +211,9 @@ def _citation(tail: str) -> bool:
         return True
     if not LOCATION_START.match(location):
         return False
-    text = QUOTED_TITLE.sub(" ", location)
+    # A title is an object of a verb, never the source of the verb.
+    # Keep "открывает «Карточку»" distinct from "в разделе «Открывает карточку»".
+    text = QUOTED_TITLE.sub(lambda m: "объект" if substantive(m[0][1:-1], outcome=True) else " ", location)
     if marker := re.search(r"\bРезультат\s*:", text, re.I):
         return not substantive(text[marker.end():], outcome=True)
     return not LINK_EFFECT.search(text)

@@ -217,6 +217,10 @@ class ProfileTest(unittest.TestCase):
         key = "tc-acc-list#limit/reason"
         for text, allowed in (
             ("В журнале аудита личного кабинета инициатор видит отказ", True),
+            ("В личном кабинете инициатор видит в журнале аудита отказ", True),
+            ("В журнале аудита, доступном клиенту, клиент видит отказ", True),
+            ("В журнале аудита, недоступном клиенту, записан отказ", False),
+            ("В журнале аудита, доступном клиенту, виден отказ. В метриках записан отказ", False),
             ("Пользователь видит в своём журнале аудита отказ", True),
             ("В доступном клиенту журнале аудита отображается отказ", True),
             ("В журнале аудита записан отказ", False),
@@ -444,11 +448,15 @@ class ObservationReviewTest(unittest.TestCase):
                 plan.check_results(RESULTS.replace("Оба исхода установлены", text), CHECKS)
                 with self.assertRaisesRegex(ValueError, "actual evidence"):
                     fact(text)
-        for text in ("`<status>OK</status>` получен", "`<status>403</status>`", "PASS<br/>Ответ 403"):
+        for text in ("`<status>OK</status>` получен", "`<status>403</status>`", "PASS<br/>Ответ 403",
+                     '`<response code="403"/>`', "`<empty/>` получен", "Получен `<empty/>`",
+                     "Заявка перешла в статус OPEN.", "SUCCESS<br>Получено 13 записей"):
             with self.subTest(literal=text):
                 plan.check_results(RESULTS.replace("Оба исхода установлены", text), CHECKS)
                 fact(text)
         for text in ("PASS<br>OK", "PASS<br /> **OK**", "OK, PASS", "OK<br>Успешно", "PASS; FAIL",
+                     "PASS<br>ПРОЙДЕНО", "PASS<br>PASSED", "PASS<br>SUCCESS", "ОК, ПРОЙДЕН", "SUCCESS<br>FAILED",
+                     '`<response code=/>`', '<response code="403"/>',
                      "PASS<br>OK<br/>[Протокол](run.md#42)", "OK и OK", "OK<br/>N/A", "`OK`. PASS"):
             with self.subTest(empty=text), self.assertRaisesRegex(ValueError, "actual evidence"):
                 fact(text)
@@ -464,13 +472,15 @@ class ObservationReviewTest(unittest.TestCase):
             plan.check_results(body, CHECKS, route="implementation", facts=facts)
 
         for value in ("0", "4,999", "5,000", "5.0.", "5,0, замер один", "5; запись найдена", "5. Причина верна.",
+                      "4.25. 100% записей сохранены.", "4,25. 100% записей сохранены.", "4.25. 1-я запись создана.",
+                      "4,25. 1‑й запрос.", "4.25. 100 % записей сохранены.",
                       "4.25. 1 запись по запросу 42.", "4,25. 1 запись", "4.25, 403 получен по запросу 42"):
             with self.subTest(value=value):
                 verify(value)
         for value in ("5,9", "5.9", "5,000000000000000000001", "5,9.1", "5.0,9", "5, 9", "5,",
                       "5..9", "5e2", "5 с, elapsed_s=4", "5[,9](result.md)", "5,9 с", "5,9, факт",
                       "5. 9", "5 , 9", "5 . 9", "5[,0](result.md)", "5,\u00a09", "5,0. 9", "5.0 9 с",
-                      "5.00001. 1 запись", "5,9, 403 получен", "5.0,<br>9"):
+                      "5.00001. 1 запись", "5,9, 403 получен", "5.0,<br>9", "5, 9%", "5.0. 9-0", "5.01. 1-я запись"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "elapsed_s"):
                 verify(value)
 
