@@ -11,7 +11,7 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 from case_catalog import catalogue, main, markdown
-from case_index import CaseIndex, check_changes, operations, read_snapshot
+from case_index import CaseIndex, check_changes, operations, previous_evidence, read_snapshot
 from case_model import mapping, parse_case, sections
 from norm_coverage import TC_DIRS, check_coverage, check_step, coverage_keys
 sys.path.pop(0)
@@ -34,6 +34,37 @@ KEY = "fn-send-notification#AC-02"
 
 
 class CaseCatalogTests(unittest.TestCase):
+    def test_wrapped_phrases_and_addresses_keep_the_last_obligation(self):
+        phrase = "к концу окна множества совпадают. -> " + PERFORMANCE
+        lost = self.edited(LOAD, phrase, "Множества совпадают.")
+        expected = CaseIndex(self.data).case(LOAD).steps
+        for result in ("Обработка 43 000 записей завершена\n   успешно. -> " + PERFORMANCE,
+                       "Сверка завершилась\n   успешно.\n   Множества совпадают. -> " + PERFORMANCE,
+                       *(f"Множества совпадают. {arrow}{space}{PERFORMANCE}"
+                         for arrow in ("->", "→") for space in ("\u00a0", "\u202f", "\n   ", "&nbsp;"))):
+            with self.subTest(result=result):
+                old = self.edited(LOAD, phrase, result)
+                index = CaseIndex(old)
+                self.assertEqual(index.case(LOAD).errors, [])
+                self.assertEqual(previous_evidence(index, LOAD), {"steps": expected, "unassigned": []})
+                self.assertIn(PERFORMANCE + ": lost the last test step", check_changes(old, lost, ""))
+                self.assertFalse(check_changes(old, self.data, ""))
+
+    def test_malformed_classified_result_only_protects_the_old_visible_basis(self):
+        phrase = "к концу окна множества совпадают. -> " + PERFORMANCE
+        lost = self.edited(LOAD, phrase, "Множества совпадают.")
+        before = self.edited(LOAD, phrase, "успешно. -> " + PERFORMANCE)
+        index = CaseIndex(before)
+        self.assertIn(PERFORMANCE, index.trace()["without_step"])
+        self.assertIn(PERFORMANCE, previous_evidence(index, LOAD)["unassigned"])
+        self.assertIn(PERFORMANCE + ": lost the last test step", check_changes(before, lost, ""))
+        for suffix in (f"\n\n   ```\n   -> {PERFORMANCE}\n   ```",
+                       f"\n\n## Постусловия\n-> {PERFORMANCE}", f"\n\n   <div hidden> -> {PERFORMANCE}</div>"):
+            with self.subTest(suffix=suffix):
+                source = self.edited(LOAD, phrase, "успешно.")
+                source[LOAD] += suffix.encode()
+                self.assertNotIn(PERFORMANCE, previous_evidence(CaseIndex(source), LOAD)["unassigned"])
+
     def test_unsectioned_legacy_result_cannot_disappear_or_supply_positive_coverage(self):
         body = ("# Очередь\n1. Сверьте события. <!-- step:drain -->\n"
                 "   **Тестовые данные:** 100 событий\n"

@@ -62,6 +62,7 @@ class _HTML(HTMLParser):
         self.hidden = []
         self.code_depth = 0
         self.links = 0
+        self.headers = 0
         self.boundary = False
         self.parts = []
         self.prose = []
@@ -78,6 +79,8 @@ class _HTML(HTMLParser):
             self.code_depth += 1
         if tag == "a":
             self.links += 1
+        if tag == "th":
+            self.headers += 1
         if (self.hidden or tag in ("pre", "script", "style", "textarea", "template", "title", "head")
                 or "hidden" in attrs or str(attrs.get("aria-hidden")).lower() == "true"
                 or (tag == "details" and "open" not in attrs)
@@ -89,6 +92,8 @@ class _HTML(HTMLParser):
             self.code_depth -= 1
         if tag == "a" and self.links:
             self.links -= 1
+        if tag == "th" and self.headers:
+            self.headers -= 1
         if self.hidden and self.hidden[-1] == tag:
             self.hidden.pop()
         if tag in ("div", "p", "li", "tr", "td", "th"):
@@ -97,7 +102,7 @@ class _HTML(HTMLParser):
     def handle_data(self, data):
         if not self.hidden:
             self.parts.append(data)
-            self.prose.append(" " * len(data) if self.links else data)
+            self.prose.append(" " * len(data) if self.links or self.headers else data)
 
     def block(self, token):
         self.parts.clear()
@@ -110,7 +115,7 @@ class _HTML(HTMLParser):
 class Paragraph(NamedTuple):
     end: int
     text: str
-    prose: str  # Link labels masked at the same offsets as in text.
+    prose: str  # Links and table headings masked at the same offsets as in text.
 
 
 def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[str]]:
@@ -123,6 +128,7 @@ def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[s
     parts, prose, comments = [], [], []
     html = html or _HTML()
     linked = False
+    wrap = None
     children = token.children
     for i, child in enumerate(children):
         if child.type == "html_inline":
@@ -130,7 +136,7 @@ def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[s
                 if not html.hidden and not html.code_depth and child.meta["first_line"]:
                     comments.append(child.content)
             elif re.match(r"</?[a-zA-Z]", child.content):
-                if not html.hidden and re.match(r"<(?:br|hr)(?=[\s/>])", child.content, re.I):
+                if not html.hidden and re.match(r"</?(?:br|hr|td|th|tr)(?=[\s/>])", child.content, re.I):
                     parts.append("\n")
                     prose.append("\n")
                 if re.match(r"<h[12](?=[\s/>])", child.content, re.I):
@@ -142,7 +148,14 @@ def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[s
             continue
         if html.hidden:
             continue
-        if child.type in ("softbreak", "hardbreak"):
+        if child.type == "softbreak":
+            # A wrapped sentence or address is still a single paragraph. The
+            # next nonempty token decides whether a structural line starts.
+            wrap = len(parts)
+            parts.append(" ")
+            prose.append(" ")
+            continue
+        if child.type == "hardbreak":
             value = "\n"
         elif child.type in ("text", "code_inline"):
             value = child.content
@@ -152,8 +165,14 @@ def _step_paragraph(token, html: _HTML | None = None) -> tuple[Paragraph, list[s
                 value = "**" + value + "**"
         else:
             continue
+        if wrap is not None and value:
+            # Preserve the physical boundary of a field and of a lazy numbered
+            # neighbour. The latter is truncated by norm_coverage.actions.
+            if re.match(r"^[ \t]*(?:\*\*(?:Действие|Тестовые данные|Ожидаемый результат):\*\*|\d+[.)]\s+)", value):
+                parts[wrap] = prose[wrap] = "\n"
+            wrap = None
         parts.append(value)
-        prose.append(" " * len(value) if linked or html.links else value)
+        prose.append(" " * len(value) if linked or html.links or html.headers else value)
     return Paragraph(token.map[1], "".join(parts), "".join(prose)), comments
 
 
@@ -236,8 +255,8 @@ class Document:
                     paragraph = Paragraph(paragraph.end, paragraph.text, " " * len(paragraph.text))
                 if cell in ("td_open", "th_open") and begin in self.paragraphs:
                     left = self.paragraphs[begin]
-                    paragraph = Paragraph(paragraph.end, left.text + " | " + paragraph.text,
-                                          left.prose + " | " + paragraph.prose)
+                    paragraph = Paragraph(paragraph.end, left.text + "\n" + paragraph.text,
+                                          left.prose + "\n" + paragraph.prose)
                 self.paragraphs[begin] = paragraph
                 if begin in self.list_items:
                     self.item_comments[begin] = comments

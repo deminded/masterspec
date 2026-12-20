@@ -772,7 +772,7 @@ class PlanWorkflowTests(unittest.TestCase):
         case.write_bytes(original)
         self.assertEqual(c.cli("status")["next"], "release-complete")
 
-    def prepare_drain(self, *, drop=True):
+    def prepare_drain(self, *, drop=True, previous_result=None):
         c = self.c
         c.fixture(open_release=False)
         path = "02-specifications/08-test-cases/tc-int-drain.md"
@@ -807,8 +807,9 @@ status: draft
    **Тестовые данные:** 100 событий
    **Ожидаемый результат:** множества совпадают. -> fn-send#AC-01"""
         table = "\n\n   | Окно | Основание |\n   |---|---|\n   | 30 минут | -> nfr-queue#NFR-PERF-01 |"
-        c.write(c.specs / path, intro + step + table + "\n")
-        c.commit("Legacy table is the last NFR check")
+        previous = step + table if previous_result is None else step.replace("множества совпадают.", previous_result)
+        c.write(c.specs / path, intro + previous + "\n")
+        c.commit("Legacy result is the last NFR check")
         flow.release.start(c.root, "one")
         c.commit("Release")
         flow.release.feature(c.root, "send")
@@ -849,6 +850,11 @@ status: draft
                     link = result["evidence"]["case_ledger"][path]
                     self.assertIn("nfr-queue#NFR-PERF-01", link["before"]["steps"]["drain"])
                     self.assertNotIn("nfr-queue#NFR-PERF-01", link["after"]["steps"]["drain"])
+
+    def test_wrapping_the_original_result_cannot_waive_the_last_nfr_at_review(self):
+        self.prepare_drain(previous_result="Сверка завершилась\n   успешно. ->\n   \u00a0nfr-queue#NFR-PERF-01")
+        error = self.c.cli("record", "review", ok=False)["error"]
+        self.assertIn("nfr-queue#NFR-PERF-01: lost the last test step", error)
 
     def test_future_reader_losing_the_same_link_on_both_sides_cannot_revalidate_a_receipt(self):
         c = self.c

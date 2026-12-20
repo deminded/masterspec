@@ -356,7 +356,7 @@ def result_refs(result: str | Step) -> set[str]:
     return result.references if isinstance(result, Step) else set(EVIDENCE.findall(result))
 
 
-def resolvable_evidence(text: str) -> dict[str, list[str]]:
+def resolvable_evidence(text: str, *, unassigned: set[str] | None = None) -> dict[str, list[str]]:
     """Keep the address and outcome links of each independently usable old step."""
     result = {}
     for anchor, matches in _anchored_actions(text).items():
@@ -365,6 +365,11 @@ def resolvable_evidence(text: str) -> dict[str, list[str]]:
         try:
             outcome = _resolved_result(matches)
         except ValueError:
+            # A damaged result in a classified case still carries obligations.
+            # Do not assign coverage or guess between duplicate old step IDs.
+            if unassigned is not None and len(matches) == 1 and isinstance(matches[0].block, StepBlock):
+                visible = matches[0].block.text.partition("**Ожидаемый результат:**")[2]
+                unassigned.update(EVIDENCE.findall(visible))
             continue
         result[anchor] = sorted(result_refs(outcome))
     return result

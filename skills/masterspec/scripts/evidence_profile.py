@@ -15,12 +15,14 @@ SLUG = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 STEP_ID = r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*"
 IDENTIFIER = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
 FAULT = rf"tc-flt-{SLUG}/FLT-[A-Z0-9]+(?:-[A-Z0-9]+)*"
-ARROW = r"(?:->|→)[ \t]*`?"
+# A Markdown soft wrap is folded by the inline reader. Never cross hard
+# breaks, list items, paragraphs or cells to assemble a new reference.
+ARROW = r"(?:->|→)[ \t\u00a0\u202f]*`?"
 CLAUSE = (rf"(?:fn-{SLUG}#(?:AC-{IDENTIFIER}|A[0-9]+)|nfr-{SLUG}#NFR-{IDENTIFIER}|"
           rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#branch-[0-9]+)")
 DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
-GENERIC_RESULT = re.compile(r"(?:(?:всё|все|система) )?(?:(?:работает|обработано) )?"
-                            r"(?:успешно|корректно|как ожидается|как ожидалось|корректный результат)", re.I)
+GENERIC_RESULT = re.compile(r"\b(?:(?:всё|все|система)\s+)?(?:(?:работает|обработано)\s+)?"
+                            r"(?:успешно|корректно|как\s+ожидается|как\s+ожидалось|корректный\s+результат)\b", re.I)
 
 
 def plain(text: str) -> str:
@@ -33,8 +35,11 @@ def substantive(text: str, *, allow_na: bool = False, outcome: bool = False) -> 
     value = plain(value).strip(DECORATION)
     if allow_na:
         value = re.sub(r"^N/A\s*[—–:-]\s*", "", value, flags=re.I)
-    if outcome and GENERIC_RESULT.fullmatch(value):
-        return False
+    if outcome:
+        # A series of stock phrases joined by punctuation is still empty.
+        remainder = GENERIC_RESULT.sub(" ", value)
+        if not any(c.isalnum() for c in re.sub(r"\b(?:и|или|and|or)\b", "", remainder, flags=re.I)):
+            return False
     if not any(c.isalnum() for c in value) or re.fullmatch(r"(и|или|and|or)", value, re.I):
         return False
     return not re.match(

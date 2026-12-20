@@ -206,8 +206,8 @@ def previous_evidence(index: CaseIndex, path: str) -> dict:
     if not case.errors:
         return {"steps": case.steps, "unassigned": []}
     text = index.data[path].decode("utf-8-sig")
-    prior = resolvable_evidence(text)
     uncertain = set()
+    prior = resolvable_evidence(text, unassigned=uncertain)
     if case.legacy:
         doc = Document(text)
         result = False
@@ -219,7 +219,7 @@ def previous_evidence(index: CaseIndex, path: str) -> dict:
                 result = True
             if result:
                 uncertain.update(EVIDENCE.findall(line))
-        uncertain.difference_update(*prior.values())
+    uncertain.difference_update(*prior.values())
     return {"steps": prior, "unassigned": sorted(uncertain)}
 
 

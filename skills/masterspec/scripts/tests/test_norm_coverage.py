@@ -45,6 +45,36 @@ AFTER = {**BASE, ALG: BASE[ALG].replace(b"1.", "1\n   и не больше 100."
 
 
 class CoverageTests(unittest.TestCase):
+    def test_only_soft_wraps_within_one_paragraph_can_connect_a_reference(self):
+        start = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:** Отказ 403."
+        for text in (" ->\n   ", " →\u00a0", " ->\n   \u00a0", " ->\t"):
+            with self.subTest(text=text):
+                self.assertEqual(resolvable_evidence(start + text + FAULT), {"invalid-page": [FAULT]})
+        for text in (" ->  \n   ", " ->\\\n   ", " -><br>", " ->\n\n   ", " ->\n   - ",
+                     " ->\n   > ", "\n\n   | Итог | Код |\n   |---|---|\n   | Запись -> | "):
+            with self.subTest(text=text):
+                self.assertNotIn(FAULT, resolvable_evidence(start + text + FAULT).get("invalid-page", []))
+
+    def test_headers_addresses_and_series_of_placeholders_are_not_observations(self):
+        start = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
+
+        def table(first, second):
+            return f"\n\n   | Итог | Код | Основание |\n   |---|---|---|\n   | {first} | {second} | -> {FAULT} |"
+
+        def html(outcome):
+            return ("\n\n   <table><tr><th>Итог</th><th>Основание</th></tr>"
+                    f"<tr><td>{outcome}</td><td> -> {FAULT}</td></tr></table>")
+
+        for extra in (table("успешно", "корректно"), table("", ""), html(""), html("корректно"),
+                      f" успешно, корректно. -> {FAULT}", f" Успешно и\n   корректно. -> {FAULT}",
+                      f" успешно. Корректно. -> {FAULT}", f" Успешно, как ожидалось. -> {FAULT}"):
+            with self.subTest(extra=extra):
+                self.assertEqual(resolvable_evidence(start + extra + "\n"), {})
+        for extra in (table("Запрос отклонён", "403"), html("Отказ 403"),
+                      f" Запрос отклонён, запись сохранена\n   успешно. -> {FAULT}"):
+            with self.subTest(extra=extra):
+                self.assertEqual(resolvable_evidence(start + extra + "\n"), {"invalid-page": [FAULT]})
+
     def test_legacy_result_keeps_visible_table_html_and_numbered_items(self):
         body = CASE + STEP.split("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:** Отказ 403."
         for extra in (
