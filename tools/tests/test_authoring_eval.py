@@ -86,6 +86,24 @@ class AuthoringEvalTests(unittest.TestCase):
         result = ev.migration()
         self.assertEqual([result[k] for k in ("cases", "retained_steps", "migrated_cases", "migrated_steps",
                                               "second_pass_changes")], [13, 35, 5, 12, 0])
+        self.assertEqual(result["deadline_scope"], {"converted": 1, "review": 5})
+
+    def test_migration_key_detects_inversion_or_edit_inside_a_candidate(self):
+        original = ev.inventory
+        path = "01-requirements/08-test-cases/tc-acc-checksum.md"
+        for old, new in (("контрольные суммы равны.", "контрольные суммы различаются."),
+                         ("Сравните результаты", "Удалите результаты"), ("1, 2, 3", "3, 2, 1"),
+                         ("## Шаг equal", "## Шаг other"), ("criticality: low", "criticality: high")):
+            def corrupt(*args, **kwargs):
+                rows, updates = original(*args, **kwargs)
+                if path in updates:
+                    self.assertIn(old.encode(), updates[path])
+                    updates[path] = updates[path].replace(old.encode(), new.encode())
+                return rows, updates
+
+            with (self.subTest(old=old), patch.object(ev, "inventory", side_effect=corrupt),
+                  self.assertRaisesRegex(ValueError, "tc-acc-checksum.md: migrated text")):
+                ev.migration()
 
     def test_blind_export_and_separate_scoring_of_retries_scope_and_decision(self):
         with TemporaryDirectory() as temp:

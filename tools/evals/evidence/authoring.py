@@ -185,13 +185,58 @@ def compare(pair, baseline=None):
     return results, errors
 
 
+def expected_conversion(name, source, steps, bindings):
+    """Literal before and after for the 12 reviewed, single-observation steps.
+
+    Don't use the parser, renderer or conversion code to derive either side.
+    Everything outside the steps and profile declaration must survive verbatim.
+    """
+    require([s["id"] for s in steps] == list(bindings), f"{name}: step keys disagree")
+    old, new = [], []
+    for number, step in enumerate(steps, 1):
+        key, action, data, expect = (step[k] for k in ("id", "action", "data", "expect"))
+        result = " -> ".join([expect, *bindings[key]])
+        old.append(f"{number}. **Действие:** {action} <!-- step:{key} -->\n"
+                   f"   **Тестовые данные:** {data}\n   **Ожидаемый результат:** {result}")
+        new.append(f"## Шаг {key}\n\nДействие: {action}\n\nДанные: {data}\n\n- result: {result}")
+    text = source.decode("utf-8")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    before = ("## Шаги выполнения\n" + "\n\n".join(old)).replace("\n", nl)
+    after = "\n\n".join(new).replace("\n", nl)
+    head, separator, body = text.partition(nl + "---" + nl)
+    require(separator and body.count(before) == 1, f"{name}: review the legacy step text against the frozen key")
+    return (head + nl + "evidence: md-v1" + separator + body.replace(before, after)).encode("utf-8")
+
+
+def deadline_scope():
+    """A bare deadline can move. The same literal under a condition must stay with its owner."""
+    key = "01-requirements/03-nfr/nfr-demo.md"
+    header = "---\ntype: nfr\nslug: nfr-demo\nfactory: demo\nstatus: draft\nowner: example\nupdated: 2026-12-20\n"
+    body = "- NFR-AUDIT-01: deadline_s: 5\n"
+    bare = header + "---\n# NFR\n\n" + body
+    expected = header + "evidence: md-v1\n---\n# NFR\n\n## НФТ NFR-AUDIT-01\n\ndeadline_s: 5\n"
+    rows, updates = inventory({key: bare.encode()})
+    require(rows[0]["action"] == "draft" and updates == {key: expected.encode()}, "Lost a standalone deadline")
+    guards = ("## Только для повторного запроса", "### On retry", "On retry\n---",
+              "При повторном запросе", "<!-- Только для повторной попытки -->")
+    for guard in guards:
+        source = bare.replace(body, guard + "\n\n" + body).encode()
+        snapshot = {key: source}
+        rows, updates = inventory(snapshot)
+        require(rows[0]["action"] == "review" and not updates and snapshot == {key: source},
+                f"Lost a deadline condition: {guard}")
+    return dict(converted=1, review=len(guards))
+
+
 def migration():
     """The frozen 13-case key comes from the earlier reader experiment, not from the proposed writer."""
     from case_migration import step_ids
     from norm_coverage import actions, result_refs, step_fields
 
     reference = load(HERE / "fixtures/legacy.json")
+    steps = load(HERE / "fixtures/legacy_steps.json")
     require(len(reference) == 13 and sum(map(len, reference.values())) == 35, "Missing legacy fixtures")
+    require(len(steps) == 5 and sum(map(len, steps.values())) == 12, "Missing literal migration fixtures")
     groups = {}
     for name in reference:
         root = re.split(r"/(?:01-requirements|02-specifications)/", name, maxsplit=1)[0]
@@ -199,10 +244,21 @@ def migration():
     migrated, retained, decisions = {}, 0, {}
     for directory, expected in groups.items():
         before = read_snapshot(ROOT / directory)
-        rows, replacements = inventory(before)
+        candidates = {}
+        for name, bindings in expected.items():
+            key = directory + "/" + name
+            if key in steps:
+                candidates[name] = expected_conversion(name, before[name], steps[key], bindings)
+        snapshot = before.copy()
+        rows, replacements = inventory(snapshot)
+        require(snapshot == before, f"{directory}: inventory changed its input")
+        require(replacements.keys() == candidates.keys(), f"{directory}: changed migration selection")
+        for name, expected_bytes in candidates.items():
+            require(replacements[name] == expected_bytes, f"{name}: migrated text differs from the frozen key")
         after = {**before, **replacements}
-        _, changes = inventory(after)
-        require(not changes, "Migration was not idempotent")
+        again, changes = inventory(after.copy())
+        current = {row["path"] for row in again if row["action"] == "current"}
+        require(not changes and candidates.keys() <= current, "Migration was not idempotent")
         for entry in rows:
             name = entry["path"]
             decisions[directory + "/" + name] = [entry["action"], entry.get("reason")]
@@ -212,9 +268,6 @@ def migration():
         for name, bindings in expected.items():
             if name in replacements:
                 migrated[directory + "/" + name] = len(bindings)
-                original = [a.anchors[0] for a in actions(before[name].decode("utf-8-sig"))]
-                upgraded = [a.anchors[0] for a in actions(after[name].decode("utf-8-sig"))]
-                require(original == upgraded, f"{name}: changed step order")
             text = after[name].decode("utf-8-sig")
             ids = step_ids(text)
             actual = {ids[a.line]: sorted(result_refs(step_fields(a.block)[2])) for a in actions(text)}
@@ -223,7 +276,7 @@ def migration():
     require(len(migrated) == 5, "Review the expected manual/automatic split")
     return dict(cases=len(reference), retained_steps=retained, migrated_cases=len(migrated),
                 migrated_steps=sum(migrated.values()),
-                second_pass_changes=0, decisions=decisions)
+                second_pass_changes=0, deadline_scope=deadline_scope(), decisions=decisions)
 
 
 def export(dest):
