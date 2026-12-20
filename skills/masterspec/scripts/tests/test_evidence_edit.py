@@ -250,6 +250,16 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(preview["consumer_steps"], {LIMIT: [STEP, "tc-int-old#invalid-page"]})
         self.assertEqual(list(preview["review_required"]), [AUDIT])
 
+    def test_verdict_only_observation_cannot_be_written_by_the_editor(self):
+        before = self.snapshot()
+        for value in ("PASS", "OK", "ПРОЙДЕНО"):
+            with self.subTest(value=value):
+                req = self.req("set_observation", RESPONSE, expect=value)
+                with self.assertRaises(commands.Problem) as exc:
+                    self.submit(req)
+                self.assertEqual(exc.exception.detail["code"], "invalid_evidence")
+                self.assertEqual(self.snapshot(), before)
+
     def test_manual_paste_after_typed_edit_cannot_merge_two_observations(self):
         text = "Метаданные: идентификатор принят, статус OPEN."
         applied = self.submit(self.req("set_observation", RESPONSE, expect=text))
