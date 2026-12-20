@@ -638,12 +638,14 @@ class PlanWorkflowTests(unittest.TestCase):
         c.staged()
         c.write_route()
 
-    def prepare_observations(self, *, history=False):
+    def prepare_observations(self, *, history=False, extra_blanks=False):
         c = self.c
         c.fixture(open_release=False)
         example = Path(__file__).resolve().parents[2] / "examples/evidence-md-v1"
         for path in example.rglob("*.md"):
             body = path.read_text(encoding="utf-8")
+            if extra_blanks and path.name == "tc-int-demo.md":
+                body = body.replace("\nДанные:", "\n\nДанные:").replace("\n- audit", "\n\n- audit")
             if history and path.name == "tc-int-demo.md":
                 body = body.replace("\n\n## Шаг invalid-page",
                                     "\n| history | observe | -> nfr-demo/NFR-AUDIT-01 | Причина отказа |\n\n## Шаг invalid-page")
@@ -837,7 +839,7 @@ status: draft
         c.write_review()
         return path, intro + proposed + "\n"
 
-    def publish_drain(self, path, text):
+    def publish_case(self, path, text):
         c = self.c
         c.cli("record", "review")
         c.cli("record", "approve", "--basis", "Delivery confirmed")
@@ -852,6 +854,36 @@ status: draft
             {"path": path, "before_sha256": old, "after_sha256": flow.file_hash(c.specs / path)}]}))
         c.cli("record", "sync")
         c.commit("Publish the revised steps")
+
+    def test_replace_section_can_repair_a_previously_legal_observation_list(self):
+        self.prepare_observations(extra_blanks=True)
+        c = self.c
+        path = "02-specifications/08-test-cases/tc-int-demo.md"
+        canonical = (Path(__file__).resolve().parents[2] / "examples/evidence-md-v1" / path).read_text(encoding="utf-8")
+        heading = "## Шаг invalid-page"
+        c.staged(outcome=canonical.split(heading)[1].strip())
+        draft = c.change / "change.md"
+        c.write(draft, draft.read_text(encoding="utf-8").replace(fixtures.TARGET, path)
+                .replace("function | fn-send", "test-integration | tc-int-demo").replace("## Delivery", heading))
+        c.write_route("tc-int-demo")
+        step = "tc-int-demo#invalid-page"
+        c.start_review(f"{step}, tc-flt-validation/FLT-003")
+        view = c.cli("coverage", "--test-plan")["evidence"]
+        self.assertFalse(view["review_required"])
+        self.assertEqual(view["case_ledger"][path]["before"], view["case_ledger"][path]["after"])
+        c.write_review()
+        self.publish_case(path, canonical)
+        verify = c.cli("begin", "verify")
+        self.assertEqual(set(verify["observation_facts"]), {step + "/audit", step + "/response"})
+        c.write_verification(verify["report_inputs"]["verify"], "N/A", "Проверена спецификация")
+        report = c.change / "implementation-verification.md"
+        c.write(report, report.read_text(encoding="utf-8") +
+                "\n## Факты наблюдений\n\n| Проверка | Наблюдение | Источник | Результат | Факт |\n|---|---|---|---|---|\n"
+                f"| D1 | {step}/response | сверка | PASS | Отказ 403 для размера 150 |\n"
+                f"| D1 | {step}/audit | сверка | PASS | Указан срок 5 секунд для того же запроса |\n")
+        c.cli("record", "verify", "--verdict", "na")
+        c.commit("Restored the observation list without losing its bases")
+        self.assertEqual(c.certified()["next"], "release-complete")
 
     def test_missing_table_obligation_blocks_before_review_even_without_a_plan_link_to_the_nfr(self):
         path, _ = self.prepare_drain()
@@ -871,7 +903,7 @@ status: draft
 
     def test_future_reader_losing_the_same_link_on_both_sides_cannot_revalidate_a_receipt(self):
         c = self.c
-        self.publish_drain(*self.prepare_drain(drop=False))
+        self.publish_case(*self.prepare_drain(drop=False))
         self.assertEqual(c.verified()["next"], "certify")
         c.commit("Verified the legacy data")
         self.assertEqual(c.certified()["next"], "release-complete")

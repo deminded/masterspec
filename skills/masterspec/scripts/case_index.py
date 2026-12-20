@@ -11,7 +11,7 @@ from case_model import CRITICALITY, Case, parse_case
 from case_yaml import operations as operations
 from change_projection import declared_review_sidecar, require, safe_path
 from evidence_markdown import Document
-from evidence_profile import source_location
+from evidence_profile import profile, source_location
 from norm_coverage import (
     ARROW, END, EVIDENCE, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, clause_changes, definition_error, resolvable_evidence,
     rows, substantive,
@@ -98,6 +98,15 @@ class CaseIndex(SourceIndex):
     def __init__(self, snapshot: Snapshot):
         super().__init__(snapshot)
         self.cases = {}
+
+    def prior_case(self, name: str) -> Case:
+        """Recover previously legal observations without changing the strict inventory."""
+        case = self.case(name)
+        if case.errors and not case.observed_steps and b"evidence" in self.data[name]:
+            prior = parse_case(name, self.data[name], old_spacing=True)
+            if prior.observed_steps:
+                return prior
+        return case
 
     def case(self, name: str) -> Case:
         if name in self.cases:
@@ -196,19 +205,23 @@ class CaseIndex(SourceIndex):
         return errors
 
 
-def previous_evidence(index: CaseIndex, path: str) -> dict:
+def previous_evidence(index: CaseIndex, path: str, *, baseline=True) -> dict:
     """Keep obligations from a damaged sibling or an older, unsectioned result.
 
     An unassigned reference is a potential loss, never positive coverage.
     Do not invent a stable address for it or for an ambiguous old marker.
     """
-    if path not in index.data or not (case := index.case(path)).active:
+    if path not in index.data:
         return {}
-    if not case.errors:
+    case = index.prior_case(path) if baseline else index.case(path)
+    if not case.active:
+        return {}
+    if not case.errors or case.observed_steps:
         return {"steps": case.steps, "unassigned": []}
     text = index.data[path].decode("utf-8-sig")
     uncertain = set()
     with source_location(path):
+        profile(text, case.slug)
         prior = resolvable_evidence(text, unassigned=uncertain)
     if case.legacy:
         doc = Document(text)
@@ -227,7 +240,7 @@ def previous_evidence(index: CaseIndex, path: str) -> dict:
 
 def case_ledger(previous: CaseIndex, index: CaseIndex) -> dict:
     """Snapshot both sides so a future parser cannot silently lose the same link twice."""
-    return {path: dict(before=previous_evidence(previous, path), after=previous_evidence(index, path))
+    return {path: dict(before=previous_evidence(previous, path), after=previous_evidence(index, path, baseline=False))
             for path in sorted(set(case_paths(previous.data)) | set(case_paths(index.data)))
             if previous.data.get(path) != index.data.get(path)}
 

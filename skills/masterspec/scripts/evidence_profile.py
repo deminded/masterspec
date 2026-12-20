@@ -92,17 +92,18 @@ def profile(text: str, owner: str | None = None) -> str | None:
     if not header:
         return None
     key_lines = {}
-    meta = mapping(header, key_lines=key_lines)
+    meta = mapping(header, key_lines=key_lines, line_offset=1)
     if "evidence" not in meta:
         return None
-    line = key_lines.get("evidence", 1) + 1  # opening frontmatter delimiter
+    line = key_lines["evidence"]
     require(meta["evidence"] == "md-v1", f"line {line}: unsupported evidence profile: {meta['evidence']!r}")
     if owner:
-        require(meta.get("slug") == owner, f"{owner}: evidence slug does not match path")
+        require(meta.get("slug") == owner,
+                f"line {key_lines.get('slug', 1)}: {owner}: evidence slug does not match path")
     return "md-v1"
 
 
-def _blocks(document: Document, title: str, pattern: str):
+def _blocks(document: Document, title: str, pattern: str, *, old_spacing=False):
     """Contiguous H2 blocks. No fallback to a different profile or a hidden heading."""
     lines = document.source.splitlines()
     sections = list(document.sections)
@@ -128,21 +129,24 @@ def _blocks(document: Document, title: str, pattern: str):
         owned.update(range(start, end))
         raw = [(i + 1, lines[i]) for i in range(start + 1, end) if lines[i]]
         require(raw, f"{where}: empty {title} {key}")
-        require(raw[0][0] <= start + 3, f"md-v1 line {start + 3}: extra blank line after {title} {key}")
+        require(old_spacing or raw[0][0] <= start + 3, f"md-v1 line {start + 3}: extra blank line after {title} {key}")
         yield key, start + 1, raw
-    require(seen, f"md-v1: missing top-level ## {title} <id>")
     # A misplaced item must not silently disappear at a section boundary.
     # Ordinary explanatory prose and links outside the blocks carry no evidence.
     marker = (r"(?:Действие:|Данные:|- [a-z0-9-]+(?: \(зависит от [^)]+\))?: .* -> )"
               if title == "Шаг" else r"deadline_s:")
     for i, line in enumerate(lines):
-        if i not in owned and re.match(rf"^[ \t>]*(?:#{{2,6}}\s+{title}\b|{marker})", line):
-            raise ValueError(f"md-v1 line {i + 1}: orphaned {title} field or heading")
+        if i not in owned and re.match(rf"^[ \t>]*(?:#{{1,6}}\s+{title}\b|{marker})", line):
+            raise ValueError(f"md-v1 line {i + 1}: orphaned {title} field or heading. Use ## {title} <id>")
+    require(seen, f"md-v1: missing top-level ## {title} <id>")
 
 
 ITEM = rf"- ({STEP_ID})(?: \(зависит от ({STEP_ID}(?:, {STEP_ID})*)\))?:"
 OBSERVATION = re.compile(ITEM + r" (.+)")
-FIELD_MARKER = re.compile(rf"\b(?:Действие|Данные):|{ITEM}(?=\s|$)")
+# The reader accepts exactly ITEM. The guard must also catch a marker damaged
+# while pasting two lines together, even when spaces or a colon moved.
+FIELD_MARKER = re.compile(
+    rf"(?:Действие|Данные)\s*:|(?:[-+*]\s+|(?<![a-z0-9])-){STEP_ID}\s*(?:\([^)]*\)\s*)?:", re.I)
 ADDRESS = re.compile(rf"{CLAUSE}|{FAULT}")
 
 
@@ -157,21 +161,26 @@ def _literal(value: str, line: int, *, data=False, outcome=False):
     return value
 
 
-def steps(document: Document) -> tuple[Step, ...]:
+def steps(document: Document, *, old_spacing=False) -> tuple[Step, ...]:
+    # Before the separator rule, an extra blank line was legal. Only the
+    # baseline reader may relax spacing. Never infer a missing marker or field.
+    def separated(first, second):
+        return second >= first + 2 if old_spacing else second == first + 2
+
     result = []
-    for key, start, raw in _blocks(document, "Шаг", STEP_ID):
+    for key, start, raw in _blocks(document, "Шаг", STEP_ID, old_spacing=old_spacing):
         require(len(raw) >= 3, f"md-v1 line {start}: {key} needs action, data and observations")
         (a, verb), (d, inputs) = raw[:2]
         require(verb.startswith("Действие: "), f"md-v1 line {a}: expected Действие")
-        require(inputs.startswith("Данные: ") and d == a + 2,
+        require(inputs.startswith("Данные: ") and separated(a, d),
                 f"md-v1 line {d}: expected Данные after exactly one blank line")
-        require(raw[2][0] == d + 2, f"md-v1 line {raw[2][0]}: expected one blank line before observations")
+        require(separated(d, raw[2][0]), f"md-v1 line {raw[2][0]}: expected one blank line before observations")
         action = _literal(verb.removeprefix("Действие: "), a)
         data = _literal(inputs.removeprefix("Данные: "), d, data=True)
         seen = {}
         for number, line in raw[2:]:
             where = f"md-v1 line {number}: {key}"
-            require(number == d + 2 + len(seen), f"{where}: extra blank line between observations")
+            require(old_spacing or number == d + 2 + len(seen), f"{where}: extra blank line between observations")
             match = OBSERVATION.fullmatch(line)
             require(number - 1 in document.list_items and match, f"{where}: expected one visible '- id: result -> basis'")
             local, depends, text = match.groups()

@@ -110,7 +110,7 @@ def single_line(value):
 def prepare(case, original: bytes, choice: dict) -> tuple[bytes, dict]:
     """Produce both a draft and native deltas. The latter never change the header."""
     text = original.decode("utf-8-sig")
-    meta = mapping(header_text(text))
+    meta = mapping(header_text(text), line_offset=1)
     kind = "tc-acc" if case.acceptance else "tc-int"
     require(re.fullmatch(kind + "-" + SLUG, case.slug)
             and case.path == ("01-requirements" if case.acceptance else "02-specifications")

@@ -284,12 +284,12 @@ def _result_item(document: Document, line: int) -> bool:
                for begin, end in document.list_items.items())
 
 
-def actions(text: str | Document, *, strict: bool = False):
+def actions(text: str | Document, *, strict: bool = False, old_spacing=False):
     """Resolve real list items. Inventory and migration also flag malformed neighbours."""
     document = Document(text) if isinstance(text, str) else text
     lines = document.lines
     if profile(document.source):
-        for step in steps(document):
+        for step in steps(document, old_spacing=old_spacing):
             yield Action(step.line - 1, [step.id], step, lines[step.line - 1])
         return
     for index, line in enumerate(lines):
@@ -498,6 +498,7 @@ class SourceIndex:
         self._operations = {}
         self._metadata = {}
         self._headers = {}
+        self._key_lines = {}
         self._types = None
 
     def source(self, slug: str) -> str:
@@ -507,9 +508,11 @@ class SourceIndex:
 
     def _header(self, slug: str) -> dict:
         if slug not in self._headers:
-            data = self.data[self.source(slug)]
-            header = header_text(data.decode("utf-8-sig"))
-            self._headers[slug] = mapping(header) if header else {}
+            path = self.source(slug)
+            with source_location(path):
+                header = header_text(self.data[path].decode("utf-8-sig"))
+                lines = self._key_lines[slug] = {}
+                self._headers[slug] = mapping(header, key_lines=lines, line_offset=1) if header else {}
         return self._headers[slug]
 
     def metadata(self, slug: str) -> dict:
@@ -521,7 +524,9 @@ class SourceIndex:
             kind = meta.get("type")
             if (not prefix or not isinstance(kind, str) or self._types.get(kind) != self._types[prefix]
                     or meta.get("slug") != slug):
-                raise ValueError(f"{slug}: source type or slug does not match path")
+                key = "slug" if meta.get("slug") != slug else "type"
+                line = self._key_lines[slug].get(key, 1)
+                raise ValueError(f"{self.source(slug)}: line {line}: {slug}: source type or slug does not match path")
             self._metadata[slug] = meta
         return self._metadata[slug]
 

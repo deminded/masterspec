@@ -121,6 +121,13 @@ class ProfileTest(unittest.TestCase):
             ("page_size=150", "page_size=150 Данные: page_size=0"),
             ("HTTP 403", "Отказ. - status: HTTP 403"),
             ("HTTP 403", "Отказ. - status (зависит от response): HTTP 403"),
+            ("HTTP 403", "Отказ. - status:Код 403"),
+            ("HTTP 403", "Отказ. -  status: Код 403"),
+            ("HTTP 403", "Отказ. -\u2009status :Код 403"),
+            ("HTTP 403", "Отказ.-status:Код 403"),
+            ("HTTP 403", "Отказ. -  status (зависит от response) :Код 403"),
+            ("Запросите список.", "Запросите списокДействие:Удалите список."),
+            ("page_size=150", "page_size=150Данные:page_size=0"),
             ("HTTP 403", "Отказ. Данные: HTTP 403"),
             ("\n\nДанные:", "\n\n\nДанные:"), (response, "\n" + response), (audit, "\n" + audit),
             ("## Шаг invalid-page\n", "## Шаг invalid-page\n\n"),
@@ -145,6 +152,50 @@ class ProfileTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "slug"):
             profile(nfr, "nfr-other")
 
+    def test_only_previous_separators_can_be_repaired_without_erasing_obligations(self):
+        for before in (TEXT.replace("\nДанные:", "\n\nДанные:"), TEXT.replace("\n- audit", "\n\n- audit"),
+                       TEXT.replace("\n- response", "\n\n- response"), TEXT.replace("\nДействие:", "\n\nДействие:")):
+            with self.subTest(text=before[-330:]):
+                previous = updated(before)
+                self.assertTrue(CaseIndex(previous).case(CASE).errors)
+                self.assertFalse(check_changes(previous, DATA, ""))
+                view = review.review(previous, DATA, CHECKS, "")
+                self.assertFalse(view["errors"])
+                self.assertFalse(view["review_required"])
+                ledger = view["case_ledger"][CASE]
+                self.assertEqual(ledger["before"], ledger["after"])
+                self.assertEqual(ledger["before"]["steps"]["invalid-page"], [RULE, LIMIT, FAULT])
+                revised = updated(TEXT.replace("HTTP 403", "HTTP 410"))
+                self.assertEqual(set(review.review(previous, revised, CHECKS, "")["review_required"]), {RESPONSE, AUDIT})
+                dropped = updated(TEXT.partition("\n- audit")[0].replace(", observability", "") + "\n")
+                self.assertFalse(CaseIndex(dropped).case(CASE).errors)
+                self.assertIn(LIMIT + ": lost the last test step", check_changes(previous, dropped, ""))
+                self.assertTrue(check_changes(DATA, previous, ""))
+        for bad in (TEXT.replace("\n\nДанные:", "\nДанные:"), TEXT.replace("- audit", "-  audit")):
+            with self.subTest(bad=bad[-260:]), self.assertRaises(ValueError):
+                review.review(updated(bad), DATA, CHECKS, "")
+
+    def test_participant_visible_audit_history_and_internal_diagnostics_stay_distinct(self):
+        path = "01-requirements/08-test-cases/tc-acc-list.md"
+        source = DATA[path].decode()
+        key = "tc-acc-list#limit/reason"
+        for text, allowed in (
+            ("В журнале аудита личного кабинета инициатор видит отказ", True),
+            ("Пользователь видит в своём журнале аудита отказ", True),
+            ("В доступном клиенту журнале аудита отображается отказ", True),
+            ("В журнале аудита записан отказ", False),
+            ("Во внутреннем журнале аудита инициатор видит отказ", False),
+            ("В журнале аудита личного кабинета клиент видит отказ. В логах записан отказ", False),
+        ):
+            with self.subTest(text=text):
+                new = {**DATA, path: source.replace("Инициатор видит отказ", text).encode()}
+                issues = check_changes(DATA, new, "")
+                checks = {"D1": plan.Check(("tc-acc-list#limit",), "блокер", "Запрос", "Отказ")}
+                result = review.review(DATA, new, checks, "")
+                self.assertEqual(not issues, allowed, issues)
+                self.assertEqual(not result["errors"], allowed, result["errors"])
+                self.assertIn(key, result["review_required"])
+
     def test_errors_identify_the_file_and_original_line_of_the_invalid_field(self):
         for value, number in (("0", 14), ("5.5", 14), ("5\n\ndeadline_s: 6", 16)):
             after = {**DATA, NFR: DATA[NFR].replace(b"deadline_s: 5", b"deadline_s: " + value.encode())}
@@ -152,6 +203,9 @@ class ProfileTest(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, rf"{NFR}.*line {number}\b"):
                     read()
         for text, number in ((TEXT.replace("evidence: md-v1", '"evidence": md-v2'), 9),
+                             (TEXT.replace("## Шаг invalid-page", "### Шаг invalid-page"), 27),
+                             (TEXT.replace("slug: tc-int-demo", "slug: tc-int-other"), 3),
+                             (TEXT.replace("evidence: md-v1", 'evidence: md-v1\n"evidence": md-v1'), 10),
                              (TEXT.replace("Данные: ", "Данные: Данные: "), 31)):
             after = updated("\ufeff" + text.replace("\n", "\r\n"))
             self.assertRegex(" ".join(check_step(after, LINK)), rf"{CASE}.*line {number}\b")

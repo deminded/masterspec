@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 
-def mapping(text: str, *, contract: bool = False, key_lines: dict | None = None) -> dict:
+def mapping(text: str, *, contract: bool = False, key_lines: dict | None = None, line_offset=0) -> dict:
     """Reject duplicate keys instead of silently choosing a classification or a plan."""
     import yaml
 
@@ -11,13 +11,20 @@ def mapping(text: str, *, contract: bool = False, key_lines: dict | None = None)
     class UniqueLoader(yaml.BaseLoader if contract else yaml.SafeLoader):
         def construct_document(self, node):
             if key_lines is not None and isinstance(node, yaml.MappingNode):
-                key_lines.update((key.value, key.start_mark.line + 1)
+                key_lines.update((key.value, key.start_mark.line + 1 + line_offset)
                                  for key, _ in node.value if isinstance(key, yaml.ScalarNode))
             return super().construct_document(node)
 
         def construct_mapping(self, node, deep=False):
             values = super().construct_mapping(node, deep)
             if len(values) != len(node.value) or any(not isinstance(k, str) for k in values):
+                seen = set()
+                for key, _ in node.value:
+                    value = self.construct_object(key, deep=deep)
+                    if not isinstance(value, str) or value in seen:
+                        line = key.start_mark.line + 1 + line_offset
+                        raise ValueError(f"line {line}: expected unique string keys in YAML, got {value!r}")
+                    seen.add(value)
                 raise ValueError("expected unique string keys in YAML")
             return values
 

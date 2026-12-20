@@ -109,7 +109,7 @@ def _view(index, slug, selected=None, *, diagnostics=None):
     meta = index.metadata(slug)
     if meta.get("status") == "deprecated":
         return {}
-    case = index.case(path)
+    case = index.prior_case(path) if diagnostics is None else index.case(path)
     require(case.observed_steps, f"{path}: missing md-v1 steps. " + "\n".join(case.errors))
     if diagnostics is not None:
         diagnostics.extend(f"{path}: {error}" for error in case.errors)

@@ -29,8 +29,14 @@ TAXONOMY = {
 ROLES = {"prepare", "control", "stimulate", "observe", "restore"}
 TARGET = re.compile(rf"{ARROW}((?:api|cmp|data|scn|ui-view|lp|fn|nfr|rules|alg)-{SLUG}"
                     r"(?:/[a-zA-Z0-9][a-zA-Z0-9_.-]*)?)\x60?")
-DIAGNOSTIC = re.compile(r"\b(?:(?:внутренн|диагностическ)\w* (?:журнал|лог)\w*|журнал\w*\s+аудита|лог(?:и|ах|ов|ам|е)?|"
-                        r"traces?|logs?|stacktrace|метрик[аиу]|трассировк[аиу])\b", re.I)
+INTERNAL = re.compile(r"\b(?:(?:внутренн|диагностическ)\w* (?:журнал|лог)\w*|лог(?:и|ах|ов|ам|е)?|"
+                      r"traces?|logs?|stacktrace|метрик[аиу]|трассировк[аиу])\b", re.I)
+AUDIT = r"журнал\w*\s+аудита"
+DIAGNOSTIC = re.compile(rf"{INTERNAL.pattern}|\b{AUDIT}\b", re.I)
+PUBLIC_AUDIT = re.compile(
+    rf"\b(?:{AUDIT}\s+(?:личного кабинета|пользователя|клиента)|"
+    rf"доступн\w+\s+(?:клиенту|инициатору|пользователю)\s+{AUDIT}|"
+    rf"(?:пользователь|клиент|инициатор)\s+видит\s+в\s+сво[её]м\s+{AUDIT})\b", re.I)
 FIXTURE = re.compile(r"\b(?:(?:correlation[-_]?id|expected-event|time-window|fixture)\s*[:=]|"
                      r"(?:stub|live-e2e|production-like|synthetic|заглушк\w*|"
                      r"operationId|SQL|БД|gRPC|Kafka|HTTP|REST|endpoint|эндпоинт\w*)\b|"
@@ -63,9 +69,9 @@ def fields(acceptance: bool) -> tuple[str, ...]:
     return ("scope", "objectives", "path") if acceptance else tuple(TAXONOMY)
 
 
-def case_actions(text: str | Document) -> list[Action]:
+def case_actions(text: str | Document, *, old_spacing=False) -> list[Action]:
     """Every visible numbered step must participate, even without an existing ID."""
-    return list(actions(text, strict=True))
+    return list(actions(text, strict=True, old_spacing=old_spacing))
 
 
 def classification(lines: list[str], acceptance: bool, errors: list[str]) -> dict:
@@ -243,7 +249,7 @@ def check_acceptance(case: Case, basis: str) -> None:
         case.errors.append(f"{key}: acceptance claim without a step result")
 
 
-def parse_case(path: str, data: bytes) -> Case:
+def parse_case(path: str, data: bytes, *, old_spacing=False) -> Case:
     """Parse data even when incomplete. Failed and old cases remain visible in the inventory."""
     slug = PurePosixPath(path).stem
     acceptance = slug.startswith("tc-acc-")
@@ -258,7 +264,7 @@ def parse_case(path: str, data: bytes) -> Case:
         body = "\n".join(document.case_lines())
         case.legacy = "Классификация" not in document.sections.values()
         groups = sections(document)
-        meta = mapping(header_text(text))
+        meta = mapping(header_text(text), line_offset=1)
         if profile(text, slug):
             context = ("Граница наблюдения", "Предварительные действия", "Условия и границы проверки")
             case.preconditions = {key: groups[key] for key in context if key in groups}
@@ -289,11 +295,14 @@ def parse_case(path: str, data: bytes) -> Case:
     if IMPLEMENTATION.search("\n".join(document.lines)) or re.search(r"(?m)^[ \t]{0,3}(?:\x60{3}|~{3})", text):
         case.errors.append("move environment instructions or implementation out of the case")
     content = "\n".join(line for title, lines in groups.items() if title != "Классификация" for line in lines)
-    if acceptance and (DIAGNOSTIC.search(content) or FIXTURE.search(content) or LOWER_LAYER.search(content)
+    # A named customer view is a possible acceptance surface. It never excuses
+    # a separate internal log or a diagnostic qualifier in the same sentence.
+    if acceptance and (INTERNAL.search(content) or DIAGNOSTIC.search(PUBLIC_AUDIT.sub("", content))
+                       or FIXTURE.search(content) or LOWER_LAYER.search(content)
                        or "Поверхности" in groups or "Ограничения воздействия" in groups):
         case.errors.append("acceptance needs a participant-visible outcome, without internal diagnostics or spec references")
     try:
-        items = case_actions(document)
+        items = case_actions(document, old_spacing=old_spacing)
     except ValueError as exc:
         case.errors.append(str(exc))
         return case
