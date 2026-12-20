@@ -190,18 +190,36 @@ def prepare(case, original: bytes, choice: dict) -> tuple[bytes, dict]:
             expected = old.union(choice.get("evidence", {}).get(marker, []))
             require(confirmed.get(marker) == expected, f"{marker}: migration changed evidence, review the result")
     if blocks and case.status == "actual":
-        # Change only a simple top-level status, never an example or nested YAML.
-        src = candidate.decode("utf-8")
-        header = re.match(r"\A\ufeff?---\r?\n(.*?)^---(?:\r?\n|\Z)", src, re.M | re.S)
-        require(header, "expected a delimited YAML header")
-        updated, count = re.subn(r"""(?m)^(status:[ \t]*)(["']?)actual\2(?=[ \t]*(?:#.*)?\r?$)""",
-                                 r"\g<1>\g<2>draft\g<2>", header[1])
-        require(count == 1, "cannot safely downgrade status to draft")
-        candidate = (src[:header.start(1)] + updated + src[header.end(1):]).encode()
+        candidate = downgrade(candidate)
     tags = meta.get("tags", [])
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         tags = repr(tags)
     return candidate, dict(steps=list(ids.values()), blocks=blocks, original_tags=tags)
+
+
+def downgrade(candidate: bytes) -> bytes:
+    """Change only a simple top-level status, never an example or nested YAML."""
+    src = candidate.decode("utf-8")
+    header = re.match(r"\A\ufeff?---\r?\n(.*?)^---(?:\r?\n|\Z)", src, re.M | re.S)
+    require(header, "expected a delimited YAML header")
+    updated, count = re.subn(r"""(?m)^(status:[ \t]*)(["']?)actual\2(?=[ \t]*(?:#.*)?\r?$)""",
+                             r"\g<1>\g<2>draft\g<2>", header[1])
+    require(count == 1, "cannot safely downgrade status to draft")
+    return (src[:header.start(1)] + updated + src[header.end(1):]).encode()
+
+
+def render_block(i, block):
+    lines = [f"### 4.{i}. {PurePosixPath(block['path']).stem}",
+             f"**Файл**: {block['path']}", f"**Раздел**: {block['section']}",
+             f"**Тип правки**: {block['operation']}"]
+    for field, label in (("before", "ДО:"), ("after", "ПОСЛЕ:")):
+        if field in block:
+            body = block[field]
+            fence = "~~~"
+            while fence in body:
+                fence += "~"
+            lines += [label, fence, body, fence]
+    return "\n".join(lines)
 
 
 def change_section(report: dict) -> str:
@@ -211,17 +229,7 @@ def change_section(report: dict) -> str:
     require(blocks, "no migration blocks to export")
     lines = ["## 4. MODIFIED", ""]
     for i, block in enumerate(blocks, start=1):
-        lines += [f"### 4.{i}. {PurePosixPath(block['path']).stem}",
-                  f"**Файл**: {block['path']}", f"**Раздел**: {block['section']}",
-                  f"**Тип правки**: {block['operation']}"]
-        for field, label in (("before", "ДО:"), ("after", "ПОСЛЕ:")):
-            if field in block:
-                body = block[field]
-                fence = "~~~"
-                while fence in body:
-                    fence += "~"
-                lines += [label, fence, body, fence]
-        lines.append("")
+        lines.extend((render_block(i, block), ""))
     document = "\n".join(lines)
     require(diff_blocks(document) == [{"before": "", **block} for block in blocks],
             "cannot represent these sections as an unambiguous change")
@@ -343,6 +351,11 @@ def migrate_cases(work, root: Path, selected=(), decisions=None, approval=None) 
     require(not blockers, "resolve blocked cases or select an unambiguous subset with --case")
     if not replacements:
         return report
+    return publish(work, root, specs, source, index_hash, replacements, report)
+
+
+def publish(work, root, specs, source, index_hash, replacements, report):
+    """Publish an approved migration under the caller's release lock, with rollback."""
     work.release.require_pre_release(root)
     temporary, updates, backups, written = {}, {}, {}, []
     retained = {}

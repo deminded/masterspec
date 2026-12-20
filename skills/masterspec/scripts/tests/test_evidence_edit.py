@@ -1,0 +1,261 @@
+"""End-to-end authoring on real Git features and reader invariants on the shipped fixtures."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(SCRIPTS / "tests"))
+import test_change_test_plan as suite
+import evidence_commands as commands
+import evidence_edit as editor
+from change_projection import diff_blocks
+
+DEMO = SCRIPTS.parent / "examples/evidence-md-v1"
+NFR = "01-requirements/03-nfr/nfr-demo.md"
+CASE = "02-specifications/08-test-cases/tc-int-demo.md"
+LIMIT = "nfr-demo#NFR-AUDIT-01"
+STEP = "tc-int-demo#invalid-page"
+AUDIT, RESPONSE = STEP + "/audit", STEP + "/response"
+FAULT = "tc-flt-validation/FLT-003"
+
+
+def parsed(op, target, rev="a" * 64, **values):
+    return commands.parse_request(json.dumps(dict(op=op, target=target, base_revision=rev, **values)).encode())
+
+
+class ContractTests(unittest.TestCase):
+    def test_types_fields_addresses_and_duplicates_are_closed(self):
+        for value in (None, 0, -1, "5", True, 1.0, [1], {}, float("nan"), float("inf")):
+            with self.subTest(value=value), self.assertRaises(commands.Problem):
+                parsed("set_deadline", LIMIT, deadline_s=value)
+        for op, target, fields in (
+            ("delete", LIMIT, {}), ("set_deadline", "../" + LIMIT, dict(deadline_s=8)),
+            ("set_step", STEP, dict(action=2)), ("set_step", STEP, dict(action="\t")),
+            ("set_deadline", STEP, dict(deadline_s=8)),
+            ("set_observation", STEP, dict(expect="HTTP 200")),
+            ("set_observation", AUDIT, dict(expect="A\nB")),
+            ("set_observation", AUDIT, dict(expect="Норма -> " + LIMIT)),
+            ("set_observation", AUDIT, dict(refs=[LIMIT, LIMIT])),
+            ("set_observation", AUDIT, dict(refs=[{"ref": LIMIT}])),
+            ("set_observation", AUDIT, dict(refs=[STEP])),
+            ("set_observation", AUDIT, dict(depends_on=[RESPONSE])),
+            ("add_observation", AUDIT, dict(expect="Записано.", refs=[LIMIT])),
+            ("set_deadline", LIMIT, dict(deadline_s=8, approved=True)),
+            ("set_step", STEP, {}), ("set_observation", AUDIT, dict(expect="\ud800")),
+        ):
+            with self.subTest(op=op, fields=fields), self.assertRaises(commands.Problem):
+                parsed(op, target, **fields)
+        for data in (b"{", b"[]", b"null", b'{"api":"next"}', b'{"op":"x","op":"y"}', b"\xff"):
+            with self.subTest(data=data), self.assertRaises(commands.Problem):
+                commands.parse_request(data)
+
+    def test_roundtrip_is_semantic_and_preserves_sibling_bytes(self):
+        for newline in (b"\n", b"\r\n"):
+            source = (DEMO / CASE).read_text(encoding="utf-8").encode().replace(b"\n", newline)
+            suffix = newline.join(["## Постусловия".encode(), b"Status.", b""])
+            data = b"\xef\xbb\xbf" + source + newline + suffix
+            records = commands.decode("tc-int-demo", data)
+            req = parsed("set_observation", AUDIT, expect="Причина сохранена в журнале.")
+            out, _ = commands.rewrite(CASE, data, records, req)
+            self.assertEqual(out, data.replace(records.values[AUDIT]["expect"].encode(), req["expect"].encode()))
+            with patch.object(commands, "step_body", return_value=commands.step_body(
+                    "Другая команда.", records.values[STEP]["data"], ["- audit: Иное. -> " + LIMIT])):
+                with self.assertRaisesRegex(commands.Problem, "meaning"):
+                    commands.rewrite(CASE, data, records, req)
+
+    def test_rejects_loss_even_while_sibling_checks_survive(self):
+        body = (DEMO / CASE).read_bytes()
+        records = commands.decode("tc-int-demo", body)
+        for op, target, fields, error in (
+            ("set_observation", RESPONSE, dict(refs=[FAULT]), "would_drop"),
+            ("set_observation", AUDIT, dict(depends_on=[]), "would_drop"),
+            ("set_observation", RESPONSE, dict(depends_on=["audit"]), "invalid_evidence"),
+            ("set_observation", RESPONSE, dict(depends_on=["missing"]), "invalid_evidence"),
+            ("set_observation", AUDIT, dict(expect="Ожидание DEFERRED"), "invalid_evidence"),
+            ("set_observation", AUDIT, dict(expect="PASS<br>OK"), "invalid_evidence"),
+            ("set_observation", AUDIT, dict(expect="Журнал -status: OK"), "invalid_evidence"),
+            ("set_observation", STEP + "/lost", dict(expect="Есть запись."), "unknown_target"),
+            ("add_observation", AUDIT, dict(expect="Другое.", refs=[LIMIT], depends_on=[]), "already_exists"),
+            ("add_observation", STEP + "/more", dict(expect="Подготовка.", refs=[], depends_on=[]), "invalid_evidence"),
+        ):
+            with self.subTest(target=target, fields=fields), self.assertRaises(commands.Problem) as exc:
+                commands.rewrite(CASE, body, records, parsed(op, target, **fields))
+            self.assertEqual(exc.exception.detail["code"], error)
+
+
+class DraftTests(unittest.TestCase):
+    def setUp(self):
+        sample = suite.PlanWorkflowTests()
+        sample.c = self.c = suite.fixtures.WorkflowTest()
+        self.addCleanup(self.c.doCleanups)
+        sample.prepare_observations()
+        self.c.staged()
+        self.root = self.c.root
+        self.change = self.c.change / "change.md"
+
+    def snapshot(self):
+        return {f.relative_to(self.root): f.read_bytes() for f in self.c.specs.parent.rglob("*") if f.is_file()}
+
+    def req(self, op="set_deadline", target=LIMIT, **fields):
+        rev = editor.read(self.root, "send", target.split("#")[0])["base_revision"]
+        return parsed(op, target, rev, **(fields or {"deadline_s": 8}))
+
+    def submit(self, req):
+        preview = editor.edit(self.root, "send", req)
+        result = editor.edit(self.root, "send", req, preview["fingerprint"])
+        self.assertEqual(result, dict(preview, status="applied"))
+        return result
+
+    def test_preview_apply_and_replay_invalidate_only_audit(self):
+        before = self.snapshot()
+        req = self.req()
+        preview = editor.edit(self.root, "send", req)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(preview["impact"], {AUDIT: ["sources"]})
+        self.assertEqual(preview["clauses"], {LIMIT: "modified"})
+        self.assertEqual(preview["before"]["deadline_s"], 5)
+        self.assertEqual(preview["after"]["deadline_s"], 8)
+        self.assertEqual(set(preview["review_required"]), {AUDIT})
+        result = self.submit(req)
+        written = self.snapshot()
+        self.assertEqual([p for p, b in before.items() if written[p] != b], [self.change.relative_to(self.root)])
+        repeat = editor.edit(self.root, "send", req, result["fingerprint"])
+        self.assertEqual((repeat["status"], repeat["replay"]), ("unchanged", True))
+        self.assertEqual(editor.edit(self.root, "send", self.req())["status"], "unchanged")
+        self.assertEqual(written, self.snapshot())
+
+    def test_repeated_operations_reuse_the_section_and_track_cumulative_impact(self):
+        self.submit(self.req())
+        response = self.submit(self.req("set_observation", RESPONSE, expect="HTTP 403 за неверный размер."))
+        self.assertEqual(response["impact"], {AUDIT: ["depends_on"], RESPONSE: ["expect"]})
+        extra = STEP + "/reason"
+        result = self.submit(self.req("add_observation", extra, expect="Причина совпала с правилом.",
+                                      refs=["alg-page#rule-9"], depends_on=["response"]))
+        self.assertEqual(result["impact"], {extra: ["added"]})
+        self.assertEqual(set(result["review_required"]), {RESPONSE, AUDIT, extra})
+        last = self.submit(self.req("set_step", STEP, data="page_size=160"))
+        self.assertEqual(set(last["impact"]), {extra, RESPONSE, AUDIT})
+        new = "nfr-demo#NFR-SECOND-02"
+        self.submit(self.req("add_deadline", new, deadline_s=3))
+        self.submit(self.req("set_deadline", new, deadline_s=9))
+        blocks = diff_blocks(self.change.read_text(encoding="utf-8"))
+        self.assertEqual([b["path"] for b in blocks], [suite.fixtures.TARGET, NFR, CASE, NFR])
+        self.assertEqual(blocks[-1]["after"], "## НФТ NFR-SECOND-02\n\ndeadline_s: 9")
+
+    def test_stale_edit_changed_request_and_concurrent_change_never_overwrite(self):
+        req = self.req()
+        ticket = editor.edit(self.root, "send", req)["fingerprint"]
+        for path in (self.change, self.c.specs / CASE, self.c.specs / NFR):
+            old = path.read_bytes()
+            path.write_bytes(old + b"\n")
+            before = self.snapshot()
+            with self.subTest(path=path), self.assertRaises(commands.Problem) as exc:
+                editor.edit(self.root, "send", req, ticket)
+            self.assertEqual(exc.exception.detail["code"], "stale_revision")
+            self.assertEqual(self.snapshot(), before)
+            path.write_bytes(old)
+        before = self.snapshot()
+        with self.assertRaises(commands.Problem) as exc:
+            editor.edit(self.root, "send", dict(req, deadline_s=10), ticket)
+        self.assertEqual(exc.exception.detail["code"], "wrong_preview")
+        self.assertEqual(self.snapshot(), before)
+        original = editor.stage
+
+        def race(*args):
+            prepared = original(*args)
+            self.change.write_bytes(b"Other author")
+            return prepared
+
+        with patch.object(editor, "stage", side_effect=race), self.assertRaisesRegex(ValueError, "changed"):
+            editor.edit(self.root, "send", req, ticket)
+        self.assertEqual(self.change.read_bytes(), b"Other author")
+        self.assertFalse(list(self.c.change.glob(".mspx-cases-*")))
+
+    def test_invalid_sources_acceptance_and_failed_projection_never_change_files(self):
+        before = self.snapshot()
+        for req in (self.req("set_observation", AUDIT, refs=[LIMIT, "alg-page#rule-101"]),
+                    self.req("set_observation", "tc-acc-list#limit/reason", expect="Получен HTTP 403.")):
+            with self.assertRaises(commands.Problem) as exc:
+                editor.edit(self.root, "send", req)
+            self.assertEqual(exc.exception.detail["code"], "invalid_evidence")
+            self.assertIsInstance(exc.exception.detail["line"], int)
+        req = self.req()
+        with patch.object(editor, "amend", return_value=self.change.read_bytes()):
+            with self.assertRaisesRegex(commands.Problem, "projected draft"):
+                editor.edit(self.root, "send", req)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_first_edit_from_empty_delta_reaches_plan_and_requires_human_review(self):
+        c = self.c
+        text = self.change.read_text(encoding="utf-8")
+        skeleton = (text.split("| #", 1)[0] + "Нет изменений.\n### 2.2." +
+                    text.split("### 2.2.")[1].split("### 4.1.")[0] + "Нет изменений.\n## 5. ADDED\n")
+        self.change.write_bytes(b"\xef\xbb\xbf" + skeleton.replace("\n", "\r\n").encode())
+        result = self.submit(self.req())
+        self.assertTrue(self.change.read_bytes().startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\n", self.change.read_bytes().replace(b"\r\n", b""))
+        self.assertEqual(c.cli("status")["next"], "test-plan")
+        route = c.write_route("nfr-demo")
+        c.write(route, route.read_text(encoding="utf-8") +
+                f"\n## Покрытие норм\n| {LIMIT} | {STEP} | Отказ и аудит. | {FAULT} |\n")
+        c.start_review(", ".join([LIMIT, STEP, FAULT]))
+        review = c.cli("coverage", "--test-plan")["evidence"]
+        self.assertEqual(review["review_required"], result["review_required"])
+        self.assertEqual(review["facts"][AUDIT]["deadlines"], {LIMIT: 8})
+        c.write_review()
+        self.assertIn(AUDIT, c.cli("record", "review", ok=False)["error"])
+        with self.assertRaises(commands.Problem) as exc:
+            self.req()
+        self.assertEqual(exc.exception.detail["code"], "not_draft")
+
+    def test_added_file_only_and_second_edit_to_an_existing_manual_delta(self):
+        new = NFR.replace("nfr-demo", "nfr-second")
+        text = self.change.read_text(encoding="utf-8").replace(
+            "### 2.3.", f"| 1 | nfr | nfr-second | {new} | Новый срок |\n### 2.3.").replace(
+                "Нет изменений.", "- `new/nfr-second.md` — Новый срок")
+        self.c.write(self.change, text)
+        staged = self.c.change / "new/nfr-second.md"
+        self.c.write(staged, (DEMO / NFR).read_text(encoding="utf-8").replace("nfr-demo", "nfr-second"))
+        initial = self.change.read_bytes()
+        target = "nfr-second#NFR-AUDIT-01"
+        result = self.submit(self.req("set_deadline", target, deadline_s=20))
+        self.assertEqual(result["destination"], "new/nfr-second.md")
+        self.assertEqual(self.change.read_bytes(), initial)
+        self.assertFalse((self.c.specs / new).exists())
+        self.assertIn("deadline_s: 20", staged.read_text(encoding="utf-8"))
+        manual = text.replace(suite.fixtures.TARGET, NFR).replace("function | fn-send", "nfr | nfr-demo").replace(
+            "## Delivery", "## НФТ NFR-AUDIT-01").replace("\nSent\n", "\ndeadline_s: 6\n")
+        self.c.write(self.change, manual)
+        self.assertEqual(self.submit(self.req())["before"], {"deadline_s": 6})
+        self.assertEqual(self.change.read_text(encoding="utf-8"), manual.replace("deadline_s: 6", "deadline_s: 8"))
+
+    def test_cli_json_and_error_coordinate(self):
+        path = self.root / "edit.json"
+
+        def invoke(*args, code=0):
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = editor.main(["--root", str(self.root), *args])
+            self.assertEqual(rc, code, out.getvalue() + err.getvalue())
+            self.assertFalse(out.getvalue() if code else err.getvalue())
+            return json.loads(err.getvalue() if code else out.getvalue())
+
+        read = invoke("read", "send", "tc-int-demo")
+        args = ["edit", "send", "--request", str(path)]
+        req = parsed("set_observation", AUDIT, read["base_revision"], depends_on=[])
+        path.write_text(json.dumps(req), encoding="utf-8")
+        report = invoke(*args, code=1)
+        self.assertEqual(report["target"], AUDIT)
+        error = report["error"]
+        self.assertEqual([error[k] for k in ("code", "field", "line", "path", "next")],
+                         ["would_drop", "depends_on", read["lines"][AUDIT], CASE, "review_change"])
+        req.pop("depends_on")
+        path.write_text(json.dumps(dict(req, expect="Сохранена причина.")), encoding="utf-8")
+        preview = invoke(*args)
+        self.assertEqual(invoke(*args, "--apply", preview["fingerprint"])["status"], "applied")
+        self.assertEqual(invoke("read", "send", "tc-int-demo")["base_revision"], preview["after_revision"])

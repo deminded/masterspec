@@ -185,13 +185,18 @@ def markdown_lines(text: str) -> list[str]:
     return visible_lines(text)[1]
 
 
-def section(lines: list[str], number: str, level: int) -> list[str]:
+def section_bounds(lines: list[str], number: str, level: int) -> tuple[int, int]:
     pattern = re.compile(rf"^{'#' * level}\s+{re.escape(number)}(?:\.|\s|$)")
     starts = [i for i, line in enumerate(lines) if pattern.match(line)]
     require(len(starts) == 1, f"expected exactly one section {number}")
     start = starts[0] + 1
     end = next((i for i in range(start, len(lines))
                 if re.match(rf"^#{{1,{level}}}\s", lines[i])), len(lines))
+    return start, end
+
+
+def section(lines: list[str], number: str, level: int) -> list[str]:
+    start, end = section_bounds(lines, number, level)
     return lines[start:end]
 
 

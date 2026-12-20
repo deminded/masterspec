@@ -190,14 +190,11 @@ def section_range(text: str, selector: str, *, glossary: bool = False) -> tuple[
     return lower, upper, level
 
 
-def diff_blocks(text: str, *, review: bool = False) -> list[dict[str, str]]:
+def diff_entries(text: str, *, review: bool = False):
+    """Yield each operation and the half-open span of its AFTER payload, excluding fences."""
     original, visible = visible_lines(text)
-    starts = [i for i, line in enumerate(visible) if re.match(r"^##\s+4(?:\.|\s|$)", line)]
-    require(len(starts) == 1, "expected one section 4")
-    start = starts[0] + 1
-    end = next((i for i in range(start, len(visible)) if re.match(r"^#{1,2}\s", visible[i])), len(visible))
+    start, end = SCOPE.section_bounds(visible, "4", 2)
     blocks = [i for i in range(start, end) if re.match(r"^#{3,4}\s+4\.\d+(?:\.|\s|$)", visible[i])]
-    result = []
     for left, right in zip(blocks, [*blocks[1:], end]):
         fields = {}
         for line in visible[left + 1:right]:
@@ -215,7 +212,7 @@ def diff_blocks(text: str, *, review: bool = False) -> list[dict[str, str]]:
         if review and record["operation"] == "set-frontmatter":
             record.update(field=SCOPE.literal(one("Поле")), before=one("Было"), after=one("Стало"),
                           basis=one("Основание"))
-            result.append(record)
+            yield record, None
             continue
         require(record["operation"] in {"modify-bullet", "replace-section", "add-subsection", "add-section"},
                 f"unsupported projection operation: {record['operation']}")
@@ -237,8 +234,11 @@ def diff_blocks(text: str, *, review: bool = False) -> list[dict[str, str]]:
                                             "{" + str(len(marker[1])) + r",}\s*", original[i])), None)
             require(closing is not None, f"unterminated {label} payload")
             record[key] = "\n".join(original[fence_line + 1:closing])
-        result.append(record)
-    return result
+        yield record, (fence_line + 1, closing)
+
+
+def diff_blocks(text: str, *, review: bool = False) -> list[dict[str, str]]:
+    return [block for block, _ in diff_entries(text, review=review)]
 
 
 def apply_block(data: bytes, block: dict[str, str]) -> bytes:
