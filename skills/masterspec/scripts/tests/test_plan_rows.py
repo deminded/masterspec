@@ -63,6 +63,42 @@ class PlanRowsTest(unittest.TestCase):
                 self.assertIn(omitted, " ".join(errors))
         self.assertFalse(plan.reference_errors(checks(row(f"{KEY}, {OTHER}")), "", before, after, ""))
 
+    def test_reference_in_a_subsection_or_common_text_cannot_narrow_coverage(self):
+        norms = "### NFR-PERF-01 Время ответа\nОтвет быстрее порога.\n"
+        log = "### NFR-LOG-02 Журнал\nЗаписать время.\n"
+        for path, text, old, new, first, second in (
+            (NFR, norms + "#### Измерение\nПорог 5 секунд, вход пишем по NFR-LOG-02.\n" + log +
+             "### NFR-UNRELATED Устойчивость\nТри повтора.\n", "5 секунд", "8 секунд", KEY, OTHER),
+            (NFR, "## Область применения\nВсе, кроме NFR-LOG-02.\n" + norms + log,
+             "Все", "Только заказы", KEY, OTHER),
+            ("scn-list.md", "## Основной поток\n1. Ждать 5 секунд, иначе В1.\n"
+             "## Ветвления\nВ1. Повторить.\nВ2. Вернуть ошибку.\n",
+             "5 секунд", "8 секунд", "scn-list#branch-1", "scn-list#branch-2"),
+        ):
+            before = {path: text.encode()}
+            after = {path: text.replace(old, new).encode()}
+            for omitted, included in ((first, second), (second, first)):
+                with self.subTest(path=path, old=old, omitted=omitted):
+                    errors = plan.reference_errors(checks(row(included)), "", before, after, "")
+                    self.assertIn(f"missing check for {omitted}", " ".join(errors))
+            self.assertFalse(plan.reference_errors(checks(row(f"{first}, {second}")), "", before, after, ""))
+
+    def test_number_of_a_sibling_heading_cannot_be_a_plan_basis(self):
+        for slug, title, sibling, prefix, number in (
+            ("alg-page", "Правила", "4. Ошибки", "rule", 4),
+            ("scn-page", "Ветвления", "5. Постусловия", "branch", 5),
+        ):
+            text = f"## 3. {title}\n1. Запросить.\n2. Ответить.\n## {sibling}\nHTTP 400\n"
+            before = {slug + ".md": text.encode()}
+            after = {slug + ".md": text.replace("400", "403").encode()}
+            one, two, fake = (f"{slug}#{prefix}-{i}" for i in (1, 2, number))
+            with self.subTest(slug=slug):
+                errors = plan.reference_errors(checks(row(fake)), "", before, after, "")
+                self.assertIn(f"unresolved clause: {fake}", " ".join(errors))
+                for key in (one, two):
+                    self.assertIn(f"missing check for {key}", " ".join(errors))
+                self.assertFalse(plan.reference_errors(checks(row(f"{one}, {two}")), "", before, after, ""))
+
     def test_observation_alone_cannot_cover_a_norm(self):
         for level in ("Блокер", "Важное", "Наблюдение"):
             with self.subTest(level=level):

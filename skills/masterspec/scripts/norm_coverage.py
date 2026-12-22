@@ -334,26 +334,53 @@ def _legacy_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | Non
     return changes
 
 
-def _section_ids(slug: str, text: str, numbered: bool) -> set[str]:
-    """Scan both the source and displayed IDs. Neither is used to compare section contents."""
+def norm_content(data: bytes, *, from_draft=False) -> tuple[bytes, bool]:
+    """Return the comparable bytes and whether sync may promote this revision."""
+    data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    front = re.match(rb"\A(?:\xef\xbb\xbf)?---\n(.*?)^---(?:\n|\Z)", data, re.M | re.S)
+    if not front:
+        return data, False
+    # Only the two top-level fields written by sync §§7–8. Leave nested
+    # metadata, other statuses, and identically named lines in the body intact.
+    header = re.sub(rb"(?m)^updated:(?:[ \t].*)?\n", b"", front[1])
+    status = re.search(rb"""(?m)^status:[ \t]+(["']?)(draft|actual)\1[ \t]*(?:#.*)?$""", header)
+    if from_draft and status and status[2] == b"actual":
+        header = header[:status.start(2)] + b"draft" + header[status.end(2):]
+    return data[:front.start(1)] + header + data[front.end(1):], bool(status and status[2] == b"draft")
+
+
+def _section_ids(slug: str, text: str, numbered: bool) -> tuple[set[str], bool]:
+    """Keep all mentions, but only a leading ID can give the section its own scope."""
     kind = slug.split("-", 1)[0]
     pattern = {"alg": r"rule-[0-9]+", "scn": r"(?:branch-|[ВB])[0-9]+"}.get(kind, LABELS[kind])
     token = re.compile(rf"(?<![A-Za-z0-9]){pattern}")
-    found = set()
+    found, defines = set(), False
     for line in text.splitlines():
         # A link destination, a code span or a comment can contain an ID too.
         # Rendering additionally catches IDs interrupted by inline decoration.
         displayed = "".join(c for c in inline_text(line) if unicodedata.category(c) != "Cf")
         for value in {line, displayed}:
             found.update(token.findall(value))
+        cells = table_cells(line) if "|" in line else []
+        for cell in (map(inline_text, cells) if cells else (displayed,)):
+            item = re.sub(r"^(?:(?:#{1,6}|[-+*])\s+|>\s*)+", "", cell.strip())
+            if token.match(re.sub(r"^(?:\d+[.)]\s*)+", "", item)):
+                defines = True
             if numbered:
-                # Only Правила and Ветвления use ordinary list numbers as IDs.
-                # Don't turn a sentence-ending value such as "HTTP 403." into a rule.
-                prefix = "rule-" if kind == "alg" else "branch-"
-                for match in re.finditer(r"(?<![A-Za-z0-9.])([0-9]+)[.)](?![0-9])", value):
-                    if value[match.end():].strip() or not value[:match.start()].strip(" #>|\t*+_~\x60-"):
-                        found.add(prefix + match[1])
-    return {slug + "#" + re.sub(r"^[ВB](?=[0-9])", "branch-", key) for key in found}
+                # A nested heading can carry a section number before the list item.
+                match = re.match(r"^(?:\d+(?:\.\d+)+[.)]\s+)?([0-9]+)[.)](?![0-9])", item)
+                if match:
+                    found.add(("rule-" if kind == "alg" else "branch-") + match[1])
+                    defines = True
+    keys = {slug + "#" + re.sub(r"^[ВB](?=[0-9])", "branch-", key) for key in found}
+    return keys, defines
+
+
+class _NormHeading(NamedTuple):
+    level: int
+    ids: set[str]
+    defines: bool
+    numbered: bool
 
 
 def _norm_sections(slug: str, data: bytes):
@@ -370,24 +397,27 @@ def _norm_sections(slug: str, data: bytes):
     starts = sorted({0, *headings})
     sections, counts, ids = {}, {}, set()
     title = {"alg": "правила", "scn": "ветвления"}.get(slug.split("-", 1)[0])
-    numbered = 1 if title and not headings else 0
+    ancestors = []
     for start, end in zip(starts, starts[1:] + [len(lines)]):
         stop, level, label = headings.get(start, (start, 0, ""))
         heading = "".join(lines[start:stop])
         raw = "".join(lines[start:end])
-        body = raw
-        if title and heading:
-            name = inline_text(label).strip().casefold()
-            if re.match(rf"^(?:\d+[.)]\s+)?{title}\b", name):
-                numbered = level
-                body = raw[len(heading):]  # The heading's ordinal is not a clause ID.
-            elif level <= numbered and not re.search(r"[0-9]+[.)](?![0-9])", name):
-                # The ordinal itself may be a heading at the same level.
-                numbered = 0
-        keys = _section_ids(slug, body, bool(numbered))
-        if body != raw:
-            keys.update(_section_ids(slug, heading, False))
-        ids.update(keys)
+        # Leave the previous subtree *before* interpreting this heading's number.
+        while ancestors and ancestors[-1].level >= level:
+            ancestors.pop()
+        container = bool(title and re.match(rf"^(?:\d+(?:\.\d+)*[.)]\s+)?{title}\b",
+                                            inline_text(label).strip().casefold()))
+        numbered = any(parent.numbered for parent in ancestors)
+        head, owns_head = _section_ids(slug, heading, numbered and not container)
+        body, owns_body = _section_ids(slug, raw[len(heading):],
+                                       container or numbered or bool(title and not headings))
+        ids.update(head | body)
+        # A reference in general prose cannot narrow the document-wide fallback.
+        keys = set()
+        if owns_head or owns_body or any(parent.defines for parent in ancestors):
+            keys = (head | body).union(*(parent.ids for parent in ancestors))
+        if heading:
+            ancestors.append(_NormHeading(level, head, owns_head, container))
         # Repeated headings remain separate. An insertion elsewhere must not
         # shift all subsequent sections into unrelated old counterparts.
         counts[heading] = counts.get(heading, 0) + 1
@@ -405,8 +435,8 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
         slug = PurePosixPath(path).stem
         if not path.endswith(".md") or not slug.startswith(NORM_PREFIXES) or baseline.get(path) == data:
             continue
-        before = baseline.get(path, b"").replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-        data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        before, draft = norm_content(baseline.get(path, b""))
+        data, _ = norm_content(data, from_draft=draft)
         if path in baseline and before == data:
             continue
         with source_location(path):
@@ -419,8 +449,12 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
         for section in old.keys() | new.keys():
             if section not in moved and old.get(section) == new.get(section):
                 continue
-            keys = old.get(section, ("", set()))[1] | new.get(section, ("", set()))[1]
-            required.update(keys or prior | current)
+            # A local section can become general, or the reverse. Either
+            # revision can independently require the whole document.
+            for revision in (old, new):
+                if section in revision:
+                    keys = revision[section][1]
+                    required.update(keys or prior | current)
         for key in sorted(required or {slug}):
             if key == slug:
                 changes[key] = "modified" if path in baseline else "added"

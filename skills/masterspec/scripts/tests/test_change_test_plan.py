@@ -566,15 +566,87 @@ status: draft
         c.cli("record", "approve", "--basis", "Delivery confirmed")
         c.write(c.change / "tasks.md", "## 1. Доставка\n- [ ] Сверить TP:D1\n")
         c.cli("record", "tasks")
+        self.publish_documents({path: text})
+
+    def publish_documents(self, documents):
+        c = self.c
         c.integrate()
         c.cli("gate", "sync")
-        old = flow.file_hash(c.specs / path)
-        c.write(c.specs / path, text)
+        targets = []
+        for path, text in documents.items():
+            target = c.specs / path
+            old = flow.file_hash(target) if target.is_file() else None
+            c.write(target, text)
+            targets.append({"path": path, "before_sha256": old, "after_sha256": flow.file_hash(target)})
         c.write(c.change / "apply-report.md", "certification: pending")
-        c.write(c.change / "apply-transaction.json", json.dumps({"baseline_sha": c.baseline, "targets": [
-            {"path": path, "before_sha256": old, "after_sha256": flow.file_hash(c.specs / path)}]}))
+        c.write(c.change / "apply-transaction.json", json.dumps({"baseline_sha": c.baseline, "targets": targets}))
         c.cli("record", "sync")
-        c.commit("Publish the revised steps")
+        c.commit("Sync the reviewed documents")
+
+    def test_sync_updated_does_not_require_the_unchanged_second_norm(self):
+        c = self.c
+        c.fixture(open_release=False)
+        original = (fixtures.ORIGINAL.replace("criticality:", "status: actual\nupdated: 2026-12-01\ncriticality:")
+                    .replace("Pending", "- AC-01: Срок 5 секунд.\n## Повторы\n- AC-02: Дубликата нет."))
+        c.write(c.specs / fixtures.TARGET, original)
+        c.commit("Two norms in separate sections")
+        flow.release.start(c.root, "one")
+        c.commit("Release")
+        flow.release.feature(c.root, "send")
+        c.staged(outcome="- AC-01: Срок 8 секунд.")
+        c.planned(basis="fn-send#AC-01")
+        self.assertEqual(c.cli("coverage", "--test-plan")["clauses"], ["fn-send#AC-01"])
+        published = original.replace("5 секунд", "8 секунд").replace("2026-12-01", "2026-12-22")
+        self.publish_documents({fixtures.TARGET: published})
+        self.assertEqual(c.verified()["next"], "certify")
+        self.assertEqual(c.certified()["next"], "release-complete")
+        self.assertEqual(c.cli("status")["coverage"], "покрытие есть")
+
+    def test_sync_added_document_accepts_updated_and_draft_to_actual(self):
+        c = self.c
+        path = "01-requirements/02-functions/fn-new.md"
+        draft = (fixtures.ORIGINAL.replace("fn-send", "fn-new")
+                 .replace("criticality:", "status: draft\nupdated: 2026-12-01\ncriticality:")
+                 .replace("Pending", "- AC-01: Срок 5 секунд.\n## Повторы\n- AC-02: Дубликата нет."))
+        c.cli("new")
+        c.write(c.change / "proposal.md", "Add delivery.\n")
+        c.write(c.change / "new/fn-new.md", draft)
+        c.write(c.change / "change.md", f"""# Change: send
+> **Статус**: Черновик
+> **Область**: spec-only
+## 2. Затронутые артефакты
+### 2.1. MODIFIED
+Нет изменений.
+### 2.2. ADDED
+| # | Тип | Slug | Путь | Описание |
+|---|---|---|---|---|
+| 1 | function | fn-new | {path} | Added |
+### 2.3. REMOVED
+Нет изменений.
+## 4. MODIFIED
+Нет изменений.
+## 5. ADDED
+- `new/fn-new.md` — new
+""")
+        c.planned(slugs=("fn-new",), basis="fn-new#AC-01, fn-new#AC-02")
+        published = draft.replace("draft", "actual").replace("2026-12-01", "2026-12-22")
+        index = f"## 3. Требования\n### 3.2. Функции\n + `{path}` # Send\n"
+        self.publish_documents({path: published, "00-masterspec-index.md": index})
+        self.assertEqual(c.verified()["next"], "certify")
+        self.assertEqual(c.certified()["next"], "release-complete")
+        self.assertEqual(c.cli("status")["coverage"], "покрытие есть")
+
+    def test_sync_updated_does_not_authorize_other_frontmatter_changes(self):
+        c = self.c
+        c.staged(outcome="- AC-01: Срок 5 секунд.")
+        c.planned(basis="fn-send#AC-01")
+        published = (fixtures.ORIGINAL.replace("Pending", "- AC-01: Срок 5 секунд.")
+                     .replace("criticality: low", "criticality: high\nupdated: 2026-12-22"))
+        self.publish_documents({fixtures.TARGET: published})
+        blocked = c.cli("status")
+        self.assertIsNone(blocked["coverage"])
+        self.assertIn("normative revision differs", blocked["reason"])
+        c.cli("gate", "certify", ok=False)
 
     def test_missing_table_obligation_blocks_before_review_even_without_a_plan_link_to_the_nfr(self):
         path, _ = self.prepare_drain()

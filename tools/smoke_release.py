@@ -27,6 +27,7 @@ import build_extension
 
 FN = "01-requirements/02-functions/fn-credits.md"
 TC = "01-requirements/08-test-cases/tc-acc-credits.md"
+OLD_DATE = "2020-01-01"
 OLD = "AC-01. Return the supplied balance."
 NEW = "AC-01. Return zero for a negative balance and preserve a non-negative balance."
 OLD_EXPECTED = "   **Ожидаемый результат:** Отображается баланс -2. -> fn-credits#AC-01"
@@ -203,12 +204,12 @@ def make_corpus(project, route, passport):
     write(root / "00-masterspec-index.md", f"# Billing\n\n[fn-credits]({FN})\n[tc-acc-credits]({TC})\n")
     passport_type = "passport-as" if route == "spec-only" else "automated-system"
     write(root / passport, f"---\ntype: {passport_type}\nslug: as-billing\n---\n# Billing\n")
-    write(root / FN, "---\ntype: function\nslug: fn-credits\n"
+    write(root / FN, f"---\nupdated: {OLD_DATE}\ntype: function\nslug: fn-credits\n"
           f"provenance:\n- docs:openspec/specs/{passport}#billing\n"
           "- docs:openspec/specs/00-masterspec-index.md#billing\ncriticality: low\n---\n"
           "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
           f"\n## Acceptance\n{OLD}\n")
-    write(root / TC, "---\ntype: test-acceptance\nslug: tc-acc-credits\ncriticality: low\n"
+    write(root / TC, f"---\nupdated: {OLD_DATE}\ntype: test-acceptance\nslug: tc-acc-credits\ncriticality: low\n"
           "factory: billing\nstatus: actual\n---\n"
           "# Отображение баланса\n\n## Проверяет\n- Функция: -> fn-credits\n- AC: AC-01\n"
           "\n## Классификация\n- scope: function\n- objectives: [functional]\n- path: happy\n"
@@ -288,7 +289,7 @@ print(json.dumps([read(path) for path in sys.argv[1:]]))
         expect(registered[name] == fields, f"{name}: registered check differs from smoke scenario: {registered[name]}")
 
 
-def check_publication(root, passport):
+def check_publication(root, passport, updated=OLD_DATE):
     """Compare every published target to independent, hand-written golden files."""
     golden = Path(__file__).parent / "fixtures/credits-published"
     expected_paths = {FN, TC, "00-masterspec-index.md", passport}
@@ -299,6 +300,8 @@ def check_publication(root, passport):
         # The two fixture routes have different, predetermined passport paths.
         if name == FN:
             expected = expected.replace(b"{passport}", passport.encode())
+        if name in (FN, TC):
+            expected = expected.replace(b"---\n", f"---\nupdated: {updated}\n".encode(), 1)
         actual = (root / name).read_bytes().replace(b"\r\n", b"\n")
         expect(actual == expected, f"Unexpected published document: {name}")
 
@@ -397,6 +400,9 @@ def publish(project, change, scripts, action, baseline, route):
     write(transaction, json.dumps(manifest, indent=2))
     replace(root / FN, OLD, NEW)
     replace(root / TC, OLD_EXPECTED, NEW_EXPECTED)
+    updated = started.date().isoformat()
+    for name in (FN, TC):
+        replace(root / name, f"updated: {OLD_DATE}", f"updated: {updated}")
     replace(index, f"[fn-credits]({FN})", f"[fn-credits]({FN}) — AC-01 lower bound")
     oe = run(project, PY, scripts / "check-operational-envelope.py", root, "--layer", "req")
     layout = run(project, PY, scripts / "check-layout.py", project, "--check")
@@ -419,6 +425,7 @@ def publish(project, change, scripts, action, baseline, route):
     action("status", next_step="inspect-sync")
     (root / FN).write_bytes(before)
     expect(NEW in (root / FN).read_text(encoding="utf-8"), "Canonical AC not published")
+    return updated
 
 
 def exercise_cases(installed, project):
@@ -562,9 +569,9 @@ route_input: "{route_input}"
     action("status", next_step="release-plan")
     release("plan", "--order", name)
     baseline = commit(project, "Record sync plan")
-    publish(project, change, scripts, action, baseline, route)
+    updated = publish(project, change, scripts, action, baseline, route)
     check_published_example(project, change, scripts)
-    check_publication(project / "openspec/specs", passport)
+    check_publication(project / "openspec/specs", passport, updated)
     if route == "implementation":
         implementation(project, change, action)
         commit(project, "Implement AC-01 and commit its passing acceptance evidence")

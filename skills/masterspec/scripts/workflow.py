@@ -26,7 +26,7 @@ SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 from change_projection import SCOPE as scope, checked_review_plan, declared_review_sidecar
-from norm_coverage import NORM_PREFIXES, step_dependencies
+from norm_coverage import NORM_PREFIXES, norm_content, step_dependencies
 from route_run import inspect_route
 import change_test_plan
 import spec_compatibility as compatibility
@@ -60,8 +60,8 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def norm_revision(data):
-    return digest(data.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+def norm_revision(data, *, from_draft=False):
+    return digest(norm_content(data, from_draft=from_draft)[0])
 
 
 def key(*parts):
@@ -1073,7 +1073,10 @@ class Workflow:
             # revision for dependencies which it did not publish.
             for path, revision in bindings["norms"].items():
                 data = published.get(path, live.get(path))
-                if data is None or norm_revision(data) != revision:
+                # Only a published target can have been promoted by sync.
+                # The alternative must match the exact reviewed draft.
+                if data is None or (norm_revision(data) != revision and
+                                    (path not in published or norm_revision(data, from_draft=True) != revision)):
                     errors.append(f"{path}: normative revision differs from review")
             if cases:
                 # Check the addresses that this package changed, including a

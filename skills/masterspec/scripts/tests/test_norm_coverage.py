@@ -670,9 +670,9 @@ class PlanCoverageTests(unittest.TestCase):
         return clause_changes({path: before.encode()}, {path: after.encode()})
 
     def test_numbered_nfr_and_markup_anywhere_in_the_section(self):
-        for label in ("1.1. NFR-PERF-01", "1.1. **NFR-PERF-01**", "Задержка `NFR-PERF-01`",
+        for label in ("1.1. NFR-PERF-01", "1.1. **NFR-PERF-01**",
                       "| задержка | <b>NFR-PERF-01</b> |", "> [NFR-PERF-01](source.md)",
-                      "### NFR-**PERF**-01", "~~~\nNFR-PERF-01\n~~~\n", "<!-- NFR-PERF-01 -->"):
+                      "### NFR-**PERF**-01", "~~~\nNFR-PERF-01\n~~~\n"):
             with self.subTest(label=label):
                 old = f"## Сроки\n{label}: Не дольше 5 секунд.\n## Прочее\nNFR-OTHER: без изменений."
                 new = old.replace("5 секунд", "8 секунд")
@@ -680,14 +680,52 @@ class PlanCoverageTests(unittest.TestCase):
                 self.assertEqual(self.changes(old, new), {key: "modified"})
                 SourceIndex({"nfr-orders.md": new.encode()}, plan=True).check_clause(key)
 
+    def test_mentions_outside_a_definition_do_not_limit_the_delta(self):
+        for label in ("Задержка `NFR-PERF-01`", "<!-- NFR-PERF-01 -->"):
+            with self.subTest(label=label):
+                old = f"## Сроки\n{label}: Не дольше 5 секунд.\n## Прочее\nNFR-OTHER: без изменений."
+                new = old.replace("5 секунд", "8 секунд")
+                self.assertEqual(self.changes(old, new),
+                                 {"nfr-orders#NFR-PERF-01": "modified", "nfr-orders#NFR-OTHER": "modified"})
+                SourceIndex({"nfr-orders.md": new.encode()}, plan=True).check_clause("nfr-orders#NFR-PERF-01")
+
+    def test_local_definitions_include_ancestor_headings_and_inline_references(self):
+        for definition in ("- 1.1. **NFR-LOCAL**", "| 1 | `NFR-LOCAL` |", "##### NFR-LOCAL"):
+            with self.subTest(definition=definition):
+                old = ("## NFR-ROOT Обработка\n### NFR-PERF Время ответа\n#### Измерение\n"
+                       f"{definition} 5 секунд, журнал по NFR-LOG.\n## NFR-OTHER Прочее.\n")
+                self.assertEqual(self.changes(old, old.replace("5 секунд", "8 секунд")),
+                                 {f"nfr-orders#NFR-{key}": "modified" for key in ("ROOT", "PERF", "LOCAL", "LOG")})
+
     def test_changed_scope_and_frontmatter_require_all_ids(self):
-        old = ("---\nstatus: draft\n---\n# НФТ\n## Область применения\nЗаказы\n"
+        old = ("---\nstatus: draft\nupdated: 2026-12-01\nowner: team\n---\n# НФТ\n## Область применения\nЗаказы\n"
                "## Сроки\nNFR-PERF-01: 5 секунд.\n## Аудит\nNFR-LOG-02: Дата.\n")
-        for new in (old.replace("Заказы", "Покупки"), old.replace("draft", "actual"),
+        both = {"nfr-orders#NFR-PERF-01": "modified", "nfr-orders#NFR-LOG-02": "modified"}
+        synced = old.replace("2026-12-01", "2026-12-22").replace("draft", "actual")
+        self.assertEqual(self.changes(old, synced), {})
+        self.assertEqual(self.changes(synced, old), both)
+        self.assertEqual(self.changes(old, synced.replace("5 секунд", "8 секунд")),
+                         {"nfr-orders#NFR-PERF-01": "modified"})
+        for new in (old.replace("Заказы", "Покупки"), old.replace("draft", "deprecated"), old.replace("team", "dev"),
                     old.replace("Область применения", "Область"), old + "## Заключение\nНовые условия."):
             with self.subTest(new=new):
-                self.assertEqual(self.changes(old, new),
-                                 {"nfr-orders#NFR-PERF-01": "modified", "nfr-orders#NFR-LOG-02": "modified"})
+                self.assertEqual(self.changes(old, new), both)
+
+    def test_only_top_level_sync_fields_are_exempt(self):
+        old = ("\ufeff---\nstatus: 'draft'\nupdated: 2026-12-01\nsource:\n  updated: 2025-01-01\n---\n"
+               "## NFR-A\nupdated: 2025-02-01\n## NFR-B\nstatus: draft\n")
+        published = old.replace("2026-12-01", "2026-12-22").replace("'draft'", "'actual'").replace("\n", "\r\n")
+        self.assertEqual(self.changes(old, published), {})
+        for token, keys in (("2025-01", "AB"), ("2025-02", "A"), ("status: draft", "B")):
+            with self.subTest(token=token):
+                self.assertEqual(self.changes(old, published.replace(token, token + "!")),
+                                 {f"nfr-orders#NFR-{key}": "modified" for key in keys})
+
+    def test_each_revision_can_independently_require_all_norms(self):
+        local = "## Условия\nNFR-X: 5 секунд.\n## Журнал\nNFR-Y: дата.\n"
+        general = local.replace("NFR-X: 5 секунд.", "См. NFR-X.")
+        for old, new in ((local, general), (general, local)):
+            self.assertEqual(self.changes(old, new), {"nfr-orders#NFR-X": "modified", "nfr-orders#NFR-Y": "modified"})
 
     def test_all_ids_from_both_versions_only_in_the_changed_section(self):
         old = ("# Правила\n## Лимиты\nR-1: сумма. Любая ссылка на R-2.\n"
@@ -739,18 +777,24 @@ class PlanCoverageTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unresolved clause"):
                     index.check_clause(slug + "#unknown")
 
-    def test_numeric_rule_or_branch_can_be_a_heading_of_the_same_level(self):
-        for slug, title, neighbour, label, address in (
-            ("alg-card", "Правила", "9.", "7.", "rule-7"),
-            ("scn-card", "Ветвления", "В2", "3)", "branch-3"),
+    def test_numeric_rule_or_branch_headings_must_be_nested(self):
+        for slug, title, neighbour, existing, label, address in (
+            ("alg-card", "Правила", "9.", "rule-9", "7.", "rule-7"),
+            ("scn-card", "Ветвления", "В2", "branch-2", "3)", "branch-3"),
         ):
-            for prefix in ("### ", "### 2.1. "):
+            for prefix in ("### ", "### 2.1. ", "#### ", "#### 2.1. "):
                 with self.subTest(slug=slug, prefix=prefix):
                     old = f"### 2. {title}\n{neighbour} Сосед.\n{prefix}{label} 5 секунд.\n"
                     new = old.replace("5 секунд", "8 секунд")
-                    key = f"{slug}#{address}"
+                    expected = address if prefix.startswith("####") else existing
+                    key = f"{slug}#{expected}"
                     self.assertEqual(self.changes(old, new, slug), {key: "modified"})
                     SourceIndex({slug + ".md": new.encode()}, plan=True).check_clause(key)
+
+    def test_explicit_branch_id_in_a_sibling_heading_still_resolves(self):
+        old = "## 3. Ветвления\nВ1. Повторить.\n## 4. В2 Возврат\nHTTP 400\n"
+        self.assertEqual(self.changes(old, old.replace("400", "403"), "scn-list"),
+                         {"scn-list#branch-2": "modified"})
 
     def test_plan_checks_an_active_address_and_its_fault_links_without_a_verdict(self):
         header = "---\nstatus: actual\n---\n"
