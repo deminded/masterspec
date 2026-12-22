@@ -108,18 +108,37 @@ class SummaryTests(unittest.TestCase):
         self.save()
         self.assertEqual([p.stat().st_mtime_ns for p in (journal, self.path)], times)
         body = self.run_summary("--pr-body")["body"]
-        self.assertIn(before, body)
+        excerpt = (before[before.index("**Суть в одной фразе.**"):before.index("## 2.")]
+                   + before[before.index("## 3."):before.index("## 5.")].rstrip() + "\n")
+        self.assertEqual(body.split("\n", 2)[2].removesuffix("<!-- mspx-summary:send:end -->"), excerpt)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+        self.save({"questions": "Служебное уточнение", "artifacts": "Список изменился"})
+        self.assertEqual(self.run_summary("--pr-body")["body"], body)
         updated = self.save({"intro": draft()["intro"].replace("покупателю", "пользователю")})
         self.assertEqual(updated["checks"], state["checks"])
         previous = "Авторский текст\n\n" + body + "\n\nЗависимости"
         result = self.run_summary("--update-pr", text=previous)["body"]
         self.assertEqual(result, previous.replace(body, self.run_summary("--pr-body")["body"]))
-        self.assertIn(self.path.read_text(encoding="utf-8"), result)
+        self.assertIn(excerpt.replace("покупателю", "пользователю"), result)
         self.assertNotEqual(result, previous)
         self.assertEqual(self.run_summary("--update-pr", text=result)["body"], result)
         self.run_summary("--update-pr", text=result + body, ok=False)
         self.run_summary("--update-pr", text=body.split("<!-- mspx-summary:send:end")[0], ok=False)
-        self.run_summary("--update-pr", text=previous.replace(before, before + "Ручной комментарий\n"), ok=False)
+        self.run_summary("--update-pr", text=previous.replace(excerpt, excerpt + "Ручной комментарий\n"), ok=False)
+
+    def test_pr_includes_only_the_authored_gist_and_sections_1_3_4(self):
+        full = EXAMPLE.read_text(encoding="utf-8")
+        gist = "**Суть в одной фразе.** Первая строка\nи **вторая**."
+        intro = ("# Заголовок\n\n> **Суть в одной фразе.** Ложная цитата.\n\n"
+                 "```md\n**Суть в одной фразе.** Пример.\n```\n\n"
+                 + gist + "\n\nДругой абзац.\n\n")
+        source = intro + full[full.index("## 1."):]
+        expected = (gist + "\n\n" + full[full.index("## 1."):full.index("## 2.")]
+                    + full[full.index("## 3."):full.index("## 5.")].rstrip() + "\n")
+        self.assertEqual(summary.pr_excerpt(source), expected)
+        for invalid in ("", "**Суть в одной фразе.**", gist + "\n\n" + gist):
+            with self.subTest(gist=invalid), self.assertRaises(ValueError):
+                summary.pr_excerpt(source.replace(gist, invalid))
 
     def test_new_sidecar_destination_must_stay_free(self):
         c = self.c

@@ -300,12 +300,26 @@ def check_pr_summary(change, action, saved):
     expect(re.findall(r"^## (\d+)\.", saved, re.M) == list("1234567"), "Expected seven summary sections")
     expect(0 <= saved.find("### Параметры развертывания") < saved.find("### Тест-кейсы"),
            "Expected deployment parameters before the changed cases")
-    body = action("summary", "--pr-body")["body"]
     start = f"<!-- mspx-summary:{change.name}:start -->"
     end = f"<!-- mspx-summary:{change.name}:end -->"
-    expect(body.count(start) == body.count(end) == body.count(saved) == 1
-           and body.index(start) < body.index(saved) < body.index(end),
-           "The PR body must include the saved summary exactly once between its markers")
+
+    def marked(text):
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return f"{start}\n<!-- mspx-content-sha256:{digest} -->\n{text}{end}"
+
+    # This fixture has one introductory paragraph and no nested H2s in its diff.
+    sections = re.split(r"(?m)(?=^## \d+\.)", saved)
+    essence = "**Суть в одной фразе.** Вместо отрицательного баланса клиент увидит ноль."
+    excerpt = "\n\n".join([essence, *(sections[i].strip() for i in (1, 3, 4))]) + "\n"
+    body = action("summary", "--pr-body")["body"]
+    expect(body == marked(excerpt), "Expected only the essence and original §§1, 3 and 4 in the PR")
+    # Replace the previous extension's full-summary block in an existing description.
+    prefix, suffix = "Слова автора\n\n", "\n\nЗависимости релиза"
+    old = prefix + marked(saved) + suffix
+    updated = action("summary", "--update-pr", stdin=old)["body"]
+    expect(updated == prefix + body + suffix, "Updating the PR lost the surrounding text or retained old sections")
+    expect(action("summary", "--update-pr", stdin=updated)["body"] == updated, "Repeated PR update changed the text")
+    expect((change / "summary.md").read_bytes() == saved.encode("utf-8"), "PR export modified the full summary")
 
 
 def check_fixture_plan(scripts, path, *examples):

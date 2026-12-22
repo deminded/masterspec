@@ -98,8 +98,17 @@ def render(patch, previous, change, specs, canonical):
     if "comparison" in parts:
         require(any(t.type == "tbody_open" for t in parser().parse(parts["comparison"])),
                 "Expected an AS IS — TO BE table with data rows in §3")
+    if all(field in parts for field in FIELDS):
+        gist(parts["intro"])
+    text = assemble(parts, titles, SECTIONS)
+    require(f"<!-- mspx-summary:{change.name}:" not in text, "Reserved PR marker in summary.md")
+    require(fragments(text, titles) == parts, "A summary field hides or introduces a section heading")
+    return text, parts.keys() - {"diff"}
+
+
+def assemble(parts, titles, sections):
     blocks = [parts["intro"]]
-    for key in SECTIONS:
+    for key in sections:
         if key == "tests":
             if "deployment" in parts or "cases" in parts:
                 blocks.append(titles[key])
@@ -108,10 +117,27 @@ def render(patch, previous, change, specs, canonical):
                     blocks.extend([titles[field], parts[field]])
         elif key in parts:
             blocks.extend([titles[key], parts[key]])
-    text = "\n\n".join(blocks) + "\n"
-    require(f"<!-- mspx-summary:{change.name}:" not in text, "Reserved PR marker in summary.md")
-    require(fragments(text, titles) == parts, "A summary field hides or introduces a section heading")
-    return text, parts.keys() - {"diff"}
+    return "\n\n".join(blocks) + "\n"
+
+
+def gist(intro):
+    """Select the single template paragraph, excluding the title, quotes and code."""
+    label = "**Суть в одной фразе.**"
+    tokens = parser().parse(intro)
+    paragraphs = [tokens[i + 1].content for i, t in enumerate(tokens)
+                  if t.type == "paragraph_open" and not t.level and tokens[i + 1].content.startswith(label)]
+    require(len(paragraphs) == 1 and paragraphs[0][len(label):].strip(),
+            f"Expected one non-empty {label} paragraph in the summary intro")
+    return paragraphs[0]
+
+
+def pr_excerpt(text):
+    titles = headings()
+    parts = fragments(text, titles)
+    require(all(parts.get(k) for k in ("intro", "behavior", "comparison", "deployment", "cases")),
+            "Missing summary content for the PR")
+    parts["intro"] = gist(parts["intro"])
+    return assemble(parts, titles, ("behavior", "comparison", "tests"))
 
 
 def pr_body(name, text, previous=""):
@@ -123,7 +149,7 @@ def pr_body(name, text, previous=""):
     prefix = f"<!-- mspx-summary:{name}:"
     start, end = prefix + "start -->", prefix + "end -->"
     require(prefix not in text, "Reserved PR marker in summary.md")
-    block = start + "\n" + marked(text) + end
+    block = start + "\n" + marked(pr_excerpt(text)) + end
     if prefix not in previous:
         return previous + ("\n\n" if previous else "") + block
     require(previous.count(prefix) == 2 and previous.count(start) == previous.count(end) == 1
