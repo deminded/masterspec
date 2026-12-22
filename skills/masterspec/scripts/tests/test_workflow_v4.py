@@ -33,17 +33,16 @@ PLAN = """# Проверка доставки
 ## Условия и данные
 Сообщение принято к отправке.
 ## Проверки
-| ID | Основание | Условия и действие | Ожидаемый результат | Обязательность |
-|---|---|---|---|---|
-| D1 | fn-send | Передать сообщение | Получено подтверждение доставки | Блокер |
+| ID | Основание | Тест-кейс | Условия и действие | Ожидаемый результат | Обязательность |
+|---|---|---|---|---|---|
+| D1 | fn-send | нет: разовая сверка | Передать сообщение | Получено подтверждение доставки | Блокер |
 ## Восстановление
 Снять отметку о проверке.
 """
-RESULTS = """## Результаты тест-плана
-| ID | Результат | Свидетельство |
-|---|---|---|
-| D1 | PASS | Подтверждение доставки получено |
-"""
+def plan_for(basis, case="нет: разовая сверка"):
+    return PLAN.replace("fn-send", basis).replace("нет: разовая сверка", case)
+
+
 ORIGINAL = ("---\ntype: function\nslug: fn-send\ncriticality: low\n---\n# Send\n"
             "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
             "## Delivery\nPending\n")
@@ -145,8 +144,8 @@ class WorkflowTest(unittest.TestCase):
                    "|---|---|---|---|---|\n" + rows)
         return path
 
-    def start_review(self, basis="fn-send"):
-        self.write(self.change / "test-plan.md", PLAN.replace("fn-send", basis))
+    def start_review(self, basis="fn-send", case="нет: разовая сверка"):
+        self.write(self.change / "test-plan.md", plan_for(basis, case))
         self.assertEqual(self.cli("record", "test-plan")["checks"]["test_plan"], "pass")
         return self.cli("begin", "review")
 
@@ -162,9 +161,9 @@ class WorkflowTest(unittest.TestCase):
                    + f"\n- cascade_ready: {ready}\n- by_severity: blocker={int(ready == 'no')}; major=0; minor=0\n"
                    + table)
 
-    def approved(self, *slugs):
+    def approved(self, *slugs, basis="fn-send"):
         self.write_route(*slugs)
-        self.start_review()
+        self.start_review(basis)
         self.write_review()
         self.assertEqual(self.cli("record", "review")["next"], "approval")
         self.cli("record", "approve", ok=False)
@@ -176,8 +175,8 @@ class WorkflowTest(unittest.TestCase):
         lines[1] = "> **Статус**: " + status
         self.write(path, "\n".join(lines) + "\n")
 
-    def planned(self, route="spec-only", *, slugs=()):
-        state = self.approved(*slugs)
+    def planned(self, route="spec-only", *, slugs=(), basis="fn-send"):
+        state = self.approved(*slugs, basis=basis)
         if route == "implementation":
             self.assertEqual(state["next"], "design")
             self.write(self.change / "design.md", "Design")
@@ -235,14 +234,16 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("Unjournaled", self.cli("record", "sync", ok=False)["error"])
             self.cli("abort-sync", ok=False)
             stray.unlink()
-        self.assertEqual(self.cli("record", "sync")["next"], expected)
+        state = self.cli("record", "sync")
+        self.assertEqual(state["next"], expected)
+        self.assertIsNone(state["coverage"])
         self.cli("gate", "verify", ok=False)
         shutil.rmtree(self.specs / ".work")
         self.commit("publish change")
 
     def write_verification(self, checked_input, verdict, evidence):
         self.write(self.change / "implementation-verification.md",
-                   f'---\nchecked_input: "{checked_input}"\n---\nEVIDENCE: {evidence}\nVERDICT: {verdict}\n' + RESULTS)
+                   f'---\nchecked_input: "{checked_input}"\n---\nEVIDENCE: {evidence}\nVERDICT: {verdict}\n')
 
     def verified(self, verdict="na"):
         checked_input = self.cli("begin", "verify")["report_inputs"]["verify"]
@@ -285,7 +286,7 @@ class WorkflowTest(unittest.TestCase):
                       "## 4. MODIFIED", "Нет изменений.", "## 5. ADDED"])
         lines.extend(f"- `new/{p.name}` — new" for p in (self.change / "new").iterdir())
         self.write(self.change / "change.md", "\n".join(lines) + "\n")
-        self.planned(slugs=("fn-new", "dr-local", "api-news", "00-glossary", "fn-send"))
+        self.planned(basis="fn-new, fn-send", slugs=("fn-new", "dr-local", "api-news", "00-glossary", "fn-send"))
         self.integrate()
         self.cli("gate", "sync")
 
@@ -489,7 +490,7 @@ class WorkflowTest(unittest.TestCase):
         canon = self.change / "change.md"
         content = canon.read_text(encoding="utf-8").replace(TARGET, name)
         self.write(canon, content.replace("| function | fn-send |", f"| passport-as | {target.stem} |"))
-        self.planned(slugs=(target.stem,))
+        self.planned(slugs=(target.stem,), basis=target.stem)
         self.integrate()
         self.cli("gate", "sync")
         old = flow.file_hash(target)
@@ -646,13 +647,22 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.cli("abort-sync")["next"], "test-plan")
 
     def test_partial_cannot_be_upgraded_with_detector_failures(self):
+        # The detector must see the same broken requirement as the reviewer.
+        # A substitution at sync would already be blocked by the plan itself.
+        before = "---\ntype: function\nslug: fn-send\n---\n# Broken requirement\n## Delivery\nPending\n"
+        self.fixture(open_release=False)
+        self.write(self.specs / TARGET, before)
+        self.commit("Existing requirement without an operational envelope")
+        flow.release.start(self.root, "one")
+        self.commit("Release")
+        flow.release.feature(self.root, "send")
         self.staged()
         self.planned()
         self.integrate()
         self.cli("gate", "sync")
         target = self.specs / TARGET
         old = flow.file_hash(target)
-        self.write(target, "---\ntype: function\nslug: fn-send\n---\n# Broken requirement\n")
+        self.write(target, before.replace("Pending", "Sent"))
         self.write(self.change / "apply-report.md", "certification: pending")
         self.write(self.change / "apply-transaction.json", json.dumps({"baseline_sha":self.baseline,
             "targets":[{"path":TARGET,"before_sha256":old,"after_sha256":flow.file_hash(target)}]}))
@@ -670,7 +680,7 @@ class WorkflowTest(unittest.TestCase):
         content = ("---\nstatus: Черновик\n---\n" + change.read_text(encoding="utf-8")
                    + "\n## 8. Критерии\n> **Блокеры**: пример цитаты в теле\n")
         change.write_bytes(b"\xef\xbb\xbf" + content.replace("\n", "\r\n").encode())
-        self.start_review()
+        self.start_review("fn-send, §8")
         self.write(self.change / "verify-report.md", "unfinished")
         self.cli("record", "review", "--verdict", "fail", ok=False)
         self.write_review("yes")
@@ -685,7 +695,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(f"> **Блокеры**: {failed['blockers'][0]}\r\n".encode(), change.read_bytes())
 
         self.write_route()
-        started = self.start_review()
+        started = self.start_review("fn-send, §8")
         self.assertEqual(started["status"], "Заблокировано")
         self.assertEqual(started["review"]["last_completed"], last)
         self.assertEqual(started["checks"]["review"], "in-progress")

@@ -11,7 +11,6 @@ from case_model import CRITICALITY, Case, parse_case
 from case_yaml import operations as operations
 from change_projection import declared_review_sidecar, require, safe_path
 from evidence_markdown import Document
-from evidence_profile import profile, source_location
 from norm_coverage import (
     ARROW, END, EVIDENCE, SLUG, STEP, TC_DIRS, Snapshot, SourceIndex, clause_changes, definition_error, resolvable_evidence,
     rows, substantive,
@@ -95,23 +94,15 @@ def fault_rows(path: str, data: bytes):
 
 
 class CaseIndex(SourceIndex):
-    def __init__(self, snapshot: Snapshot, *, baseline=False):
-        super().__init__(snapshot, baseline=baseline)
+    def __init__(self, snapshot: Snapshot, *, plan=False):
+        super().__init__(snapshot, plan=plan)
+        self.plan = plan
         self.cases = {}
-
-    def prior_case(self, name: str) -> Case:
-        """Recover previously legal observations without changing the strict inventory."""
-        case = self.case(name)
-        if case.errors and not case.observed_steps and b"evidence" in self.data[name]:
-            prior = parse_case(name, self.data[name], old_spacing=True)
-            if prior.observed_steps:
-                return prior
-        return case
 
     def case(self, name: str) -> Case:
         if name in self.cases:
             return self.cases[name]
-        case = self.cases[name] = parse_case(name, self.data[name])
+        case = self.cases[name] = parse_case(name, self.data[name], plan=self.plan)
         if case.slug in self.duplicates:
             case.errors.append("duplicate case slug")
         for slug in case.sources:
@@ -147,7 +138,6 @@ class CaseIndex(SourceIndex):
         """Start with the basis, including clauses for which no case has been written."""
         matrix = defaultdict(list)
         surface_index = defaultdict(list)
-        observations = {}
         issues = []
         for slug, path in sorted(self.paths.items()):
             if not slug.startswith(("fn-", "nfr-", "alg-", "rules-", "scn-", "tc-flt-")):
@@ -162,7 +152,7 @@ class CaseIndex(SourceIndex):
                 else:
                     for key, statement in self.norms(slug).items():
                         matrix[key] = []
-                        if error := definition_error(key, statement):
+                        if not self.plan and (error := definition_error(key, statement)):
                             issues.append(error)
             except ValueError as exc:
                 issues.append(f"{path}: {exc}")
@@ -176,10 +166,6 @@ class CaseIndex(SourceIndex):
                                                              condition=surface["condition"]))
             if case.errors:
                 continue
-            for step, detail in case.observed_steps.items():
-                for item in detail.observations:
-                    observations[f"{case.slug}#{step}/{item.id}"] = dict(
-                        expect=item.expect, refs=list(item.refs), depends_on=list(item.depends_on), line=item.line)
             for step, refs in case.steps.items():
                 for key in refs:
                     if key in matrix:
@@ -187,7 +173,6 @@ class CaseIndex(SourceIndex):
         return dict(by_source=dict(matrix), without_step=[k for k in matrix if not matrix[k]],
                     without_acceptance=[k for k in matrix if k.startswith("fn-")
                                         and not any(link.startswith("tc-acc-") for link in matrix[k])],
-                    by_observation=dict(sorted(observations.items())),
                     by_surface=dict(sorted(surface_index.items())), issues=issues)
 
     def fault_errors(self, ref: str, slugs: list[str]) -> list[str]:
@@ -205,7 +190,7 @@ class CaseIndex(SourceIndex):
         return errors
 
 
-def previous_evidence(index: CaseIndex, path: str, *, baseline=True) -> dict:
+def previous_evidence(index: CaseIndex, path: str) -> dict:
     """Keep obligations from a damaged sibling or an older, unsectioned result.
 
     An unassigned reference is a potential loss, never positive coverage.
@@ -213,16 +198,14 @@ def previous_evidence(index: CaseIndex, path: str, *, baseline=True) -> dict:
     """
     if path not in index.data:
         return {}
-    case = index.prior_case(path) if baseline else index.case(path)
+    case = index.case(path)
     if not case.active:
         return {}
-    if not case.errors or case.observed_steps:
+    if not case.errors:
         return {"steps": case.steps, "unassigned": []}
     text = index.data[path].decode("utf-8-sig")
     uncertain = set()
-    with source_location(path):
-        profile(text, case.slug)
-        prior = resolvable_evidence(text, unassigned=uncertain)
+    prior = resolvable_evidence(text, unassigned=uncertain, plan=index.plan)
     if case.legacy:
         doc = Document(text)
         result = False
@@ -240,7 +223,7 @@ def previous_evidence(index: CaseIndex, path: str, *, baseline=True) -> dict:
 
 def case_ledger(previous: CaseIndex, index: CaseIndex) -> dict:
     """Snapshot both sides so a future parser cannot silently lose the same link twice."""
-    return {path: dict(before=previous_evidence(previous, path), after=previous_evidence(index, path, baseline=False))
+    return {path: dict(before=previous_evidence(previous, path), after=previous_evidence(index, path))
             for path in sorted(set(case_paths(previous.data)) | set(case_paths(index.data)))
             if previous.data.get(path) != index.data.get(path)}
 
@@ -300,10 +283,10 @@ def check_continuity(previous: CaseIndex, index: CaseIndex, route: str) -> list[
     return errors
 
 
-def check_changes(before: Snapshot, after: Snapshot, route: str) -> list[str]:
+def check_changes(before: Snapshot, after: Snapshot, route: str, *, plan=False) -> list[str]:
     """Gate authored cases. Existing debt elsewhere does not prevent an unrelated review."""
-    index = CaseIndex(after)
-    previous = CaseIndex(before)
+    index = CaseIndex(after, plan=plan)
+    previous = CaseIndex(before, plan=plan)
     errors = check_continuity(previous, index, route)
     for path in case_paths(after):
         case = index.case(path)
@@ -326,6 +309,9 @@ def check_changes(before: Snapshot, after: Snapshot, route: str) -> list[str]:
         except ValueError as exc:
             if changed:
                 errors.append(str(exc))
+    if plan:
+        # The plan validates its own step and FLT addresses.
+        return list(dict.fromkeys(errors))
     changes = None
     for row in rows(route, "Покрытие норм"):
         if len(row) < 2 or not row[1].startswith(("tc-acc-", "tc-int-")):
@@ -344,7 +330,7 @@ def check_changes(before: Snapshot, after: Snapshot, route: str) -> list[str]:
                 # The old address belongs to the route and plan. A live
                 # successor step must cite a surviving outcome, not a dead key.
                 if changes is None:
-                    changes = clause_changes(before, after)
+                    changes = clause_changes(before, after, legacy=True)
                 if changes.get(row[0]) == "removed":
                     keys = []
             if len(row) == 4 and row[3] not in ("", "-", "—"):

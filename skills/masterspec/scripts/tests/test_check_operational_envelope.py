@@ -249,170 +249,42 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             self.assertEqual(load.status, "APPLICABLE")
             self.assertFalse(load.acceptance_resolved)
 
-    def test_incidental_mentions_are_not_acceptance_definitions(self) -> None:
+    def test_oe_resolves_criterion_addresses_without_grading_the_statement(self) -> None:
         text = (self.EXAMPLE / self.FUNCTION).read_text(encoding="utf-8")
-        actual = "- AC-04: повтор не создаёт дубль, временный отказ соблюдает backoff."
-        mentions = (
+        actual = next(line for line in text.splitlines() if line.startswith("- AC-04:"))
+        missing = (
             "<!-- AC-04: скрытый текст. -->",
             "```text\nAC-04: пример, не критерий.\n```",
             "~~~text\nAC-04: пример, не критерий.\n~~~",
             "\n      AC-04: пример кода внутри предыдущего пункта.\n",
-            "### AC-04\n\n    Образец результата.\n\nСсылка на AC-04 в протоколе встречи от 12 мая.",
             "- См. AC-04: ссылка на отсутствующий критерий.",
             "- Проверка: AC-04",
             "- -> fn-other/AC-04: чужой критерий.",
             "## Связи\n- AC-04: текст вне раздела приёмки.",
             "> AC-04: цитата не определяет критерий функции.",
+            "- AC-04:\n- Соседний пункт",
+            "### AC-04\n\n## Связи\n- Контракт функции.",
+        )
+        present = (
             "- AC-04: TODO",
             "- AC-04: OPEN",
             "- AC-04: ...",
-            "- AC-04:\n- Соседний пункт",
-            "- AC-04: <заполнить>\n  Комментарий.",
-            "- AC-04:\n  TBD",
-            "### AC-04: TODO\nПояснение к будущему критерию.",
-            "### AC-04\n\n## Связи\n- Контракт функции.",
+            "- AC-04: Ссылка на AC-04 в протоколе встречи от 12 мая.",
+            "- AC-04: Ссылка на [AC-04](./check) открывает карточку критерия.",
+            "### AC-04\nСм. **AC-04** в протоколе встречи.",
+            "### AC-04\n[AC-04](./minutes.md)",
+            "### AC-04\nСсылка на AC-04 в п. 3 отчёта «Ссылка выделена синим».",
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "fn-send-notification.md"
-            for mention in mentions:
+            for mention in missing + present:
                 with self.subTest(mention=mention):
                     path.write_text(text.replace(actual, mention), encoding="utf-8")
                     _, _, errors = CHECKER.parse_function(path)
-                    self.assertTrue(any("unresolved AC AC-04" in error for error in errors), errors)
-
-    def test_prose_starting_with_an_ac_id_cannot_support_either_facet(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "factory"
-            shutil.copytree(self.EXAMPLE, root)
-            path = root / self.FUNCTION
-            text = path.read_text(encoding="utf-8")
-            actual = next(line for line in text.splitlines() if line.startswith("- AC-03:"))
-            for mention in ("AC-03 см. в протоколе встречи.", "AC-03 ещё предстоит определить.",
-                            "### AC-03\nAC-03 см. в протоколе встречи.",
-                            "### AC-03\nСм. AC-03 в протоколе встречи.",
-                            "- AC-03:\n  Ссылка на AC-03 в протоколе встречи.",
-                            "### AC-03\nСсылка на [AC-03](meeting.md).",
-                            "- AC-03:\n  Ссылка на _AC-03_ в протоколе встречи.",
-                            "### AC-03\nСм. **AC-03** в протоколе встречи.",
-                            "- AC-03:\n  AC-03 ещё предстоит определить.",
-                            "### AC-03\nAC-03.1: требование к другому пункту.",
-                            "- **AC-03** см. выше.", "AC-03.1: другой критерий.", ""):
-                with self.subTest(mention=mention), redirect_stdout(io.StringIO()) as out:
-                    path.write_text(text.replace(actual, mention), encoding="utf-8")
-                    self.assertEqual(CHECKER.run(root, "req"), 1, out.getvalue())
-                    for facet in ("OE-SOURCES", "OE-SECURITY"):
-                        self.assertIn(f"{facet} unresolved AC AC-03", out.getvalue())
-
-    def test_document_title_and_date_do_not_supply_an_acceptance_outcome(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "factory"
-            shutil.copytree(self.EXAMPLE, root)
-            path = root / self.FUNCTION
-            text = path.read_text(encoding="utf-8")
-            actual = next(line for line in text.splitlines() if line.startswith("- AC-03:"))
-            for pointer in (
-                "Ссылка на AC-03 в протоколе встречи от 12 мая.",
-                "- Ссылка на AC-03 в протоколе встречи от 12 мая.",
-                "AC-03 в протоколе встречи от 12 мая.",
-                "1) Ссылка на [AC-03](./meeting.md) в протоколе заседания рабочей группы № 5 от 12.05.2026.",
-                "- [ ] **AC-03** в разделе согласования требований к уведомлениям.",
-                "Ссылка на AC-03 в документе «Как ссылка открывает карточку» от 12 мая.",
-                "Ссылка на AC-03 в итоговом протоколе встречи от 12 мая.",
-                "Ссылка на AC-03 в протоколе встречи от 12 мая 2026 года.",
-                "Ссылка на AC-03 в приложении к протоколу встречи от 12 мая.",
-                "AC-03 в реестре требований от 12 мая.",
-            ):
-                with self.subTest(pointer=pointer), redirect_stdout(io.StringIO()) as out:
-                    path.write_text(text.replace(actual, "### AC-03\n" + pointer), encoding="utf-8")
-                    self.assertEqual(CHECKER.run(root, "req"), 1, out.getvalue())
-                    for facet in ("OE-SOURCES", "OE-SECURITY"):
-                        self.assertIn(f"{facet} unresolved AC AC-03", out.getvalue())
-
-    def test_numbered_locations_and_asides_do_not_describe_the_link_itself(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "factory"
-            shutil.copytree(self.EXAMPLE, root)
-            path = root / self.FUNCTION
-            text = path.read_text(encoding="utf-8")
-            actual = next(line for line in text.splitlines() if line.startswith("- AC-03:"))
-            for prefix in ("### AC-03\n", "- AC-03:\n  - "):
-                for tail, accepted in (
-                    ("в пункте 3 протокола встречи от 12 мая.", False),
-                    ("согласно пункту 3 протокола встречи от 12 мая.", False),
-                    ("в протоколе встречи от 12 мая, копия приложена.", False),
-                    ("в меню становится красной после перехода.", True),
-                    ("в документе становится красной после перехода.", True),
-                    ("в меню при нажатии переносит пользователя на главную страницу.", True),
-                    ("в меню подчёркнута.", True),
-                    ("в карточке клиента подчёркнута.", True),
-                    ("в п. 3 протокола встречи от 12 мая.", False),
-                    ("в § 3.2 приложения к протоколу № 5.", False),
-                    ("в протоколе встречи от 12 мая (копия доступна в архиве).", False),
-                    ("в протоколе встречи (копия (PDF) доступна в архиве).", False),
-                    ("в документе „Как ссылка открывает карточку“ от 12 мая.", False),
-                    ("в п. 3 отчёта «Ссылка выделена синим» (копия в архиве).", False),
-                    ("переводит пользователя на страницу оплаты.", True),
-                    ("в карточке клиента переводит пользователя на страницу оплаты.", True),
-                    ("в карточке клиента ведёт на страницу оплаты.", True),
-                    ("в карточке клиента выделена синим.", True),
-                    ("в п. 3 протокола (копия в архиве) открывает карточку.", True),
-                    ("в разделе 3 открывает карточку клиента.", True),
-                    ("в разделе 3 открывает «Карточку клиента».", True),
-                    ("в разделе 3 скачивает файл PDF.", True),
-                    ("на странице 3 протокола.", False),
-                    ("в таблице 3 протокола.", False),
-                    ("в таблице 3 «Скачивает файл PDF».", False),
-                    ("на стр. 3 протокола.", False),
-                    ("в разделе 3 открывает «».", False),
-                    ("в документе «Заказы» открывает карточку клиента.", True),
-                    ("в протоколе встречи от 12 мая, при нажатии открывает карточку клиента.", True),
-                    ("в протоколе заседания комиссии.", False),
-                    ("в протоколе встречи от 12 мая, стр. 3.", False),
-                    ("в протоколе встречи от 12 мая, копия хранится в архиве.", False),
-                    ("в п. 3 протокола, который содержит список критериев.", False),
-                    ("в протоколе заседания совета директоров.", False),
-                    ("в разделе 3 (открывает карточку клиента).", True),
-                    ("в разделе 3\n    открывает карточку клиента.", True),
-                    ("в разделе 3 открывает\n    карточку клиента.", True),
-                    ("в разделе 3. Результат: клиент получает подтверждение.", True),
-                    ("в разделе 3. Результат: TODO.", False),
-                    ("— раздел 3 протокола встречи от 12 мая.", False),
-                    ("в п. 3 протокола встречи от 12 мая [копия доступна в архиве].", False),
-                ):
-                    with self.subTest(prefix=prefix, tail=tail), redirect_stdout(io.StringIO()) as out:
-                        body = prefix + "Ссылка на AC-03 " + tail
-                        path.write_text(text.replace(actual, body), encoding="utf-8")
-                        self.assertEqual(CHECKER.run(root, "req"), 0 if accepted else 1, out.getvalue())
-                        for facet in ("OE-SOURCES", "OE-SECURITY"):
-                            self.assertEqual(f"{facet} unresolved AC AC-03" in out.getvalue(), not accepted)
-
-    def test_acceptance_link_behavior_is_distinct_from_a_list_of_pointers(self) -> None:
-        original = (self.EXAMPLE / self.FUNCTION).read_text(encoding="utf-8")
-        actual = next(line for line in original.splitlines() if line.startswith("- AC-03:"))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "fn-send-notification.md"
-            for marker in ("", "- ", "* ", "+ ", "1. ", "2) ", "- [ ] "):
-                for statement, accepted in (
-                    ("Ссылка на AC-03 в протоколе встречи.", False),
-                    ("См. **AC-03** в протоколе встречи.", False),
-                    ("[AC-03](./minutes.md)", False),
-                    ("[AC-03][minutes]", False),
-                    ("Ссылка на [AC-03][minutes] в протоколе встречи.", False),
-                    ("Ссылка на AC-03 выше.", False),
-                    ("Ссылка на AC-03 открывает карточку критерия в новой вкладке.", True),
-                    ("Ссылка на [AC-03](./check) открывает карточку критерия.", True),
-                    ("Ссылка на AC-03 в карточке открывает выписку.", True),
-                    ("Ссылка на AC-03 в протоколе встречи от 12 мая открывает карточку.", True),
-                    ("Ссылка на AC-03 в карточке клиента недоступна без авторизации.", True),
-                    ("Ссылка на AC-03 в карточке клиента подсвечивается синим.", True),
-                    ("Ссылка на AC-03 в карточке клиента должна открывать PDF.", True),
-                    ("Ссылка на AC-03 в карточке приводит к ошибке 403.", True),
-                    ("Ссылка на выписку открывает PDF.", True),
-                ):
-                    with self.subTest(marker=marker, statement=statement):
-                        path.write_text(original.replace(actual, "### AC-03\n" + marker + statement), encoding="utf-8")
-                        _, _, errors = CHECKER.parse_function(path)
-                        self.assertEqual(not errors, accepted, errors)
+                    if mention in missing:
+                        self.assertTrue(any("unresolved AC AC-04" in error for error in errors), errors)
+                    else:
+                        self.assertEqual(errors, [])
 
     def test_acceptance_definition_in_another_function_does_not_resolve(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -504,11 +376,15 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             self.assertFalse(cases[0].oe_refs)
             self.assertFalse(cases[0].function_refs)
             for body in (text.replace("\n1.", "\n\nПостусловия\n---\n\n1."),
-                         text.replace(" показан заданный статус.", hidden),
-                         text.replace(" показан заданный статус.", "\n   > DEFERRED")):
+                         text.replace(" показан заданный статус.", hidden)):
                 with self.subTest(body=body):
                     path.write_text(body, encoding="utf-8")
                     self.assertTrue(CHECKER.parse_test_cases([path])[1])
+
+            for outcome in ("как ожидается", "N/A — не проверяли", "OPEN"):
+                with self.subTest(outcome=outcome):
+                    path.write_text(text.replace("показан заданный статус.", outcome), encoding="utf-8")
+                    self.assertFalse(CHECKER.parse_test_cases([path])[1])
 
     def test_explicit_absence_of_failure_does_not_require_error_oracles(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

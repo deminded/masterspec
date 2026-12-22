@@ -13,7 +13,6 @@ import tempfile
 from case_index import CaseIndex, case_paths, read_snapshot
 from case_model import KINDS, ROLES, TARGET, TAXONOMY, case_actions, fields, mapping, sections
 from change_projection import apply_block, diff_blocks, header_text, regular, require, section_range
-from evidence_profile import profile
 from file_exchange import RecoveryRequired, exchange
 from norm_coverage import EVIDENCE, SLUG, STEP_ID, actions, step_fields
 
@@ -48,7 +47,6 @@ def step_ids(text: str) -> dict[int, str]:
 
 def marked_body(text: str, ids: dict, evidence: dict) -> str:
     """Return a replace-section payload for the actual step section only."""
-    require(not profile(text), "md-v1: edit the named observation directly")
     lines = text.splitlines()
     start, end, _ = section_range(text, "## Шаги выполнения")
     require(isinstance(evidence, dict) and evidence.keys() <= set(ids.values()), "unknown evidence step")
@@ -123,9 +121,6 @@ def prepare(case, original: bytes, choice: dict) -> tuple[bytes, dict]:
             and (not choice or choice.get("revision") == case.revision), "invalid or stale case decisions")
     groups = sections(text)
     ids = step_ids(text)
-    if profile(text, case.slug):
-        require(not choice, "md-v1: edit the named observation directly")
-        return original, dict(steps=list(ids.values()), blocks=[], original_tags=meta.get("tags", []))
     blocks = []
     anchor = "## Шаги выполнения"
 

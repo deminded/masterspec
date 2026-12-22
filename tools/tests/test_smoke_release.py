@@ -17,17 +17,13 @@ smoke = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(smoke)
 
 KERNEL = "skills/masterspec/"
-DEMO = KERNEL + "examples/evidence-md-v1/"
-PROFILE = [KERNEL + "references/evidence-md-v1.md", KERNEL + "scripts/evidence_profile.py",
-           KERNEL + "scripts/evidence_review.py",
-           *(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / DEMO).rglob("*.md")))]
 
 
 def smoke_archive(path, *, missing=(), edits=None):
     files = {"commands/mspx-test-plan.md", "skills/test-plan/SKILL.md", "skills/test-plan/templates/test-plan.md",
              "skills/test-plan/examples/pagination.md", "skills/test-plan/examples/spec-only.md",
              "skills/init/assets/masterspec-v4/templates/test-plan.md", "skills/init/assets/masterspec-v4/schema.yaml",
-             KERNEL + "references/artifact-routing.md", *PROFILE}
+             KERNEL + "references/artifact-routing.md"}
     files.update(p.relative_to(ROOT).as_posix() for p in (ROOT / KERNEL / "scripts").glob("*.py"))
     with ZipFile(path, "w") as archive:
         for name in sorted(files.difference(missing)):
@@ -39,8 +35,8 @@ def smoke_archive(path, *, missing=(), edits=None):
 
 class ReleaseSmokeTests(unittest.TestCase):
     def test_fingerprint_compares_all_installed_files_to_the_checkout_before_execution(self):
-        scenario = DEMO + "02-specifications/02-scenarios/scn-validation.md"
-        guide = KERNEL + "references/evidence-md-v1.md"
+        scenario = "skills/test-plan/examples/pagination.md"
+        guide = KERNEL + "references/change-coverage.md"
         parser = KERNEL + "scripts/change_test_plan.py"
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "changed.zip"
@@ -51,9 +47,9 @@ class ReleaseSmokeTests(unittest.TestCase):
                 files = [(entry, original.read(entry)) for entry in original.infolist()]
             for name, edit in (
                 (None, None),  # Compression and order are not part of the installed payload.
-                (scenario, lambda data: data.split(b"\n---\n", 1)[0] + b"\n---\n"),
-                (guide, lambda data: data.split("- Для `implementation` приложи".encode())[0]),
-                (parser, lambda data: data.replace(b'elapsed.replace(",", ".")', b'elapsed.split(",")[0]')),
+                (scenario, lambda data: data.split("## Восстановление".encode())[0]),
+                (guide, lambda data: data.split("## Как сохраняется актуальность".encode())[0]),
+                (parser, lambda data: data.replace("Тест-кейс".encode(), b"Case")),
                 ("CHANGELOG.md", lambda data: None),
                 ("extra.py", None),
             ):
@@ -144,14 +140,15 @@ class ReleaseSmokeTests(unittest.TestCase):
             smoke.replace(spec / smoke.FN, smoke.OLD, smoke.NEW)
             smoke.replace(spec / smoke.TC, smoke.OLD_EXPECTED, smoke.NEW_EXPECTED)
             valid = smoke.fixture_plan(ROOT)
-            for old, new in (("R1", "R2"), ("A2,", "A1,"), ("Запросить балансы", "Изменить балансы"),
+            for old, new in (("R1", "R2"), ("A2,", "A1,"), ("#nonnegative", "#zero"),
+                             ("Запросить балансы", "Изменить балансы"),
                              ("соответственно 0 и 2", "соответственно 0 и 99"), ("Блокер", "Важное")):
                 with self.subTest(field=old):
                     smoke.write(change / "test-plan.md", valid.replace(old, new) + "\n```md\n" + valid + "\n```\n")
                     with self.assertRaisesRegex(RuntimeError, "B1|R1"):
-                        smoke.spec_evidence(project, change, scripts)
+                        smoke.check_published_example(project, change, scripts)
 
-    def test_documentary_evidence_requires_the_published_data_and_both_expected_outcomes(self):
+    def test_published_example_preserves_the_data_and_both_expected_outcomes(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
             scripts = ROOT / "skills/masterspec/scripts"
@@ -163,9 +160,7 @@ class ReleaseSmokeTests(unittest.TestCase):
             fn, tc = root / smoke.FN, root / smoke.TC
             smoke.replace(fn, smoke.OLD, smoke.NEW)
             smoke.replace(tc, smoke.OLD_EXPECTED, smoke.NEW_EXPECTED)
-            evidence = smoke.spec_evidence(project, change, scripts)
-            self.assertIn("#zero, -2 → 0", evidence)
-            self.assertIn("#nonnegative, 0 → 0, 2 → 2", evidence)
+            smoke.check_published_example(project, change, scripts)
             steps = tc.read_text(encoding="utf-8").split("## Шаги выполнения\n", 1)[1]
             for path, old, new, issue in (
                 (tc, steps, "\n" + textwrap.indent(steps, "    "), "Expected exactly one published step #zero"),
@@ -184,7 +179,7 @@ class ReleaseSmokeTests(unittest.TestCase):
                     saved = path.read_bytes()
                     smoke.replace(path, old, new)
                     with self.assertRaisesRegex(RuntimeError, issue):
-                        smoke.spec_evidence(project, change, scripts)
+                        smoke.check_published_example(project, change, scripts)
                     path.write_bytes(saved)
 
     def test_shipped_parser_checks_the_real_template_before_any_fixture(self):
@@ -194,7 +189,7 @@ class ReleaseSmokeTests(unittest.TestCase):
         filled = smoke.fixture_plan(ROOT).split("### Нижняя граница")[1].split("## Восстановление")[0]
         wrong = filled.replace("соответственно 0 и 2", "соответственно 0 и 99")
         for old, new, reason in (("Ожидаемый результат", "Факт", "Expected columns"),
-                                 ("|---|---|---|---|---|", "|---|---|bad|---|---|", "Invalid table divider"),
+                                 ("|---|---|---|---|---|---|", "|---|---|bad|---|---|---|", "Invalid table divider"),
                                  (table, wrong + "\n```md\n" + table + "\n```", "R1")):
             with self.subTest(change=new), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "changed.zip"
@@ -204,13 +199,13 @@ class ReleaseSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, reason):
                     smoke.check_installed_examples(Path(tmp) / "extension", Path(tmp))
 
-    def test_evidence_contains_the_observed_value_not_the_baseline_literal(self):
+    def test_failed_acceptance_still_requires_each_input_once(self):
         run = subprocess.CompletedProcess([], 1, "test_ac01 [-2, -7]\ntest_ac01 [0, 0]\ntest_ac01 [2, 2]\n",
                                           "test_ac01 ... FAIL\nFAILED (failures=1)\n")
-        self.assertIn("| B1 | FAIL | test_ac01, -2 → -7 |", smoke.acceptance_evidence(run))
+        smoke.check_acceptance(run)
         run.stdout = run.stdout.replace("[2, 2]", "[0, 0]")
         with self.assertRaisesRegex(RuntimeError, "test_ac01"):
-            smoke.acceptance_evidence(run)
+            smoke.check_acceptance(run)
 
     def test_partial_or_skipped_execution_cannot_record_a_passing_report(self):
         for variant in ("skip", "partial", "none"):
@@ -241,36 +236,28 @@ class ReleaseSmokeTests(unittest.TestCase):
                 self.assertEqual(verdicts, ["fail"])
                 self.assertNotIn("VERDICT: PASS", (change / "implementation-verification.md").read_text(encoding="utf-8"))
 
-    def test_smoke_checks_the_installed_observation_bindings_and_deadline(self):
-        nfr = DEMO + "01-requirements/03-nfr/nfr-demo.md"
-        case = DEMO + "02-specifications/08-test-cases/tc-int-demo.md"
-        parser = KERNEL + "scripts/change_test_plan.py"
-        smoke.check_evidence_example(ROOT)
-        for name, old, new in ((nfr, "deadline_s: 5", "deadline_s: 6"),
-                               (case, " (зависит от response)", ""), (case, "- response:", "- reject:"),
-                               (parser, 'elapsed.replace(",", ".")', 'elapsed.split(",")[0]'),
-                               (parser, "and _explanation(cell.prose)", "and bool(cell.prose)")):
-            with self.subTest(old=old), tempfile.TemporaryDirectory() as tmp:
+    def test_smoke_checks_multiple_addresses_and_missing_case_reason_in_installed_examples(self):
+        for example, old, reason in (("pagination.md", ", tc-int-orders#invalid-format", "Pagination example"),
+                                     ("spec-only.md", "разовая сверка ", "Glossary example")):
+            name = "skills/test-plan/examples/" + example
+            with self.subTest(example=example), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "changed.zip"
                 original = (ROOT / name).read_text(encoding="utf-8")
                 self.assertIn(old, original)
-                text = original.replace(old, new)
-                if new == "- reject:":
-                    text = text.replace("зависит от response", "зависит от reject")
-                smoke_archive(path, edits={name: text})
+                smoke_archive(path, edits={name: original.replace(old, "")})
                 with ZipFile(path) as package:
                     package.extractall(Path(tmp) / "extension")
-                with self.assertRaisesRegex(RuntimeError, "Unexpected installed md-v1 observations"):
-                    smoke.check_evidence_example(Path(tmp) / "extension")
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    smoke.check_installed_examples(Path(tmp) / "extension", Path(tmp))
 
     def test_incomplete_archive_stops_before_running_fixture_projects(self):
         required = ("commands/mspx-test-plan.md", "skills/test-plan/SKILL.md",
                     "skills/test-plan/templates/test-plan.md", "skills/test-plan/examples/pagination.md",
-                    "skills/test-plan/examples/spec-only.md", "skills/init/assets/masterspec-v4/templates/test-plan.md")
+                    "skills/test-plan/examples/spec-only.md", "skills/init/assets/masterspec-v4/templates/test-plan.md",
+                    "skills/init/assets/masterspec-v4/schema.yaml")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "missing.zip"
-            self.assertEqual(len(PROFILE), 10)
-            for missing in (*required, *PROFILE):
+            for missing in required:
                 with self.subTest(missing=missing):
                     smoke_archive(path, missing={missing})
                     with patch.object(sys, "argv", ["smoke_release.py", str(path)]), \

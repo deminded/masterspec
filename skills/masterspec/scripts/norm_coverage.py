@@ -1,21 +1,29 @@
 """Check changed normative clauses and their step-level evidence in projected specifications."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
 from pathlib import PurePosixPath
 from typing import NamedTuple
 import unicodedata
 
 from case_yaml import mapping, operations
-from change_projection import SCOPE, declared_review_sidecar, h2_title, header_text
-from evidence_markdown import Document, inline_text
-from evidence_profile import (
-    ARROW, CLAUSE, DECORATION, FAULT, IDENTIFIER, SLUG, STEP_ID, Step, deadlines, plain as _plain, profile, steps,
-    VERDICT_TOKEN, pending_result, source_location, substantive,
-)
+from change_projection import SCOPE, body_start, declared_review_sidecar, h2_title, header_text
+from evidence_markdown import Document, inline_text, parser
 
 
 Snapshot = dict[str, bytes]
+SLUG = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+STEP_ID = r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*"
+IDENTIFIER = r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+FAULT = rf"tc-flt-{SLUG}/FLT-[A-Z0-9]+(?:-[A-Z0-9]+)*"
+# A Markdown soft wrap is folded by the inline reader. Never cross hard
+# breaks, list items, paragraphs or cells to assemble a new reference.
+# All Unicode space separators, but never a newline or a structural break.
+ARROW = r"(?:->|→)[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]*`?"
+CLAUSE = (rf"(?:fn-{SLUG}#(?:AC-{IDENTIFIER}|A[0-9]+)|nfr-{SLUG}#NFR-{IDENTIFIER}|"
+          rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#branch-[0-9]+)")
+DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
 STEP = re.compile(rf"(tc-(?:acc|int)-{SLUG})#({STEP_ID})")
 ANCHOR = re.compile(r"<!--[ \t]*step:([a-z][a-z0-9-]*)[ \t]*-->")
 # Consume one delimiter together with its ID. A leading "-5" or ".5" in the
@@ -29,6 +37,53 @@ REFERENCE = re.compile(rf"{ARROW}([^\s|]+)")
 BDD = re.compile(r"^[-+*]\s+(?:Дано|Когда|Тогда|Если|И|Given|When|Then|And)\b\s*:?\s*", re.I)
 TC_DIRS = ("01-requirements/08-test-cases/", "02-specifications/08-test-cases/")
 NORM_PREFIXES = ("alg-", "fn-", "scn-", "rules-", "nfr-")
+
+
+@contextmanager
+def source_location(path):
+    """Keep the original file alongside line numbers from a snapshot reader."""
+    try:
+        yield
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+# Older packages and the case inventory use the original 4.1 validation.
+GENERIC_RESULT = re.compile(r"\b(?:(?:всё|все|система)\s+)?(?:(?:работает|обработано)\s+)?"
+                            r"(?:успешно|корректно|как\s+ожидается|как\s+ожидалось|корректный\s+результат)\b", re.I)
+OPEN_RESULT = re.compile(r"\b(?:TODO|TC-TODO|MIGRATE-TODO|TBD|OPEN|DEFERRED|placeholder)\b", re.I)
+VERDICT_TOKEN = re.compile(
+    r"\b(?:PASS(?:ED)?|OK|FAIL(?:ED)?|SUCCESS|OBSERVED|N/A|ОК|ПРОЙДЕН[АОЫ]?|УСПЕХ|[a-f0-9]{64})\b"
+    r"|https?://\S+", re.I)
+OPEN_VALUE = re.compile(r'\b(?:статус(?:а|е|ом|у)?|состояни[еяию]|status|state)\b'
+                        r'[ \t]*(?:[:=—][ \t]*)?["«„“‘`\x27]?OPEN\b', re.I)
+
+
+def pending_result(value: str) -> bool:
+    """OPEN is a possible business value only when a state field names it."""
+    return bool(OPEN_RESULT.search(OPEN_VALUE.sub("status", value)))
+
+
+def _plain(text: str) -> str:
+    return text.replace("**", "").replace("__", "").replace("`", "").strip()
+
+
+def substantive(text: str, *, allow_na: bool = False, outcome: bool = False) -> bool:
+    """A reference, Markdown decoration or a placeholder is not a statement."""
+    value = re.sub(rf"{ARROW}[a-z]+-[a-z0-9-]+[^\s|]*", "", text, flags=re.I)
+    value = _plain(value).strip(DECORATION)
+    if allow_na:
+        value = re.sub(r"^N/A\s*[—–:-]\s*", "", value, flags=re.I)
+    if outcome:
+        if pending_result(value):
+            return False
+        # A series of stock phrases joined by punctuation is still empty.
+        value = GENERIC_RESULT.sub(" ", value)
+        value = re.sub(r"\b(?:и|или|and|or)\b", " ", value, flags=re.I).strip(DECORATION)
+    if not any(c.isalnum() for c in value) or re.fullmatch(r"(и|или|and|or)", value, re.I):
+        return False
+    return not re.match(
+        r"^(?:<[^>]+>|(?:N/A|TODO|TC-TODO|MIGRATE-TODO|TBD|OPEN|DEFERRED|placeholder)\b)", value, re.I)
 
 
 def bad_references(text: str):
@@ -45,7 +100,7 @@ LABELS = {
 AC_SECTION = re.compile(r"(?:критерии при[её]мки|acceptance(?: criteria)?)(?:\s+\(ac\))?")
 
 
-def _clause_item(line: str, kind: str, number: int) -> str:
+def _clause_item(line: str, kind: str, number: int, *, strict=True) -> str:
     """Read only the first token as a possible label. Preserve literal values byte for byte."""
     item = re.sub(r"^(?:(?:#{1,6}|[-+*])\s+|\|\s*)", "", line.strip())
     if kind in ("rules", "nfr", "fn"):
@@ -69,6 +124,8 @@ def _clause_item(line: str, kind: str, number: int) -> str:
     if (re.fullmatch(r"[A-Za-zВ0-9.:)—–`*_-]+", head[0])
             and re.fullmatch(rf"{label}[:.)—–]?", visible)):
         return visible + item[head.end():]
+    if not strict:
+        return item
     # A damaged prefix, HTML or a link may still display a real ID. Refuse
     # it at the source instead of treating the edit as an empty delta.
     # This lossy projection is only a tripwire. Never use it to create an
@@ -89,7 +146,7 @@ def _clause_item(line: str, kind: str, number: int) -> str:
 
 
 def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None,
-                 *, baseline=False) -> dict[str, list[str]]:
+                 *, strict=True) -> dict[str, list[str]]:
     """Keep each occurrence, including an empty definition next to a valid one."""
     kind = slug.split("-", 1)[0]
     parts = {}
@@ -97,9 +154,6 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
     clause_level = indent = 0
     paragraph_break = False
     document = Document(data.decode("utf-8-sig"))
-    if kind == "nfr" and profile(document.source, slug):
-        return {f"{slug}#{key}": [f"deadline_s: {seconds}"]
-                for key, (seconds, _) in deadlines(document, old_spacing=baseline).items()}
     for pos, line in enumerate(document.lines):
         if pos in document.heading_tails:
             continue
@@ -119,7 +173,8 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
             if setext:
                 line = " ".join(document.lines[pos:document.heading_end[pos] - 1])
             # Old AC paragraphs sometimes end immediately above a separator.
-            if not (setext and kind == "fn" and re.match(r"^(?:AC-|A\d)", _clause_item(line, kind, pos + 1))):
+            if not (setext and kind == "fn"
+                    and re.match(r"^(?:AC-|A\d)", _clause_item(line, kind, pos + 1, strict=strict))):
                 section = re.sub(r"^\d+[.)]\s+", "", document.sections[pos]).casefold()
                 if kind not in ("rules", "nfr"):
                     continue
@@ -127,7 +182,7 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
         # examples in unrelated sections remain ordinary prose.
         active = (kind in ("rules", "nfr") or kind == "fn" and AC_SECTION.fullmatch(section or "")
                   or kind == "alg" and section == "правила" or kind == "scn" and section == "ветвления")
-        item = _clause_item(line, kind, pos + 1) if active else ""
+        item = _clause_item(line, kind, pos + 1, strict=strict) if active else ""
         clause = None
         destination = parts
         if kind == "alg" and section == "правила":
@@ -173,9 +228,9 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
             for key, entries in parts.items()}
 
 
-def clauses(slug: str, data: bytes, *, reject_duplicates: bool = False, baseline=False) -> dict[str, str]:
+def clauses(slug: str, data: bytes, *, reject_duplicates: bool = False, strict=True) -> dict[str, str]:
     result = {}
-    for key, entries in _definitions(slug, data, baseline=baseline).items():
+    for key, entries in _definitions(slug, data, strict=strict).items():
         if reject_duplicates and len(entries) > 1:
             raise ValueError(f"ambiguous clause: {key}")
         result[key] = "\n".join(entries)
@@ -252,7 +307,7 @@ def definition_error(key: str, statement: str) -> str | None:
     return None
 
 
-def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None = None) -> dict[str, str]:
+def _legacy_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None = None) -> dict[str, str]:
     """Whole-artifact deletions use the separate §2.3 removal review."""
     changes = {}
     for path, data in after.items():
@@ -261,7 +316,7 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
             continue
         old_invalid, new_invalid = {}, {}
         with source_location(path):
-            old = _definitions(slug, baseline.get(path, b""), old_invalid, baseline=True)
+            old = _definitions(slug, baseline.get(path, b""), old_invalid)
             new = _definitions(slug, data, new_invalid)
         for key in sorted(old.keys() | new.keys() | old_invalid.keys() | new_invalid.keys()):
             if old.get(key) != new.get(key) or old_invalid.get(key) != new_invalid.get(key):
@@ -279,8 +334,103 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
     return changes
 
 
-def coverage_keys(baseline: Snapshot, after: Snapshot) -> list[str]:
-    return sorted(clause_changes(baseline, after))
+def _section_ids(slug: str, text: str, numbered: bool) -> set[str]:
+    """Scan both the source and displayed IDs. Neither is used to compare section contents."""
+    kind = slug.split("-", 1)[0]
+    pattern = {"alg": r"rule-[0-9]+", "scn": r"(?:branch-|[ВB])[0-9]+"}.get(kind, LABELS[kind])
+    token = re.compile(rf"(?<![A-Za-z0-9]){pattern}")
+    found = set()
+    for line in text.splitlines():
+        # A link destination, a code span or a comment can contain an ID too.
+        # Rendering additionally catches IDs interrupted by inline decoration.
+        displayed = "".join(c for c in inline_text(line) if unicodedata.category(c) != "Cf")
+        for value in {line, displayed}:
+            found.update(token.findall(value))
+            if numbered:
+                # Only Правила and Ветвления use ordinary list numbers as IDs.
+                # Don't turn a sentence-ending value such as "HTTP 403." into a rule.
+                prefix = "rule-" if kind == "alg" else "branch-"
+                for match in re.finditer(r"(?<![A-Za-z0-9.])([0-9]+)[.)](?![0-9])", value):
+                    if value[match.end():].strip() or not value[:match.start()].strip(" #>|\t*+_~\x60-"):
+                        found.add(prefix + match[1])
+    return {slug + "#" + re.sub(r"^[ВB](?=[0-9])", "branch-", key) for key in found}
+
+
+def _norm_sections(slug: str, data: bytes):
+    """Keep the original text, including frontmatter, blank lines and hidden Markdown."""
+    text = data.decode("utf-8")
+    lines = text.splitlines(keepends=True)
+    # Use Markdown only to locate top-level headings, including Setext.
+    # Never run the body through case validation or the visibility filter.
+    source = text.splitlines()
+    offset = body_start(source)
+    tokens = parser().parse("\n".join(source[offset:]).removeprefix("\ufeff"))
+    headings = {offset + t.map[0]: (offset + t.map[1], int(t.tag[1]), tokens[i + 1].content)
+                for i, t in enumerate(tokens) if t.type == "heading_open" and not t.level}
+    starts = sorted({0, *headings})
+    sections, counts, ids = {}, {}, set()
+    title = {"alg": "правила", "scn": "ветвления"}.get(slug.split("-", 1)[0])
+    numbered = 1 if title and not headings else 0
+    for start, end in zip(starts, starts[1:] + [len(lines)]):
+        stop, level, label = headings.get(start, (start, 0, ""))
+        heading = "".join(lines[start:stop])
+        raw = "".join(lines[start:end])
+        body = raw
+        if title and heading:
+            name = inline_text(label).strip().casefold()
+            if re.match(rf"^(?:\d+[.)]\s+)?{title}\b", name):
+                numbered = level
+                body = raw[len(heading):]  # The heading's ordinal is not a clause ID.
+            elif level <= numbered and not re.search(r"[0-9]+[.)](?![0-9])", name):
+                # The ordinal itself may be a heading at the same level.
+                numbered = 0
+        keys = _section_ids(slug, body, bool(numbered))
+        if body != raw:
+            keys.update(_section_ids(slug, heading, False))
+        ids.update(keys)
+        # Repeated headings remain separate. An insertion elsewhere must not
+        # shift all subsequent sections into unrelated old counterparts.
+        counts[heading] = counts.get(heading, 0) + 1
+        sections[heading, counts[heading]] = raw, keys
+    return sections, ids
+
+
+def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None = None,
+                   *, legacy=False) -> dict[str, str]:
+    """4.2 covers both revisions of each changed section. Whole-file deletions belong to §2.3."""
+    if legacy:
+        return _legacy_changes(baseline, after, errors)
+    changes = {}
+    for path, data in after.items():
+        slug = PurePosixPath(path).stem
+        if not path.endswith(".md") or not slug.startswith(NORM_PREFIXES) or baseline.get(path) == data:
+            continue
+        before = baseline.get(path, b"").replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        if path in baseline and before == data:
+            continue
+        with source_location(path):
+            old, prior = _norm_sections(slug, before) if path in baseline else ({}, set())
+            new, current = _norm_sections(slug, data)
+        common = [key for key in old if key in new]
+        reordered = [key for key in new if key in old]
+        moved = {key for key, other in zip(common, reordered) if key != other}
+        required = set()
+        for section in old.keys() | new.keys():
+            if section not in moved and old.get(section) == new.get(section):
+                continue
+            keys = old.get(section, ("", set()))[1] | new.get(section, ("", set()))[1]
+            required.update(keys or prior | current)
+        for key in sorted(required or {slug}):
+            if key == slug:
+                changes[key] = "modified" if path in baseline else "added"
+            else:
+                changes[key] = "removed" if key not in current else "modified" if key in prior else "added"
+    return changes
+
+
+def coverage_keys(baseline: Snapshot, after: Snapshot, *, legacy=False) -> list[str]:
+    return sorted(clause_changes(baseline, after, legacy=legacy))
 
 
 def _case_path(slug: str) -> str:
@@ -305,7 +455,7 @@ class StepBlock(NamedTuple):
 class Action(NamedTuple):
     line: int
     anchors: list[str]
-    block: StepBlock | Step
+    block: StepBlock
     source: str  # Original layout for migration IDs and insertion offsets only.
 
 
@@ -334,14 +484,10 @@ def _result_item(document: Document, line: int) -> bool:
                for begin, end in document.list_items.items())
 
 
-def actions(text: str | Document, *, strict: bool = False, old_spacing=False):
+def actions(text: str | Document, *, strict: bool = False):
     """Resolve real list items. Inventory and migration also flag malformed neighbours."""
     document = Document(text) if isinstance(text, str) else text
     lines = document.lines
-    if profile(document.source):
-        for step in steps(document, old_spacing=old_spacing):
-            yield Action(step.line - 1, [step.id], step, lines[step.line - 1])
-        return
     for index, line in enumerate(lines):
         if index not in document.step_lines or not re.match(r"^\s*\d+[.)]\s+", line):
             continue
@@ -386,19 +532,16 @@ def actions(text: str | Document, *, strict: bool = False, old_spacing=False):
         yield Action(index, anchors, block, "\n".join(lines[index:min(end, paragraphs[-1].end)]))
 
 
-def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
-    if isinstance(step, Step):
-        # Text view for the legacy OE checks and display only. Structured
-        # consumers use the observation's own refs and never re-parse this view.
-        return step.action, step.data, "\n".join(
-            o.expect + "".join(" -> " + ref for ref in o.refs) for o in step.observations)
+def step_fields(step: StepBlock, *, plan=False) -> tuple[str, str, str]:
     block = step.text
     if any(block.count(f"**{label}:**") != 1 for label in ("Действие", "Тестовые данные", "Ожидаемый результат")):
         raise ValueError("step needs an action, test data and an expected result exactly once")
     fields = re.fullmatch(r"\s*\d+\.\s+\*\*Действие:\*\*(.*?)\n[ \t]*"
                           r"\*\*Тестовые данные:\*\*(.*?)\n[ \t]*"
                           r"\*\*Ожидаемый результат:\*\*(.*)", block, flags=re.S)
-    if not fields or not substantive(fields[1]) or not substantive(fields[2], allow_na=True):
+    if not fields or not all(value.strip() for value in fields.groups()):
+        raise ValueError("step needs an action, test data and an expected result")
+    if not plan and (not substantive(fields[1]) or not substantive(fields[2], allow_na=True)):
         raise ValueError("step needs an action, test data and an expected result")
     if invalid := list(bad_references(block)):
         raise ValueError(f"invalid reference: {', '.join(invalid)}")
@@ -409,6 +552,8 @@ def step_fields(step: StepBlock | Step) -> tuple[str, str, str]:
     misplaced = faults.difference(match[1] for match in references)
     if misplaced:
         raise ValueError(f"{sorted(misplaced)}: missing fault reference on the linked step result")
+    if plan:
+        return fields[1].strip(), fields[2].strip(), fields[3].strip()
     # A linked placeholder is still pending. Check visible labels before
     # masking link text, without reserving words inside a valid address.
     # Test a detached ellipsis before masking its neighbour. An ellipsis
@@ -456,35 +601,30 @@ def _anchored_actions(text: str) -> dict[str, list[Action]]:
     return grouped
 
 
-def _resolved_result(matches: list[Action]) -> str | Step:
+def _resolved_result(matches: list[Action], *, plan=False) -> str:
     if len(matches) != 1:
         raise ValueError(f"expected exactly one anchored action in Шаги выполнения, found {len(matches)}")
     if len(matches[0].anchors) != 1:
         raise ValueError("expected one stable ID per action")
-    block = matches[0].block
-    return block if isinstance(block, Step) else step_fields(block)[2]
+    return step_fields(matches[0].block, plan=plan)[2]
 
 
-def result_refs(result: str | Step) -> set[str]:
-    return result.references if isinstance(result, Step) else set(EVIDENCE.findall(result))
-
-
-def resolvable_evidence(text: str, *, unassigned: set[str] | None = None) -> dict[str, list[str]]:
+def resolvable_evidence(text: str, *, unassigned: set[str] | None = None, plan=False) -> dict[str, list[str]]:
     """Keep the address and outcome links of each independently usable old step."""
     result = {}
     for anchor, matches in _anchored_actions(text).items():
         if not re.fullmatch(STEP_ID, anchor):
             continue
         try:
-            outcome = _resolved_result(matches)
+            outcome = _resolved_result(matches, plan=plan)
         except ValueError:
             # A damaged result in a classified case still carries obligations.
             # Do not assign coverage or guess between duplicate old step IDs.
-            if unassigned is not None and len(matches) == 1 and isinstance(matches[0].block, StepBlock):
+            if unassigned is not None and len(matches) == 1:
                 visible = matches[0].block.text.partition("**Ожидаемый результат:**")[2]
                 unassigned.update(EVIDENCE.findall(visible))
             continue
-        result[anchor] = sorted(result_refs(outcome))
+        result[anchor] = sorted(set(EVIDENCE.findall(outcome)))
     return result
 
 
@@ -492,15 +632,14 @@ def resolvable_steps(text: str) -> set[str]:
     return set(resolvable_evidence(text))
 
 
-def _step_result(after: Snapshot, link: str) -> str | Step:
+def _step_result(after: Snapshot, link: str, *, plan=False) -> str:
     target = STEP.fullmatch(link)
     if not target:
         raise ValueError("expected tc-int-<slug>#<id> or tc-acc-<slug>#<id>")
     text = _test_case(after, target[1])
     with source_location(_case_path(target[1])):
-        profile(text, target[1])
         grouped = _anchored_actions(text)
-        return _resolved_result(grouped.get(target[2], []))
+        return _resolved_result(grouped.get(target[2], []), plan=plan)
 
 
 def check_step(after: Snapshot, link: str) -> list[str]:
@@ -558,14 +697,14 @@ def rows(text: str, section: str):
                 yield cells
 
 
-def fault_sources(after: Snapshot, ref: str, tc: str) -> list[str]:
+def fault_sources(after: Snapshot, ref: str, tc: str, *, plan=False) -> list[str]:
     slug, fault = ref.split("/")
     matches = [row for row in rows(_test_case(after, slug), "Матрица отказов") if row[0] == fault]
     if (len(matches) != 1 or len(matches[0]) != 8 or matches[0][6] != "feasible" or not tc.startswith("tc-int-")
             or not re.search(rf"{ARROW}{re.escape(tc)}{END}", matches[0][-1])):
         raise ValueError(f"{ref}: expected one feasible fault row linked back to {tc}")
     result, basis = matches[0][4:6]
-    if not substantive(result, outcome=True):
+    if not result or (not plan and not substantive(result, outcome=True)):
         raise ValueError(f"{ref}: missing observable fault outcome")
     sources = FAULT_SOURCE.findall(basis)
     if not sources or list(bad_references(basis)):
@@ -576,9 +715,9 @@ def fault_sources(after: Snapshot, ref: str, tc: str) -> list[str]:
 class SourceIndex:
     """Resolve the same projected definitions for the route, case inventory and surfaces."""
 
-    def __init__(self, snapshot: Snapshot, *, baseline=False):
+    def __init__(self, snapshot: Snapshot, *, plan=False):
         self.data = snapshot
-        self.baseline = baseline
+        self.plan = plan
         self.paths = {}
         self.duplicates = set()
         for name in snapshot:
@@ -627,7 +766,11 @@ class SourceIndex:
         if slug not in self._clauses:
             path = self.source(slug)
             with source_location(path):
-                self._clauses[slug] = clauses(slug, self.data[path], reject_duplicates=True, baseline=self.baseline)
+                if self.plan:
+                    keys = _norm_sections(slug, self.data[path])[1]
+                    self._clauses[slug] = dict.fromkeys(keys, "")
+                else:
+                    self._clauses[slug] = clauses(slug, self.data[path], reject_duplicates=True)
         return self._clauses[slug]
 
     def active_source(self, ref: str, factory: str | None = None, *, kind: str = "source") -> dict:
@@ -641,10 +784,10 @@ class SourceIndex:
     def check_clause(self, key: str, factory: str | None = None) -> None:
         slug = key.split("#")[0]
         self.active_source(key, factory)
-        definition = self.norms(slug).get(key)
+        definition = self.norms(slug).get(key) if slug.startswith(NORM_PREFIXES) else None
         if definition is None:
             raise ValueError(f"unresolved clause: {key}")
-        if error := definition_error(key, definition):
+        if not self.plan and (error := definition_error(key, definition)):
             raise ValueError(error)
 
     def check_target(self, target: str) -> None:
@@ -682,7 +825,7 @@ class SourceIndex:
         if factory is None:
             factory = self.active_source(tc).get("factory")
         self.active_source(ref, factory)
-        for target in fault_sources(self.data, ref, tc):
+        for target in fault_sources(self.data, ref, tc, plan=self.plan):
             owner = re.split("[#/]", target)[0]
             if owner not in self.paths:
                 raise ValueError(f"{ref}: missing fault outcome source: {target}")
@@ -701,11 +844,9 @@ class SourceIndex:
 
 def step_faults(index: SourceIndex, link: str) -> set[str]:
     """Resolve the evidence in the selected result and return its fault IDs."""
-    result = _step_result(index.data, link)
+    result = _step_result(index.data, link, plan=index.plan)
     factory = index.active_source(link).get("factory")
-    refs = result_refs(result)
-    if isinstance(result, Step) and not refs:
-        raise ValueError(f"{link}: a supporting step cannot confirm a product result")
+    refs = set(EVIDENCE.findall(result))
     faults = {ref for ref in refs if ref.startswith("tc-flt-")}
     for ref in sorted(faults):
         index.check_fault(ref, link.split("#")[0], factory)
@@ -724,10 +865,10 @@ def step_dependencies(text: str, cases: Snapshot) -> set[str]:
     owners = set()
     for link in {match[0] for match in STEP.finditer(text)}:
         try:
-            result = _step_result(cases, link)
+            result = _step_result(cases, link, plan=True)
         except ValueError:
             continue
-        for ref in result_refs(result):
+        for ref in EVIDENCE.findall(result):
             if ref.startswith("tc-flt-"):
                 selected.add(ref)
             else:
@@ -745,7 +886,7 @@ def step_dependencies(text: str, cases: Snapshot) -> set[str]:
 def check_coverage(baseline: Snapshot, after: Snapshot, route_text: str) -> list[str]:
     """Validate structural evidence. Reviewing whether the oracle matches remains a separate axis."""
     errors = []
-    changes = clause_changes(baseline, after, errors)
+    changes = clause_changes(baseline, after, errors, legacy=True)
     index = SourceIndex(after)
     covered, named = set(), set()
     route_faults = {}
@@ -782,6 +923,13 @@ def check_coverage(baseline: Snapshot, after: Snapshot, route_text: str) -> list
         kind = "changed" if changes[key] == "modified" else changes[key]
         errors.append(f"{key}: {kind} clause has no test step in route-run / Покрытие норм")
 
+    return errors + scope_fence_errors(baseline, after, route_text, changes, named)
+
+
+def scope_fence_errors(baseline: Snapshot, after: Snapshot, route_text: str, changes, named: set[str]) -> list[str]:
+    """Unchanged consumers need a disposition unless a check already names them."""
+    errors = []
+    named = set(named)
     sources = {key.split("#")[0] for key in changes}
     if sources:
         for row in rows(route_text, "Scope-fence"):

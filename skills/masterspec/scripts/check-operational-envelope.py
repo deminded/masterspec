@@ -30,7 +30,7 @@ if yaml is not None:
     from case_index import CaseIndex, case_paths, read_snapshot
     from case_model import classification, sections
     from evidence_markdown import Document
-    from norm_coverage import actions, clauses, definition_error, step_fields
+    from norm_coverage import actions, clauses, step_fields
 
     _CONTRACT_SPEC = importlib.util.spec_from_file_location(
         "masterspec_contract_validation", Path(__file__).with_name("contract_validation.py")
@@ -96,10 +96,6 @@ AC_ID = r"(?:AC-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*|A[0-9]+)"
 AC_REF = re.compile(rf"(?<![\w-]){AC_ID}(?![\w-])")
 COMMENT = re.compile(r"<!--.*?-->", re.S)
 PLACEHOLDER = re.compile(r"<[^>]+>|\b(?:TBD|TODO|placeholder)\b|…", re.I)
-GENERIC_EXPECTED = re.compile(
-    r"\b(?:работает корректно|обработано корректно|корректный результат|как ожидается|как ожидалось)\b",
-    re.I,
-)
 
 # Форма артефактов спеки (form-detector). notation сценария валидируется по ОТКРЫТОМУ реестру
 # scenario-notation-registry.md (ADR-расширяемый), не по зашитому enum. form алгоритма — закрытый
@@ -533,8 +529,8 @@ def parse_function(path: Path) -> tuple[str, list[Facet], list[str]]:
     oe_headings = [heading for heading in headings if heading.level == 3 and oe_id(heading.title)]
     defined_ac = set()
     try:
-        for key, statement in clauses(slug, text.encode(), reject_duplicates=True).items():
-            if not definition_error(key, statement):
+        for key, statement in clauses(slug, text.encode(), reject_duplicates=True, strict=False).items():
+            if statement.strip():
                 defined_ac.add(key.split("#")[1])
     except ValueError as exc:
         errors.append(f"{path}: {exc}")
@@ -665,8 +661,7 @@ def paths_of_type(root: Path, relative: str, kind: str) -> list[Path]:
 def validate_step_contract(document: Document, path: Path) -> list[str]:
     """Use the same fields as coverage, including in unmarked legacy cases."""
     try:
-        from evidence_profile import profile
-        if not profile(document.source, path.stem) and "Шаги выполнения" not in document.sections.values():
+        if "Шаги выполнения" not in document.sections.values():
             return [f"{path}: missing 'Шаги выполнения' section"]
         steps = list(actions(document))
     except ValueError as exc:
@@ -676,12 +671,9 @@ def validate_step_contract(document: Document, path: Path) -> list[str]:
     errors = []
     for position, step in enumerate(steps, 1):
         try:
-            _, _, expected = step_fields(step.block)
+            step_fields(step.block, plan=True)
         except ValueError as exc:
             errors.append(f"{path}: step {position}: {exc}")
-            continue
-        if GENERIC_EXPECTED.search(expected):
-            errors.append(f"{path}: step {position} expectedResult uses a generic phrase without an oracle")
     return errors
 
 
@@ -1385,10 +1377,9 @@ def _run(root: Path, scope: str) -> int:
         for ref in sorted(untraced):
             errors.append(f"untraced in code: {ref[0]}/{ref[1]}")
 
-    # Keep the 3.0 linkage counters comparable. The new profile is gated once
-    # adopted. The separate inventory also shows legacy cases and missing steps.
+    # Keep legacy linkage metrics comparable and check the structure of classified cases.
     try:
-        index = CaseIndex(read_snapshot(root, scope))
+        index = CaseIndex(read_snapshot(root, scope), plan=True)
         legacy = 0
         for path in case_paths(index.data):
             case = index.case(path)

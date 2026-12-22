@@ -103,8 +103,6 @@ class MigrationReviewTests(unittest.TestCase):
             (load, " -> " + nfr, "", nfr),
             (load, nfr, "NFR-notification#NFR-PERF-01", "reference"),
             (acc, key, key + ".1", "reference"),
-            (acc, "контрольные суммы равны.", "DEFERRED", "result"),
-            (acc, "контрольные суммы равны.", "-> " + key + ",", "result"),
             (contract, "-> scn-send-notification |", "-> scn-send-notification/NFR-OBS-01 |",
              "unresolved surface point"),
             (acc, "step:equal", "step:same", acc + "#equal"),
@@ -201,8 +199,8 @@ class CoverageGateTests(unittest.TestCase):
         route = c.write_route("alg-request-validation")
         c.write(route, route.read_text(encoding="utf-8")
                 + f"\n## Покрытие норм\n| {removed} | {link} | После снятия исключения отказ 403. |\n")
-        c.start_review(removed + ", " + link)
-        self.assertEqual(c.cli("coverage", "--test-plan")["clauses"], [removed])
+        c.start_review(removed + ", alg-request-validation#rule-7", link)
+        self.assertEqual(c.cli("coverage", "--test-plan")["clauses"], ["alg-request-validation#rule-7", removed])
         c.write_review()
         self.assertEqual(c.cli("record", "review")["next"], "approval")
 
@@ -211,13 +209,13 @@ class CoverageGateTests(unittest.TestCase):
         draft = c.change / "change.md"
         template = draft.read_text(encoding="utf-8")
         ac = "- AC-01: Баланс карты равен 10."
-        for target, kind, section, before, after, key, reason in (
+        for target, kind, section, before, after, key in (
             (ALG, "algorithm", "Правила", "7. -5 °C — нижняя граница.", "7. 5 °C — нижняя граница.",
-             "alg-request-validation#rule-7", "changed clause"),
+             "alg-request-validation#rule-7"),
             (fixtures.TARGET, "function", "Критерии приёмки", ac, ac + "\n- AC-01:",
-             "fn-send#AC-01", "ambiguous clause"),
+             "fn-send#AC-01"),
             (fixtures.TARGET, "function", "Критерии приёмки", "1. AC-01 -5 °C.", "1. AC-01 -8 °C.",
-             "fn-send#AC-01", "separator"),
+             "fn-send#AC-01"),
         ):
             with self.subTest(key=key):
                 slug = Path(target).stem
@@ -226,12 +224,12 @@ class CoverageGateTests(unittest.TestCase):
                         .replace("function | fn-send", kind + " | " + slug)
                         .replace("## Delivery", "## " + section).replace("\nSent\n", "\n" + after + "\n"))
                 c.write_route(slug)
-                result = c.cli("coverage", ok=False)
-                self.assertEqual(result["clauses"], [key])
-                self.assertIn(reason, " ".join(result["errors"]))
                 c.start_review()
+                result = c.cli("coverage", "--test-plan", ok=False)
+                self.assertEqual(result["clauses"], [key])
+                self.assertIn("missing check for " + key, " ".join(result["errors"]))
                 c.write_review()
-                self.assertIn(reason, c.cli("record", "review", ok=False)["error"])
+                self.assertIn(key, c.cli("record", "review", ok=False)["error"])
 
     def test_missing_audit_blocks_pass_not_failure(self):
         c = self.c
@@ -303,7 +301,6 @@ class CoverageGateTests(unittest.TestCase):
         c.write_review()
         error = c.cli("record", "review", ok=False)["error"]
         self.assertIn("alg-request-validation#rule-7", error)
-        self.assertIn("tc-int-request-validation: missing Scope-fence", error)
         case_delta = (f"### 4.2. case\n**Файл**: `{TC}`\n**Раздел**: `## Шаги выполнения`\n"
                       f"**Тип правки**: replace-section\nПОСЛЕ:\n```\n{STEP}```\n")
         c.write(draft, change.replace("### 2.2.", f"| 2 | test-integration | tc-int-request-validation | "
@@ -319,16 +316,16 @@ class CoverageGateTests(unittest.TestCase):
         c.write(draft, resolved.replace(" -> alg-request-validation#rule-7", ""))
         route = c.write_route("alg-request-validation", "tc-int-request-validation")
         c.write(route, route.read_text(encoding="utf-8") + mapping)
-        reason = "expected -> alg-request-validation#rule-7"
+        reason = "expected a result linked to a clause or fault row"
         self.assertIn(reason, " ".join(c.cli("coverage", ok=False)["errors"]))
-        c.start_review("alg-request-validation#rule-7, tc-int-request-validation#bad-size")
+        c.start_review("alg-request-validation#rule-7", "tc-int-request-validation#bad-size")
         c.write_review()
         self.assertIn(reason, c.cli("record", "review", ok=False)["error"])
         c.write(draft, resolved)
         route = c.write_route("alg-request-validation", "tc-int-request-validation")
         c.write(route, route.read_text(encoding="utf-8") + mapping)
         self.assertEqual(c.cli("coverage")["clauses"], ["alg-request-validation#rule-7"])
-        c.start_review("alg-request-validation#rule-7, tc-int-request-validation#bad-size")
+        c.start_review("alg-request-validation#rule-7", "tc-int-request-validation#bad-size")
         c.write_review()
         self.assertEqual(c.cli("record", "review")["next"], "approval")
         self.assertNotIn("step:bad-size", (c.specs / TC).read_text(encoding="utf-8"))

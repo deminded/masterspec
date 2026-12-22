@@ -47,35 +47,6 @@ def inline_text(text: str, env=None, *, omit_links=False) -> str:
     return "".join(parts)
 
 
-class ReportCell(NamedTuple):
-    visible: str
-    prose: str
-    receipt: bool
-
-
-def report_cell(text, env) -> ReportCell:
-    """Keep a run reference distinct from the author's actual observation."""
-    visible, prose = [], []
-    linked = receipt = False
-    for token in parser().parseInline(text, env)[0].children:
-        if token.type == "link_open":
-            linked = True
-            href = token.attrGet("href") or ""
-            receipt |= bool(href.strip("#./ "))
-        elif token.type == "link_close":
-            linked = False
-        elif token.type == "html_inline":
-            if not re.fullmatch(r"<br\s*/?>", token.content, re.I):
-                return ReportCell("", "", False)
-            visible.append("\n")
-            prose.append("\n")
-        elif token.type in ("text", "code_inline"):
-            visible.append(token.content)
-            if not linked:
-                prose.append(token.content)
-    return ReportCell("".join(visible).strip(), "".join(prose).strip(), receipt)
-
-
 class Paragraph(NamedTuple):
     end: int
     text: str

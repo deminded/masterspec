@@ -109,7 +109,7 @@ class ReportBindingTests(unittest.TestCase):
         c.commit("First service implementation")
         first = c.cli("begin", "verify")["report_inputs"]["verify"]
         report = c.change / "implementation-verification.md"
-        original = f'---\nchecked_input: "{first}"\n---\nVERDICT: PASS\nEVIDENCE: run returned 1.\n' + fixtures.RESULTS
+        original = f'---\nchecked_input: "{first}"\n---\nVERDICT: PASS\nEVIDENCE: run returned 1.\n'
         c.write(report, original)
         self.assertEqual(c.cli("record", "verify")["next"], "certify")
         c.write(source, "def run(): return 2\n")

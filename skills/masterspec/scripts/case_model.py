@@ -9,7 +9,6 @@ import re
 from case_yaml import mapping
 from change_projection import header_text
 from evidence_markdown import Document
-from evidence_profile import Step, profile
 from norm_coverage import (
     ARROW, EVIDENCE, SLUG, STEP_ID, TC_DIRS, Action, actions, bad_references, step_fields, substantive,
 )
@@ -72,9 +71,9 @@ def fields(acceptance: bool) -> tuple[str, ...]:
     return ("scope", "objectives", "path") if acceptance else tuple(TAXONOMY)
 
 
-def case_actions(text: str | Document, *, old_spacing=False) -> list[Action]:
+def case_actions(text: str | Document) -> list[Action]:
     """Every visible numbered step must participate, even without an existing ID."""
-    return list(actions(text, strict=True, old_spacing=old_spacing))
+    return list(actions(text, strict=True))
 
 
 def classification(lines: list[str], acceptance: bool, errors: list[str]) -> dict:
@@ -123,8 +122,6 @@ class Case:
     legacy: bool = True
     labels: dict = field(default_factory=dict)
     steps: dict[str, list[str]] = field(default_factory=dict)
-    observed_steps: dict[str, Step] = field(default_factory=dict)
-    preconditions: dict[str, list[str]] = field(default_factory=dict)
     surfaces: list[dict] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
@@ -195,9 +192,6 @@ def check_surfaces(case: Case, groups: dict) -> None:
     work_after_control = True
     for surface in case.surfaces:
         role, target = surface["role"], surface["target"]
-        step = case.observed_steps.get(surface["step"])
-        if step and not step.references and role not in ("prepare", "control", "restore"):
-            case.errors.append(f"line {step.line}: {step.id}: {role} needs a product basis, got -> —")
         if role == "restore":
             restoring = True
             controls.discard(target)
@@ -252,7 +246,7 @@ def check_acceptance(case: Case, basis: str) -> None:
         case.errors.append(f"{key}: acceptance claim without a step result")
 
 
-def parse_case(path: str, data: bytes, *, old_spacing=False) -> Case:
+def parse_case(path: str, data: bytes, *, plan=False) -> Case:
     """Parse data even when incomplete. Failed and old cases remain visible in the inventory."""
     slug = PurePosixPath(path).stem
     acceptance = slug.startswith("tc-acc-")
@@ -268,9 +262,6 @@ def parse_case(path: str, data: bytes, *, old_spacing=False) -> Case:
         case.legacy = "Классификация" not in document.sections.values()
         groups = sections(document)
         meta = mapping(header_text(text), line_offset=1)
-        if profile(text, slug):
-            context = ("Граница наблюдения", "Предварительные действия", "Условия и границы проверки")
-            case.preconditions = {key: groups[key] for key in context if key in groups}
     except ValueError as exc:
         case.errors.append(str(exc))
         return case
@@ -295,17 +286,17 @@ def parse_case(path: str, data: bytes, *, old_spacing=False) -> Case:
         case.labels = classification(groups["Классификация"], acceptance, case.errors)
     if "MIGRATE-TODO" in text:
         case.errors.append("unresolved MIGRATE-TODO")
-    if IMPLEMENTATION.search("\n".join(document.lines)) or re.search(r"(?m)^[ \t]{0,3}(?:\x60{3}|~{3})", text):
+    if not plan and (IMPLEMENTATION.search("\n".join(document.lines)) or re.search(r"(?m)^[ \t]{0,3}(?:\x60{3}|~{3})", text)):
         case.errors.append("move environment instructions or implementation out of the case")
     content = "\n".join(line for title, lines in groups.items() if title != "Классификация" for line in lines)
     # A named customer view is a possible acceptance surface. It never excuses
     # a separate internal log or a diagnostic qualifier in the same sentence.
-    if acceptance and (INTERNAL.search(content) or DIAGNOSTIC.search(PUBLIC_AUDIT.sub("", content))
+    if not plan and acceptance and (INTERNAL.search(content) or DIAGNOSTIC.search(PUBLIC_AUDIT.sub("", content))
                        or FIXTURE.search(content) or LOWER_LAYER.search(content)
                        or "Поверхности" in groups or "Ограничения воздействия" in groups):
         case.errors.append("acceptance needs a participant-visible outcome, without internal diagnostics or spec references")
     try:
-        items = case_actions(document, old_spacing=old_spacing)
+        items = case_actions(document)
     except ValueError as exc:
         case.errors.append(str(exc))
         return case
@@ -318,22 +309,12 @@ def parse_case(path: str, data: bytes, *, old_spacing=False) -> Case:
             case.errors.append(f"duplicate step ID: {step}")
             continue
         try:
-            verb, _, expected = step_fields(action.block)
+            verb, _, expected = step_fields(action.block, plan=plan)
         except ValueError as exc:
             case.errors.append(f"{step}: {exc}")
             continue
-        if isinstance(action.block, Step):
-            case.observed_steps[step] = action.block
-            refs = sorted(action.block.references)
-            if acceptance and not refs:
-                case.errors.append(f"line {action.block.line}: {step}: acceptance outcome needs a basis")
-            for obs in action.block.observations:
-                if not acceptance and DIAGNOSTIC.search(obs.expect) and not any(
-                        ref.startswith(("nfr-", "rules-")) for ref in obs.refs):
-                    case.errors.append(f"line {obs.line}: {step}/{obs.id}: diagnostic assertion needs its own NFR or rule")
-        else:
-            refs = sorted(set(EVIDENCE.findall(expected)))
-        if not acceptance and DIAGNOSTIC.search(verb + " " + expected) and not any(
+        refs = sorted(set(EVIDENCE.findall(expected)))
+        if not plan and not acceptance and DIAGNOSTIC.search(verb + " " + expected) and not any(
                 ref.startswith(("nfr-", "rules-")) for ref in refs):
             case.errors.append(f"{step}: diagnostic assertion needs -> nfr-…#NFR-… or -> rules-…#R-…")
         case.steps[step] = refs

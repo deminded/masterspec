@@ -6,7 +6,8 @@ import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from norm_coverage import check_coverage, check_step, clauses, coverage_keys, resolvable_evidence
+from norm_coverage import (SourceIndex, check_coverage, check_step, clause_changes, clauses, coverage_keys,
+                           resolvable_evidence, step_faults)
 sys.path.pop(0)
 
 
@@ -44,7 +45,7 @@ BASE = {
 AFTER = {**BASE, ALG: BASE[ALG].replace(b"1.", "1\n   и не больше 100.".encode())}
 
 
-class CoverageTests(unittest.TestCase):
+class LegacyCoverageTests(unittest.TestCase):
     def test_header_ordinal_and_separate_empty_assertions_carry_debt_but_cannot_cover(self):
         start = CASE + STEP.partition("   **Ожидаемый результат:**")[0] + "   **Ожидаемый результат:**"
         real = f"Отказ 403. -> {FAULT}"
@@ -120,18 +121,7 @@ class CoverageTests(unittest.TestCase):
         for marker in ("<b>NFR-PERF-01</b>", "[NFR-PERF-01](doc.md)", "**NFR-PERF-01", "~~NFR-PERF-01~~"):
             body = ("## Сроки\n\n- " + marker + ": 5 секунд.").encode()
             with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "nfr-window.md.*line 3"):
-                coverage_keys({"nfr-window.md": body}, {"nfr-window.md": body.replace(b"5", b"8")})
-
-    def test_only_the_baseline_can_recover_an_extra_blank_before_an_explicit_deadline(self):
-        path = "nfr-window.md"
-        raw = b"---\nslug: nfr-window\nevidence: md-v1\n---\n" + "## НФТ NFR-A\n\ndeadline_s: 5\n".encode()
-        spaced = raw.replace(b"\ndeadline", b"\n\ndeadline")
-        self.assertEqual(coverage_keys({path: spaced}, {path: raw}), [])
-        self.assertEqual(coverage_keys({path: spaced}, {path: raw.replace(b"5", b"8")}), ["nfr-window#NFR-A"])
-        with self.assertRaisesRegex(ValueError, "extra blank"):
-            coverage_keys({path: raw}, {path: spaced})
-        with self.assertRaisesRegex(ValueError, "positive deadline"):
-            coverage_keys({path: spaced.replace(b"5", b"0")}, {path: raw})
+                coverage_keys({"nfr-window.md": body}, {"nfr-window.md": body.replace(b"5", b"8")}, legacy=True)
 
     def test_adjacent_value_and_formatted_number_keep_the_literal_norm(self):
         for slug, title, key in (("nfr-test", "Срок", "NFR-C"), ("rules-test", "Правила", "R-01"),
@@ -142,7 +132,7 @@ class CoverageTests(unittest.TestCase):
                     raw = f"## {title}\n{label}:-5,01 `client__id`.\n".encode()
                     fixed = f"## {title}\n- {key}: -5,01 `client__id`.\n".encode()
                     self.assertEqual(clauses(slug, raw), {address: "-5,01 `client__id`."})
-                    self.assertEqual(coverage_keys({path: raw}, {path: fixed}), [])
+                    self.assertEqual(coverage_keys({path: raw}, {path: fixed}, legacy=True), [])
                     self.assertEqual(coverage_keys({path: raw}, {path: raw.replace(b"-5", b"5")}), [address])
             for label in ("~~1.~~ ", "<b>1.</b> ", "**1.**"):
                 with self.subTest(label=label), self.assertRaisesRegex(ValueError, "line 2"):
@@ -384,7 +374,7 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(check_coverage(BASE, after, ROUTE + second), [])
 
     def test_existing_case_and_fault_references_do_not_cover_new_header_check(self):
-        self.assertEqual(coverage_keys(BASE, AFTER), [KEY])
+        self.assertEqual(coverage_keys(BASE, AFTER, legacy=True), [KEY])
         errors = "\n".join(check_coverage(BASE, AFTER, ""))
         self.assertIn(f"{KEY}: changed clause has no test step", errors)
         self.assertIn("tc-int-request-validation: missing Scope-fence", errors)
@@ -469,7 +459,7 @@ class CoverageTests(unittest.TestCase):
                                 changed = {path: value.replace(old, b"8")}
                                 self.assertEqual(coverage_keys({path: value}, changed), [key])
                                 self.assertIn(key, " ".join(check_coverage({path: value}, changed, "")))
-                        self.assertFalse(coverage_keys({path: value}, {path: value.replace(b"99", b"98")}))
+                        self.assertFalse(coverage_keys({path: value}, {path: value.replace(b"99", b"98")}, legacy=True))
 
     def test_literals_survive_label_markup_and_clause_comparison(self):
         for slug, start, label in (("alg-page", "## Правила\n9. ", "rule-9"),
@@ -597,7 +587,7 @@ class CoverageTests(unittest.TestCase):
         baseline = {ALG: BASE[ALG], fn: "## Критерии приёмки (AC)\n- AC-01: Сумма.\n".encode()}
         after = {ALG: "## Правила\n9. Вернуть результат.\n".encode(),
                  fn: baseline[fn].replace(b"AC-01", b"AC-02")}
-        self.assertEqual(coverage_keys(baseline, after), [KEY, "fn-card#AC-01", "fn-card#AC-02"])
+        self.assertEqual(coverage_keys(baseline, after, legacy=True), [KEY, "fn-card#AC-01", "fn-card#AC-02"])
         route = f"""## Покрытие норм
 | {KEY} | removed | Ограничение перенесено в контракт. |
 | fn-card#AC-01 | removed | Новое имя AC-02. |
@@ -630,7 +620,7 @@ class CoverageTests(unittest.TestCase):
         original = "## Критерии приёмки\n- AC-01: Сумма\nи остаток равны 10.\n- Примечание 20.\n"
         baseline = {fn: original.encode()}
         self.assertEqual(coverage_keys(baseline, {fn: original.replace("10", "50").encode()}), ["fn-card#AC-01"])
-        self.assertEqual(coverage_keys(baseline, {fn: original.replace("20", "25").encode()}), [])
+        self.assertEqual(coverage_keys(baseline, {fn: original.replace("20", "25").encode()}, legacy=True), [])
 
     def test_compact_table_cells_do_not_hide_rule_deltas(self):
         rules = "01-requirements/04-rules/rules-business.md"
@@ -643,7 +633,7 @@ class CoverageTests(unittest.TestCase):
         for body in ("| Input | Response |\n|---|---|\n| x | 403 |", "#### Результат\nОтказ 403."):
             source = f"## Критерии приёмки\n### AC-01\n{body}\n### Примечание\nLegacy\n".encode()
             self.assertEqual(coverage_keys({fn: source}, {fn: source.replace(b"403", b"404")}), ["fn-card#AC-01"])
-            self.assertEqual(coverage_keys({fn: source}, {fn: source.replace(b"Legacy", b"New")}), [])
+            self.assertEqual(coverage_keys({fn: source}, {fn: source.replace(b"Legacy", b"New")}, legacy=True), [])
 
     def test_added_criteria_rules_and_branches_ignore_code_examples_and_ordinary_links(self):
         after = {
@@ -660,11 +650,11 @@ class CoverageTests(unittest.TestCase):
             ALG: ("## Правила\n```\n8. Example\n```\n1. Допустимое значение.\n"
                   "## Связи\n2. Справочный текст.").encode(),
         }
-        self.assertEqual(coverage_keys({}, after), [
+        self.assertEqual(coverage_keys({}, after, legacy=True), [
             "alg-request-validation#rule-1", "fn-card#A6", "fn-card#AC-02", "fn-credits#AC-01",
             "rules-business#R-INPUT-02", "rules-business#R-PAGE-01", "scn-list#branch-3", "scn-list#branch-4",
         ])
-        self.assertFalse(coverage_keys(after, {**after, ALG: after[ALG].replace(b"Example", b"New example")}))
+        self.assertFalse(coverage_keys(after, {**after, ALG: after[ALG].replace(b"Example", b"New example")}, legacy=True))
         self.assertFalse(coverage_keys(after, {**after, ALG: after[ALG].replace(b"\n", b"\r\n")}))
         self.assertFalse(check_coverage(after, after, ""))
 
@@ -672,3 +662,102 @@ class CoverageTests(unittest.TestCase):
         after = {**AFTER, TC: (CASE + STEP).encode(), ALG: AFTER[ALG] + b"10. Another condition."}
         self.assertIn("#rule-10", check_coverage(BASE, after, ROUTE)[0])
         self.assertFalse(check_coverage(BASE, after, ROUTE + f"| alg-request-validation#rule-10 | {LINK} | 403 | {FAULT} |\n"))
+
+
+class PlanCoverageTests(unittest.TestCase):
+    def changes(self, before, after, slug="nfr-orders"):
+        path = f"01-requirements/{slug}.md"
+        return clause_changes({path: before.encode()}, {path: after.encode()})
+
+    def test_numbered_nfr_and_markup_anywhere_in_the_section(self):
+        for label in ("1.1. NFR-PERF-01", "1.1. **NFR-PERF-01**", "Задержка `NFR-PERF-01`",
+                      "| задержка | <b>NFR-PERF-01</b> |", "> [NFR-PERF-01](source.md)",
+                      "### NFR-**PERF**-01", "~~~\nNFR-PERF-01\n~~~\n", "<!-- NFR-PERF-01 -->"):
+            with self.subTest(label=label):
+                old = f"## Сроки\n{label}: Не дольше 5 секунд.\n## Прочее\nNFR-OTHER: без изменений."
+                new = old.replace("5 секунд", "8 секунд")
+                key = "nfr-orders#NFR-PERF-01"
+                self.assertEqual(self.changes(old, new), {key: "modified"})
+                SourceIndex({"nfr-orders.md": new.encode()}, plan=True).check_clause(key)
+
+    def test_changed_scope_and_frontmatter_require_all_ids(self):
+        old = ("---\nstatus: draft\n---\n# НФТ\n## Область применения\nЗаказы\n"
+               "## Сроки\nNFR-PERF-01: 5 секунд.\n## Аудит\nNFR-LOG-02: Дата.\n")
+        for new in (old.replace("Заказы", "Покупки"), old.replace("draft", "actual"),
+                    old.replace("Область применения", "Область"), old + "## Заключение\nНовые условия."):
+            with self.subTest(new=new):
+                self.assertEqual(self.changes(old, new),
+                                 {"nfr-orders#NFR-PERF-01": "modified", "nfr-orders#NFR-LOG-02": "modified"})
+
+    def test_all_ids_from_both_versions_only_in_the_changed_section(self):
+        old = ("# Правила\n## Лимиты\nR-1: сумма. Любая ссылка на R-2.\n"
+               "## Лимиты\nR-3: возраст.\n## Связи\nR-4: прочее.")
+        new = old.replace("R-1", "R-5")
+        self.assertEqual(self.changes(old, new, "rules-orders"), {
+            "rules-orders#R-1": "removed", "rules-orders#R-2": "modified", "rules-orders#R-5": "added"})
+
+    def test_deleted_or_moved_section_and_changed_neighbour(self):
+        one, two, three = "## Один\nNFR-A\n", "## Два\nNFR-B\n", "## Три\nNFR-C\n"
+        self.assertEqual(self.changes(one + two + three, one + three), {"nfr-orders#NFR-B": "removed"})
+        self.assertEqual(self.changes(one + two + three, two + one + three + "!"), {
+            "nfr-orders#NFR-A": "modified", "nfr-orders#NFR-B": "modified", "nfr-orders#NFR-C": "modified"})
+
+    def test_markdown_and_spacing_are_part_of_the_delta_but_line_endings_are_not(self):
+        old = "Сроки\n-----\nNFR-X: 10 секунд.\n\n### Аудит\nNFR-Y: дата.\n"
+        for eol in ("\r\n", "\r"):
+            self.assertEqual(self.changes(old, old.replace("\n", eol)), {})
+        for new in (" 10", "10 ", "**10**", "10\n", "10\n\n"):
+            self.assertEqual(self.changes(old, old.replace("10", new)), {"nfr-orders#NFR-X": "modified"})
+
+    def test_changed_unlabelled_document_needs_owner_and_deletion_uses_section_2_3(self):
+        for slug in ("rules-pay", "nfr-pay", "fn-pay", "alg-pay", "scn-pay"):
+            path = slug + ".md"
+            with self.subTest(slug=slug):
+                self.assertEqual(self.changes("# A\nтекст", "# A\nтекст!", slug), {slug: "modified"})
+                self.assertEqual(clause_changes({}, {path: b""}), {slug: "added"})
+                self.assertEqual(clause_changes({path: b"old"}, {}), {})
+        self.assertEqual(self.changes("text", "text!", "api-pay"), {})
+
+    def test_function_and_ordinal_aliases_resolve_to_the_same_addresses_in_plans(self):
+        for slug, body, labels in (
+            ("fn-pay", "Ссылка на [AC-X](doc), ещё **A2** и A2.", {"AC-X", "A2"}),
+            ("alg-pay", "## 2. Правила\n**7**. Вернуть HTTP 403.\n| 8) | ссылка на rule-9 |",
+             {"rule-7", "rule-8", "rule-9"}),
+            ("alg-pay", "7. Значение 5 секунд.", {"rule-7"}),
+            ("alg-pay", "## Правила расчёта\n7. Значение 5 секунд.", {"rule-7"}),
+            ("scn-pay", "## Ветвления сценария\n3) Отказ.", {"branch-3"}),
+            ("scn-pay", "### Ветвления\nВ1. или B2 и branch-3.\n4. Оплата.\n## Шаги\n5. Сохранить.",
+             {"branch-1", "branch-2", "branch-3", "branch-4"}),
+        ):
+            with self.subTest(slug=slug):
+                snapshot = {slug + ".md": body.encode()}
+                keys = [slug + "#" + label for label in labels]
+                self.assertEqual(coverage_keys({}, snapshot), sorted(keys))
+                index = SourceIndex(snapshot, plan=True)
+                for key in keys:
+                    index.check_clause(key)
+                with self.assertRaisesRegex(ValueError, "unresolved clause"):
+                    index.check_clause(slug + "#unknown")
+
+    def test_numeric_rule_or_branch_can_be_a_heading_of_the_same_level(self):
+        for slug, title, neighbour, label, address in (
+            ("alg-card", "Правила", "9.", "7.", "rule-7"),
+            ("scn-card", "Ветвления", "В2", "3)", "branch-3"),
+        ):
+            for prefix in ("### ", "### 2.1. "):
+                with self.subTest(slug=slug, prefix=prefix):
+                    old = f"### 2. {title}\n{neighbour} Сосед.\n{prefix}{label} 5 секунд.\n"
+                    new = old.replace("5 секунд", "8 секунд")
+                    key = f"{slug}#{address}"
+                    self.assertEqual(self.changes(old, new, slug), {key: "modified"})
+                    SourceIndex({slug + ".md": new.encode()}, plan=True).check_clause(key)
+
+    def test_plan_checks_an_active_address_and_its_fault_links_without_a_verdict(self):
+        header = "---\nstatus: actual\n---\n"
+        text = header + CASE + STEP.replace("Обработчик вернул 403.", "N/A — не проверяли.")
+        snapshot = {**BASE, TC: text.encode()}
+        self.assertEqual(step_faults(SourceIndex(snapshot, plan=True), LINK), {FAULT})
+        for altered in (text.replace("actual", "deprecated"), text.replace("invalid-page", "another"),
+                        text + STEP):
+            with self.subTest(altered=altered), self.assertRaises(ValueError):
+                step_faults(SourceIndex({**snapshot, TC: altered.encode()}, plan=True), LINK)
