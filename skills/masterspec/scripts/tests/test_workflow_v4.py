@@ -29,6 +29,20 @@ telemetry = module("workflow_telemetry_fixture", Path(__file__).with_name("test_
 
 
 TARGET = "01-requirements/02-functions/fn-send.md"
+PLAN = """# Проверка доставки
+## Условия и данные
+Сообщение принято к отправке.
+## Проверки
+| ID | Основание | Тест-кейс | Условия и действие | Ожидаемый результат | Обязательность |
+|---|---|---|---|---|---|
+| D1 | fn-send | нет: разовая сверка | Передать сообщение | Получено подтверждение доставки | Блокер |
+## Восстановление
+Снять отметку о проверке.
+"""
+def plan_for(basis, case="нет: разовая сверка"):
+    return PLAN.replace("fn-send", basis).replace("нет: разовая сверка", case)
+
+
 ORIGINAL = ("---\ntype: function\nslug: fn-send\ncriticality: low\n---\n# Send\n"
             "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
             "## Delivery\nPending\n")
@@ -116,7 +130,7 @@ class WorkflowTest(unittest.TestCase):
 ## 5. ADDED
 Нет изменений.
 """)
-        self.assertEqual(self.cli("status")["next"], "review")
+        self.assertEqual(self.cli("status")["next"], "test-plan")
 
     def write_route(self, *slugs):
         route_input = self.cli("status")["route_run"]["input"]
@@ -130,6 +144,11 @@ class WorkflowTest(unittest.TestCase):
                    "|---|---|---|---|---|\n" + rows)
         return path
 
+    def start_review(self, basis="fn-send", case="нет: разовая сверка"):
+        self.write(self.change / "test-plan.md", plan_for(basis, case))
+        self.assertEqual(self.cli("record", "test-plan")["checks"]["test_plan"], "pass")
+        return self.cli("begin", "review")
+
     def write_review(self, ready="yes"):
         checked_input = self.cli("status")["report_inputs"]["review"]
         table = ("## Находки изменения\n"
@@ -142,9 +161,9 @@ class WorkflowTest(unittest.TestCase):
                    + f"\n- cascade_ready: {ready}\n- by_severity: blocker={int(ready == 'no')}; major=0; minor=0\n"
                    + table)
 
-    def approved(self, *slugs):
+    def approved(self, *slugs, basis="fn-send"):
         self.write_route(*slugs)
-        self.cli("begin", "review")
+        self.start_review(basis)
         self.write_review()
         self.assertEqual(self.cli("record", "review")["next"], "approval")
         self.cli("record", "approve", ok=False)
@@ -156,14 +175,36 @@ class WorkflowTest(unittest.TestCase):
         lines[1] = "> **Статус**: " + status
         self.write(path, "\n".join(lines) + "\n")
 
-    def planned(self, route="spec-only", *, slugs=()):
-        state = self.approved(*slugs)
+    def planned(self, route="spec-only", *, slugs=(), basis="fn-send"):
+        state = self.approved(*slugs, basis=basis)
         if route == "implementation":
             self.assertEqual(state["next"], "design")
             self.write(self.change / "design.md", "Design")
             self.cli("record", "design")
-        self.write(self.change / "tasks.md", "## 1. Plan\n- [ ] Delivery\n")
+        self.write(self.change / "tasks.md", "## 1. Plan\n- [ ] Delivery TP:D1\n")
         self.assertEqual(self.cli("record", "tasks")["next"], "feature-pr")
+
+    def legacy_planned(self, review_format):
+        """Recreate a planned spec-only change from before test-plan.md."""
+        self.planned()
+        (self.change / "test-plan.md").unlink()
+        self.write(self.change / "tasks.md", "## 1. Plan\n- [ ] Delivery\n")
+        engine = flow.Workflow(self.root, self.change.name)
+        engine.load()
+        old = engine.state
+        old.pop("test-plan")
+        old["review_format"] = review_format
+        if review_format == 2:
+            # Test baselines were introduced with routed reviews (format 3).
+            old.pop("test_bases")
+            meta = engine.read_meta()
+            meta.pop("mspx_test_bases", None)
+            self.write(engine.meta, flow.yaml.safe_dump(meta))
+        engine.inputs()
+        rr = flow.key(engine.review_input, engine.report_hash("review"))
+        old["approve"]["inputs"] = old["review"]["inputs"] = rr
+        old["tasks"]["inputs"] = flow.key(rr, engine.plan_roots(), None, engine.tasks_hash)
+        flow.write_json(engine.state_file, old)
 
     def integrate(self):
         self.commit("feature plan")
@@ -193,7 +234,9 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("Unjournaled", self.cli("record", "sync", ok=False)["error"])
             self.cli("abort-sync", ok=False)
             stray.unlink()
-        self.assertEqual(self.cli("record", "sync")["next"], expected)
+        state = self.cli("record", "sync")
+        self.assertEqual(state["next"], expected)
+        self.assertIsNone(state["coverage"])
         self.cli("gate", "verify", ok=False)
         shutil.rmtree(self.specs / ".work")
         self.commit("publish change")
@@ -243,7 +286,7 @@ class WorkflowTest(unittest.TestCase):
                       "## 4. MODIFIED", "Нет изменений.", "## 5. ADDED"])
         lines.extend(f"- `new/{p.name}` — new" for p in (self.change / "new").iterdir())
         self.write(self.change / "change.md", "\n".join(lines) + "\n")
-        self.planned(slugs=("fn-new", "dr-local", "api-news", "00-glossary", "fn-send"))
+        self.planned(basis="fn-new, fn-send", slugs=("fn-new", "dr-local", "api-news", "00-glossary", "fn-send"))
         self.integrate()
         self.cli("gate", "sync")
 
@@ -314,11 +357,11 @@ class WorkflowTest(unittest.TestCase):
         self.staged()
         change = self.change / "change.md"
         change.write_bytes(b"\xef\xbb\xbf" + "---\nstatus: Черновик\n---\n".encode() + change.read_bytes())
-        self.cli("begin", "review")
+        self.start_review()
         self.write_review()
         self.write(self.change / "proposal.md", "Updated intent")
         self.cli("record", "review", ok=False)
-        self.cli("begin", "review")
+        self.start_review()
         self.write_review("yes\n- cascade_ready: no")
         self.cli("record", "review", ok=False)
         self.write_review("no")
@@ -329,7 +372,7 @@ class WorkflowTest(unittest.TestCase):
         self.write(self.specs / TARGET, ORIGINAL + "changed normative contract")
         state = self.cli("status")
         self.assertEqual(state["checks"]["approval"], "stale")
-        self.assertEqual(state["next"], "review")
+        self.assertEqual(state["next"], "test-plan")
 
     def test_external_code_fingerprint_and_reconciliation(self):
         repo = self.root.parent / "service"
@@ -343,7 +386,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.cli("status")["next"], "apply")
         self.cli("gate", "apply")
         self.cli("begin", "verify", ok=False)
-        self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery\n")
+        self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
         checked_input = self.cli("begin", "verify")["report_inputs"]["verify"]
         self.write_verification(checked_input, "N/A", "no")
         self.assertIn("reconciliation applies", self.cli("record", "verify", "--verdict", "na", ok=False)["error"])
@@ -385,7 +428,7 @@ class WorkflowTest(unittest.TestCase):
         self.planned("implementation")
         self.integrate()
         self.publish()
-        self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery\n")
+        self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
         checked_input = self.cli("begin", "verify")["report_inputs"]["verify"]
         self.write_verification(checked_input, "PASS", "observed")
         self.write(self.changes / ".scratch.txt", "unrelated planning data")
@@ -422,7 +465,7 @@ class WorkflowTest(unittest.TestCase):
         self.change = self.changes / "send"
         self.publish(expected="wait-release-sync")
         self.change = self.changes / "second"
-        self.assertEqual(self.cli("status")["next"], "review")
+        self.assertEqual(self.cli("status")["next"], "test-plan")
         self.approved()
         self.cli("record", "tasks")
         self.publish(result="Confirmed")
@@ -447,7 +490,7 @@ class WorkflowTest(unittest.TestCase):
         canon = self.change / "change.md"
         content = canon.read_text(encoding="utf-8").replace(TARGET, name)
         self.write(canon, content.replace("| function | fn-send |", f"| passport-as | {target.stem} |"))
-        self.planned(slugs=(target.stem,))
+        self.planned(slugs=(target.stem,), basis=target.stem)
         self.integrate()
         self.cli("gate", "sync")
         old = flow.file_hash(target)
@@ -601,16 +644,25 @@ class WorkflowTest(unittest.TestCase):
         self.cli("gate", "sync")
         self.write(self.change / "new" / "extra.md", "Added while merging")
         self.cli("record", "sync", ok=False)
-        self.assertEqual(self.cli("abort-sync")["next"], "review")
+        self.assertEqual(self.cli("abort-sync")["next"], "test-plan")
 
     def test_partial_cannot_be_upgraded_with_detector_failures(self):
+        # The detector must see the same broken requirement as the reviewer.
+        # A substitution at sync would already be blocked by the plan itself.
+        before = "---\ntype: function\nslug: fn-send\n---\n# Broken requirement\n## Delivery\nPending\n"
+        self.fixture(open_release=False)
+        self.write(self.specs / TARGET, before)
+        self.commit("Existing requirement without an operational envelope")
+        flow.release.start(self.root, "one")
+        self.commit("Release")
+        flow.release.feature(self.root, "send")
         self.staged()
         self.planned()
         self.integrate()
         self.cli("gate", "sync")
         target = self.specs / TARGET
         old = flow.file_hash(target)
-        self.write(target, "---\ntype: function\nslug: fn-send\n---\n# Broken requirement\n")
+        self.write(target, before.replace("Pending", "Sent"))
         self.write(self.change / "apply-report.md", "certification: pending")
         self.write(self.change / "apply-transaction.json", json.dumps({"baseline_sha":self.baseline,
             "targets":[{"path":TARGET,"before_sha256":old,"after_sha256":flow.file_hash(target)}]}))
@@ -628,7 +680,7 @@ class WorkflowTest(unittest.TestCase):
         content = ("---\nstatus: Черновик\n---\n" + change.read_text(encoding="utf-8")
                    + "\n## 8. Критерии\n> **Блокеры**: пример цитаты в теле\n")
         change.write_bytes(b"\xef\xbb\xbf" + content.replace("\n", "\r\n").encode())
-        self.cli("begin", "review")
+        self.start_review("fn-send, §8")
         self.write(self.change / "verify-report.md", "unfinished")
         self.cli("record", "review", "--verdict", "fail", ok=False)
         self.write_review("yes")
@@ -643,7 +695,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(f"> **Блокеры**: {failed['blockers'][0]}\r\n".encode(), change.read_bytes())
 
         self.write_route()
-        started = self.cli("begin", "review")
+        started = self.start_review("fn-send, §8")
         self.assertEqual(started["status"], "Заблокировано")
         self.assertEqual(started["review"]["last_completed"], last)
         self.assertEqual(started["checks"]["review"], "in-progress")
@@ -671,13 +723,15 @@ class WorkflowTest(unittest.TestCase):
         self.set_status("Согласовано")
         state = self.cli("status")
         self.assertEqual((state["status"], state["header_status"]), ("Черновик", "Согласовано"))
-        self.assertEqual(state["next"], "review")
+        self.assertEqual(state["next"], "test-plan")
         self.cli("record", "approve", "--basis", "copied header", ok=False)
         self.approved()
         # Older v4 journals have a single review stamp and no attempt metadata.
         state_file = self.change / ".mspx-state.json"
         journal = json.loads(state_file.read_text(encoding="utf-8"))
         del journal["review_format"]
+        del journal["test-plan"]
+        (self.change / "test-plan.md").unlink()
         journal["review"] = {key: journal["review"][key] for key in ("at", "inputs", "verdict")}
         self.write(self.change / "verify-report.md", telemetry.report().replace("scope: spec", "scope: change")
                    + "\n- cascade_ready: yes\n")
@@ -690,7 +744,8 @@ class WorkflowTest(unittest.TestCase):
         flow.write_json(state_file, journal)
         self.assertEqual(self.cli("status")["status"], "Согласовано")
 
-        started = self.cli("begin", "review")
+        self.cli("begin", "review", ok=False)
+        started = self.start_review()
         self.assertEqual(started["status"], "Черновик")
         self.assertEqual(started["review"]["last_completed"], journal["review"])
         self.assertIsNone(started["approval_basis"])
@@ -701,7 +756,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(stale["review"]["attempt"]["state"], "stale")
         self.cli("record", "review", ok=False)
         self.write_route()
-        self.cli("begin", "review")
+        self.start_review()
         self.write_review()
         self.assertEqual(self.cli("record", "review")["next"], "approval")
         self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["review_history"], [journal["review"]])

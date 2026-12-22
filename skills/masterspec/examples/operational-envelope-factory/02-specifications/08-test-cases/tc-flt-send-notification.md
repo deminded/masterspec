@@ -7,7 +7,7 @@ criticality: medium
 coverage: dependent-pairs
 derived_from_scenario: -> scn-send-notification
 derived_from_apis: [-> api-notification-channel]
-updated: 2026-07-14
+updated: 2026-12-17
 ---
 # Каталог отказов: отправка уведомления
 
@@ -21,8 +21,8 @@ updated: 2026-07-14
 | fault-id | Точка инъекции (шаг → api) | Модус | Состояние прочих | Ожидаемый результат | Источник результата | Реализуемость | TC |
 |---|---|---|---|---|---|---|---|
 | FLT-000 | — | happy-path | healthy | Статусы «принято» и «доставлено» различимы | -> scn-send-notification | feasible | -> tc-int-send-notification |
-| FLT-001 | шаг 2 → -> api-notification-channel | unavailable | healthy | История показывает «ожидает повтора» и причину недоступности | -> fn-send-notification/OE-RESILIENCE | feasible | -> tc-int-send-notification |
-| FLT-002 | шаг 2 → -> api-notification-channel | tech-error | healthy | История показывает «ожидает повтора» и техническую причину | -> fn-send-notification/OE-EVIDENCE | feasible | -> tc-int-send-notification |
+| FLT-001 | шаг 2 → -> api-notification-channel | unavailable | healthy | История показывает «ожидает повтора» и причину недоступности | -> scn-send-notification | feasible | -> tc-int-channel-unavailable |
+| FLT-002 | шаг 2 → -> api-notification-channel | tech-error | healthy | История показывает «ожидает повтора» и техническую причину | -> scn-send-notification | feasible | -> tc-int-channel-error |
 
 ## Сводка генерации
 - Строк всего: 3

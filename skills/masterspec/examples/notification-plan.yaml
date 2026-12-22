@@ -1,0 +1,74 @@
+# Учебные решения для operational-envelope-factory. Реальные допуски не выдаются.
+version: 1
+factory: oe-example
+suites:
+  smoke: [tc-int-send-notification, tc-int-notification-contract]
+  regression:
+    - tc-acc-send-notification
+    - tc-int-channel-unavailable
+    - tc-int-channel-error
+    - tc-int-notification-contract
+    - tc-int-notification-load
+variants:
+  - case: tc-int-send-notification
+    stand: DEV
+    mode: automated
+    applicability: applicable
+    fidelity: stub
+    revision: 0d4fc1f80a34f7787656cf91504362716fa52ad85fc374f69ef3c97fa69b6936
+    confirmed_steps: [submit, status]
+    owner: notification-qa
+  - case: tc-int-channel-unavailable
+    stand: DEV
+    mode: automated
+    applicability: applicable
+    fidelity: stub
+    revision: 5ff1531406537c741273cc533bc84b03278399d0c9b7e88eaed1036d5ed45893
+    confirmed_steps: [isolate, submit, pending, diagnostic, release]
+    permit: true
+    owner: notification-qa
+  - case: tc-int-channel-unavailable
+    stand: АТ
+    mode: automated
+    applicability: applicable
+    fidelity: production-like
+    revision: 5ff1531406537c741273cc533bc84b03278399d0c9b7e88eaed1036d5ed45893
+    confirmed_steps: [isolate, submit, pending, diagnostic, release]
+    permit: true
+    owner: notification-qa
+    external_id: "EXAMPLE-108"
+  - case: tc-int-channel-unavailable
+    stand: ИФТ
+    mode: manual
+    applicability: applicable
+    fidelity: production-like
+    revision: 5ff1531406537c741273cc533bc84b03278399d0c9b7e88eaed1036d5ed45893
+    confirmed_steps: [isolate, submit, pending, diagnostic]
+    permit: false
+    reason: Требуется подтверждение восстановления выделенной группы
+    owner: channel-owner
+  - case: tc-int-channel-unavailable
+    stand: НТ
+    applicability: inapplicable
+    reason: В учебном профиле НТ нет изолированной группы
+    owner: performance-team
+  - case: tc-int-notification-load
+    stand: НТ
+    mode: assisted
+    applicability: applicable
+    fidelity: production-like
+    revision: e846200f844bc074f6e84f77621b045d88dd84234abb0b473c6f18ae644b6ae3
+    confirmed_steps: [backlog, peak, drain]
+    owner: performance-team
+  - case: tc-int-channel-error
+    stand: ИФТ
+    applicability: unassessed
+    owner: channel-owner
+  - case: tc-int-notification-contract
+    stand: DEV
+    mode: automated
+    applicability: applicable
+    fidelity: synthetic
+    revision: e2b524af24e175753c8686dbbaec1048d849e4d72a3a7d427f60fe231fb16e67
+    confirmed_steps: [accepted, receipt, delivered]
+    owner: notification-qa

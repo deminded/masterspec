@@ -45,6 +45,7 @@ allowed-tools:
 | Лаконичная строгая запись | `references/spec-writing.md` | При генерации, правке и вычитке артефакта |
 | Контракт живой эксплуатации (`OE`) | `references/operational-envelope.md` | При генерации/проверке `fn`, `tc`, `scn`, `lp`, `api`, `trace` |
 | Промышленный tc-стандарт | `references/test-case-standard.md` | При генерации/проверке `tc-acc`, `tc-int`, `tc-flt` |
+| Подборки, поверхности и миграция | `references/test-management.md` | Для каталога тестов, чтения плана и перехода с прежней формы |
 | Детерминированный OE pre-gate | `scripts/check-operational-envelope.py` | Перед LLM-осями `mspx:review layer=req|spec` |
 | Gate телеметрии verify-report | `scripts/check-verify-report.py` | После сборки каждого `verify-report.md` |
 | Граница change от mspx:propose | `scripts/check-change-scope.py` | Перед mspx:review и mspx:sync |
@@ -81,9 +82,10 @@ allowed-tools:
    каждая грань имеет `APPLICABLE` + основание + AC либо `N/A — предметная причина`; `OPEN`
    допускается только в draft и блокирует `spec_ready`. Applicable OE покрыты `tc-acc-`, а на
    нижних слоях — `scn-/lp-/api-/tc-int-/trace-` по `references/operational-envelope.md`.
-10. **Criticality и tc-стандарт** — у `fn-*` и каждого `tc-*` есть `criticality: high|medium|low`;
-   шаги tc соответствуют `references/test-case-standard.md`; отказные сценарии имеют проверку логов,
-   `OE-EVIDENCE` и (на spec) ссылку `tc-flt-*/FLT-*`.
+10. **Criticality и тест-кейсы** — у `fn-*` и каждого `tc-*` есть `criticality: high|medium|low`.
+   Следуй `references/test-case-standard.md`. Приёмка проверяет доступный участнику результат.
+   Кейс спецификации задаёт порядок работы с поверхностями. Отказ связывается с применимой
+   `OE-EVIDENCE` и строкой `tc-flt-*/FLT-*` в спецификации. Диагностика требует отдельной нормы.
 11. **Значимый выбор записан** — если был реальный выбор из ≥2 вариантов, есть decision record: `adr-` (сквозной, в `04-decisions/`) или `dr-` (локальный, рядом с артефактом на его слое). Выбор без записи = немое решение.
 12. **«Открытые вопросы»** там, где знание неполное.
 13. **Индекс обновлён** — `00-masterspec-index.md` приведён в соответствие ПОЛНОЙ перегенерацией по `references/index-canonical.md` (единственный способ; точечные правки строк §3–6 не применяются).
@@ -101,12 +103,14 @@ allowed-tools:
 | Подключить проект, создать change, посмотреть состояние | `/mspx-init`, `/mspx-new`, `/mspx-status` |
 | Продолжить на один шаг, подготовить предложение, пройти планирование до решения, пересмотреть материалы | `/mspx-continue`, `/mspx-propose`, `/mspx-ff`, `/mspx-update` |
 | Вычитать документы, оформить решение человека по слою | `/mspx-review`, `/mspx-accept` |
+| Спланировать проверки доработки перед вычиткой и согласованием | `/mspx-test-plan` |
 | Подготовить design и tasks, написать код, проверить реализацию | `/mspx-impl-plan`, `/mspx-apply`, `/mspx-verify` |
 | Открыть ветку релиза, подготовить ветку фичи и порядок публикации пакетов | `/mspx-release` |
 | Синхронизировать и сертифицировать пакет в релизной ветке, архивировать в следующей | `/mspx-sync`, `/mspx-archive` |
 | Импортировать native OpenSpec delta | `/mspx-import-from-openspec` |
 | Исследовать источники, породить слой, восстановить модель | `/mspx-explore`, `/mspx-derive`, `/mspx-recover` |
 | Преобразовать форму артефакта, собрать проекцию, пакет правил или автотесты | `/mspx-migrate`, `/mspx-expose`, `/mspx-pack`, `/mspx-testgen` |
+| Найти кейсы и пробелы, проверить применимость на стенде или подготовить перенос | `/mspx-cases`, `/mspx-migrate cases` |
 
 Оркестратор делегирует создание отдельного артефакта скиллу `mspx:gen`. Перестроение индекса — общая операция по `references/index-canonical.md`.
 

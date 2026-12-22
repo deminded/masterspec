@@ -14,19 +14,33 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from zipfile import ZipFile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_extension
+
 
 FN = "01-requirements/02-functions/fn-credits.md"
 TC = "01-requirements/08-test-cases/tc-acc-credits.md"
+OLD_DATE = "2020-01-01"
 OLD = "AC-01. Return the supplied balance."
 NEW = "AC-01. Return zero for a negative balance and preserve a non-negative balance."
-OLD_EXPECTED = "   **Ожидаемый результат:** Отображается баланс -2."
-NEW_EXPECTED = "   **Ожидаемый результат:** Отображается баланс 0."
+OLD_EXPECTED = "   **Ожидаемый результат:** Отображается баланс -2. -> fn-credits#AC-01"
+NEW_EXPECTED = "   **Ожидаемый результат:** Отображается баланс 0. -> fn-credits#AC-01"
+PLAN_CHECKS = {
+    "B1": ["A1, fn-credits#AC-01", "tc-acc-credits#zero", "Запросить баланс -2", "Отображён 0", "блокер"],
+    "R1": ["A2, fn-credits#AC-01", "tc-acc-credits#nonnegative", "Запросить балансы 0 и 2",
+           "Отображены соответственно 0 и 2", "блокер"],
+}
+PLAN_ROWS = "\n".join(f"| {name} | {basis} | {steps} | {action} | {expected} | {level.capitalize()} |"
+                      for name, (basis, steps, action, expected, level) in PLAN_CHECKS.items())
+PLAN_COVERAGE = "покрытие есть"
+COVERAGE_NOTE = "Качество проверок оценивает рецензент, выполнение не отслеживается."
 BASIS = "Smoke fixture owner approves this change and its declared AC-01."
 PY = sys.executable
 
@@ -107,6 +121,9 @@ finished_at: {utc(end)}
 The packaged change scope checker verified the declared target. The semantic
 review verdict is supplied by the scenario for testing the workflow.
 
+Тест-план — {PLAN_COVERAGE}.
+{COVERAGE_NOTE}
+
 ## Находки изменения
 | Элемент и находка | Происхождение | Серьёзность | До | После / основание |
 |---|---|---|---|---|
@@ -175,7 +192,8 @@ Credit balances shown to the caller must be non-negative.
 Display balance for negative credit inputs.
 
 ## 8. Критерии приёмки
-{NEW}
+- [ ] A1. Negative balances display as zero.
+- [ ] A2. Existing non-negative balances remain unchanged.
 """
 
 
@@ -186,23 +204,26 @@ def make_corpus(project, route, passport):
     write(root / "00-masterspec-index.md", f"# Billing\n\n[fn-credits]({FN})\n[tc-acc-credits]({TC})\n")
     passport_type = "passport-as" if route == "spec-only" else "automated-system"
     write(root / passport, f"---\ntype: {passport_type}\nslug: as-billing\n---\n# Billing\n")
-    write(root / FN, "---\ntype: function\nslug: fn-credits\n"
+    write(root / FN, f"---\nupdated: {OLD_DATE}\ntype: function\nslug: fn-credits\n"
           f"provenance:\n- docs:openspec/specs/{passport}#billing\n"
           "- docs:openspec/specs/00-masterspec-index.md#billing\ncriticality: low\n---\n"
           "- **Внешний инициатор/канал:** N/A — internal-only\nOE: N/A — internal-only\n"
           f"\n## Acceptance\n{OLD}\n")
-    write(root / TC, "---\ntype: test-acceptance\nslug: tc-acc-credits\ncriticality: low\n---\n"
+    write(root / TC, f"---\nupdated: {OLD_DATE}\ntype: test-acceptance\nslug: tc-acc-credits\ncriticality: low\n"
+          "factory: billing\nstatus: actual\n---\n"
           "# Отображение баланса\n\n## Проверяет\n- Функция: -> fn-credits\n- AC: AC-01\n"
+          "\n## Классификация\n- scope: function\n- objectives: [functional]\n- path: happy\n"
           "\n## Шаги выполнения\n"
           "1. **Действие:** Запросите баланс. <!-- step:zero -->\n"
           "   **Тестовые данные:** Баланс -2.\n"
           f"{OLD_EXPECTED}\n\n"
-          "2. **Действие:** Запросите баланс для каждого значения.\n"
+          "2. **Действие:** Запросите баланс для каждого значения. <!-- step:nonnegative -->\n"
           "   **Тестовые данные:** Баланс 0 и 2.\n"
-          "   **Ожидаемый результат:** Отображаются 0 и 2 соответственно.\n")
+          "   **Ожидаемый результат:** Отображаются 0 и 2 соответственно. -> fn-credits#AC-01\n")
     if route == "implementation":
         write(project / "credits.py", "def balance(value):\n    return value\n")
-        write(project / "test_credits.py", """import unittest
+        write(project / "test_credits.py", """import json
+import unittest
 from credits import balance
 
 
@@ -210,7 +231,9 @@ class Acceptance(unittest.TestCase):
     def test_ac01(self):
         for value, expected in [(-2, 0), (0, 0), (2, 2)]:
             with self.subTest(value=value):
-                self.assertEqual(balance(value), expected)
+                actual = balance(value)
+                print("test_ac01", json.dumps([value, actual]))
+                self.assertEqual(actual, expected)
 """)
     run(project, "git", "init", "-q")
     run(project, "git", "config", "core.autocrlf", "false")
@@ -224,6 +247,111 @@ def commit(project, message):
         ":(exclude)openspec/changes/**/.work/**")
     run(project, "git", "commit", "-qm", message)
     return run(project, "git", "rev-parse", "HEAD").stdout.strip()
+
+
+def fixture_plan(installed):
+    """Populate the shipped template, including its real header and divider."""
+    template = installed / "skills/test-plan/templates/test-plan.md"
+    text = template.read_text(encoding="utf-8-sig").partition("## Вопросы")[0]
+    for pattern, value in (
+        (r"^# .*", "# Баланс после корректировки"),
+        (r"^### <.+>$", "### Нижняя граница"),
+        (r"^(## Условия и данные\s*\n)<.+>$", r"\1Баланс клиента равен -2, 0 или 2."),
+        (r"^\|(?:[ \t]*<[^|>\n]+>[ \t]*\|){6}$", PLAN_ROWS),
+        (r"^(## Восстановление\s*\n)<.+>$", r"\1Чтение не изменяет баланс."),
+    ):
+        text, count = re.subn(pattern, value, text, flags=re.M)
+        expect(count == 1, f"Cannot fill {template.name}: expected one {pattern}")
+    return text
+
+
+def check_fixture_plan(scripts, path, *examples):
+    """Compare only checks registered by the installed parser, including every field."""
+    result = run(scripts, PY, "-B", "-c", """
+import json, sys
+from pathlib import Path
+from change_test_plan import parse
+def read(path):
+    checks = parse(Path(path).read_text(encoding="utf-8-sig"))
+    return {key: [", ".join(c.basis), ", ".join(c.steps) or "нет: " + c.reason, c.action, c.expected, c.level]
+            for key, c in checks.items()}
+print(json.dumps([read(path) for path in sys.argv[1:]]))
+""", path, *examples)
+    registered, *plans = json.loads(result.stdout)
+    if plans:
+        pagination, glossary = plans
+        expect(pagination.get("E2", [])[:2] == ["alg-pagination#rule-7", "tc-int-orders#reject, tc-int-orders#invalid-format"],
+               "Pagination example lost the links to its two steps")
+        expect(glossary.get("D1", [])[:2] == ["§8, 00-glossary", "нет: разовая сверка словаря"],
+               "Glossary example lost the reason for a missing case")
+    expect(registered.keys() == PLAN_CHECKS.keys(), f"Expected checks B1 and R1, got {list(registered)}")
+    for name, fields in PLAN_CHECKS.items():
+        expect(registered[name] == fields, f"{name}: registered check differs from smoke scenario: {registered[name]}")
+
+
+def check_publication(root, passport, updated=OLD_DATE):
+    """Compare every published target to independent, hand-written golden files."""
+    golden = Path(__file__).parent / "fixtures/credits-published"
+    expected_paths = {FN, TC, "00-masterspec-index.md", passport}
+    actual_paths = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    expect(actual_paths == expected_paths, f"Unexpected publication paths: {sorted(actual_paths ^ expected_paths)}")
+    for name in sorted(expected_paths):
+        expected = (golden / name).read_bytes().replace(b"\r\n", b"\n")
+        # The two fixture routes have different, predetermined passport paths.
+        if name == FN:
+            expected = expected.replace(b"{passport}", passport.encode())
+        if name in (FN, TC):
+            expected = expected.replace(b"---\n", f"---\nupdated: {updated}\n".encode(), 1)
+        actual = (root / name).read_bytes().replace(b"\r\n", b"\n")
+        expect(actual == expected, f"Unexpected published document: {name}")
+
+
+def check_published_example(project, change, scripts):
+    """Compare the published example with the reviewed checks before writing any PASS."""
+    root = project / "openspec/specs"
+    # Read the anchored steps with the packaged parser, not a local checkout.
+    result = run(scripts, PY, "-B", "-c", """
+import json, sys
+from pathlib import Path
+from norm_coverage import actions, clauses, step_fields
+fn, tc = map(Path, sys.argv[1:])
+steps = [(a.anchors, step_fields(a.block)) for a in actions(tc.read_text(encoding="utf-8-sig"))]
+print(json.dumps([clauses("fn-credits", fn.read_bytes(), reject_duplicates=True), steps]))
+""", root / FN, root / TC)
+    norms, steps = json.loads(result.stdout)
+    expect(norms.get("fn-credits#AC-01") == NEW.partition(". ")[2], "Published AC-01 differs from the plan")
+    check_fixture_plan(scripts, change / "test-plan.md")
+    for name, anchor, inputs, action in (
+        ("B1", "zero", [-2], "Запросите баланс."),
+        ("R1", "nonnegative", [0, 2], "Запросите баланс для каждого значения."),
+    ):
+        selected = [fields for anchors, fields in steps if anchors == [anchor]]
+        expect(len(selected) == 1, f"Expected exactly one published step #{anchor}")
+        verb, data, expected = selected[0]
+        expect(verb == action and data == "Баланс " + " и ".join(map(str, inputs)) + ".",
+               f"{name} #{anchor}: unexpected published action or data: {verb} {data}")
+        pattern = (r"Отображается баланс (-?\d+)" if len(inputs) == 1 else
+                   r"Отображаются (-?\d+) и (-?\d+) соответственно")
+        match = re.fullmatch(pattern + r"\. -> fn-credits#AC-01", expected)
+        expect(match and list(map(int, match.groups())) == [max(0, i) for i in inputs],
+               f"{name} #{anchor}: published outcome disagrees with AC-01: {expected}")
+
+
+def check_acceptance(result):
+    """Verify the actual implementation test ran all inputs on both revisions."""
+    output = result.stdout + result.stderr
+    expected = "FAILED (failures=1)" if result.returncode else "OK"
+    expect("test_ac01" in result.stderr and result.stderr.strip().endswith("\n" + expected)
+           and "skipped" not in result.stderr,
+           f"test_ac01 did not complete as expected: {output}")
+    pairs = [json.loads(line.removeprefix("test_ac01 ")) for line in result.stdout.splitlines()
+             if line.startswith("test_ac01 ")]
+    expect(len(pairs) == 3 and all(isinstance(p, list) and len(p) == 2 and all(type(n) is int for n in p)
+                                   for p in pairs) and sorted(v for v, _ in pairs) == [-2, 0, 2],
+           f"test_ac01 must execute exactly once for each of -2, 0 and 2: {output}")
+    observed = dict(pairs)
+    expect(observed[0] == 0 and observed[2] == 2 and (observed[-2] == 0) == (result.returncode == 0),
+           f"test_ac01 outcomes disagree with the expected transition: {output}")
 
 
 def implementation(project, change, action):
@@ -240,8 +368,7 @@ def implementation(project, change, action):
         checked_input = action("begin", "verify")["report_inputs"]["verify"]
         result = run(project, PY, "-B", "-m", "unittest", "-v", "test_credits", expected=rc)
         output = result.stdout + result.stderr
-        expect("test_ac01" in output and ("AssertionError" if rc else "OK") in output,
-               f"Unexpected unittest output: {output}")
+        check_acceptance(result)
         write(report, f'---\nchecked_input: "{checked_input}"\n---\n'
               f"# AC-01 implementation check\nVERDICT: {verdict.upper()}\n\n"
               f"EVIDENCE: test_ac01 checked negative, zero and positive inputs; observed exit {rc}.\n"
@@ -273,6 +400,9 @@ def publish(project, change, scripts, action, baseline, route):
     write(transaction, json.dumps(manifest, indent=2))
     replace(root / FN, OLD, NEW)
     replace(root / TC, OLD_EXPECTED, NEW_EXPECTED)
+    updated = started.date().isoformat()
+    for name in (FN, TC):
+        replace(root / name, f"updated: {OLD_DATE}", f"updated: {updated}")
     replace(index, f"[fn-credits]({FN})", f"[fn-credits]({FN}) — AC-01 lower bound")
     oe = run(project, PY, scripts / "check-operational-envelope.py", root, "--layer", "req")
     layout = run(project, PY, scripts / "check-layout.py", project, "--check")
@@ -295,6 +425,39 @@ def publish(project, change, scripts, action, baseline, route):
     action("status", next_step="inspect-sync")
     (root / FN).write_bytes(before)
     expect(NEW in (root / FN).read_text(encoding="utf-8"), "Canonical AC not published")
+    return updated
+
+
+def exercise_cases(installed, project):
+    """Run the shipped plan and migrate a copy of the frozen pre-4.2 import example."""
+    kernel = installed / "skills/masterspec"
+    examples = kernel / "examples"
+    scripts = kernel / "scripts"
+    source = installed / "skills/import-from-openspec/examples/code-factory/after"
+    shutil.copytree(source, project)
+    run(project, "git", "init", "-q")
+    run(project, "git", "config", "core.autocrlf", "false")
+    run(project, "git", "config", "user.name", "Smoke Fixture")
+    run(project, "git", "config", "user.email", "fixture@localhost")
+    commit(project, "Before test case migration")
+    catalog = [PY, scripts / "case_catalog.py"]
+    picks = json.loads(run(project, *catalog, examples / "operational-envelope-factory", "--strict",
+                           "--plan", examples / "notification-plan.yaml", "--tag", "ИФТ", "--tag", "ручной",
+                           "--tag", "регресс").stdout)
+    expect(picks["matched"] == 1 and picks["cases"][0]["variants"][0]["readiness"] == "blocked",
+           "A manual IFT variant needs an explicit permit and confirmed restore")
+    migrate = [PY, scripts / "release_flow.py", "--root", project, "migrate-cases",
+               "--decisions", examples / "pricing-case-decisions.yaml"]
+    plan = json.loads(run(project, *migrate).stdout)
+    expect(plan["changed"] == 2 and not any(item["issues"] for item in plan["files"]), str(plan))
+    payload = run(project, *migrate, "--format", "change").stdout
+    expect("## 4. MODIFIED" in payload and "add-section" in payload, "No native change draft")
+    expect(not run(project, "git", "status", "--porcelain").stdout, "Preview modified the source")
+    run(project, *migrate, "--apply", plan["fingerprint"])
+    inventory = json.loads(run(project, *catalog, project / "openspec/specs", "--strict").stdout)
+    expect(len(inventory["inventory"]["by_source"]) == 3 and inventory["active"] == 2, str(inventory))
+    repeated = json.loads(run(project, *migrate[:-2]).stdout)
+    expect(repeated["status"] == "unchanged" and not repeated["needs_review"], "Migration not idempotent")
 
 
 def exercise(installed, project, route, openspec):
@@ -344,7 +507,7 @@ def exercise(installed, project, route, openspec):
           "## Impact\nDisplay balance for negative credit inputs.\n")
     action("status", next_step="change")
     write(change / "change.md", change_doc(name))
-    route_input = action("status", next_step="review")["route_run"]["input"]
+    route_input = action("status", next_step="test-plan")["route_run"]["input"]
     write(change / "route-run-20261217T1020Z.md", f"""---
 type: route-run
 flow: change
@@ -356,14 +519,19 @@ route_input: "{route_input}"
 |---|---|---|---|---|
 | fn-credits | решение | 0 | — | 1 |
 | tc-acc-credits | исполнение | 0 | — | 1 |
-
-## Покрытие норм
-| Пункт | Шаг | Вход и ожидаемый результат или обоснование |
-|---|---|---|
-| fn-credits#AC-01 | tc-acc-credits#zero | Баланс -2 → отображается 0 |
 """)
     coverage = action("coverage")
     expect(coverage["clauses"] == ["fn-credits#AC-01"] and not coverage["errors"], str(coverage))
+    action("begin", "review", blocked=True)
+    action("gate", "plan", blocked=True)
+    write(change / "test-plan.md", fixture_plan(installed))
+    checked = action("coverage", "--test-plan")
+    expect(checked["coverage"] == PLAN_COVERAGE and checked["coverage_note"] == COVERAGE_NOTE,
+           f"Expected a coverage statement for the reviewed plan: {checked}")
+    registered = action("record", "test-plan", next_step="review")
+    expect(registered["route_run"]["input"] == route_input and
+           registered["test_plan"] == {"B1": "блокер", "R1": "блокер"},
+           "The change plan must not alter the route or need an environment")
     action("gate", "sync", blocked=True)
     checked_input = action("begin", "review")["report_inputs"]["review"]
     started = now()
@@ -386,7 +554,7 @@ route_input: "{route_input}"
         action("record", "design", next_step="tasks")
     task = ("Apply the AC-01 bound to credits.balance" if route == "implementation" else
             "Publish the AC-01 bound and check the normative function and index")
-    write(change / "tasks.md", f"## 1. Billing\n- [ ] 1.1 {task}\n")
+    write(change / "tasks.md", f"## 1. Billing\n- [ ] 1.1 {task} TP:B1 TP:R1\n")
     action("record", "tasks", next_step="feature-pr")
     action("gate", "sync", blocked=True)
     expect(OLD in (project / "openspec/specs" / FN).read_text(encoding="utf-8"),
@@ -401,7 +569,9 @@ route_input: "{route_input}"
     action("status", next_step="release-plan")
     release("plan", "--order", name)
     baseline = commit(project, "Record sync plan")
-    publish(project, change, scripts, action, baseline, route)
+    updated = publish(project, change, scripts, action, baseline, route)
+    check_published_example(project, change, scripts)
+    check_publication(project / "openspec/specs", passport, updated)
     if route == "implementation":
         implementation(project, change, action)
         commit(project, "Implement AC-01 and commit its passing acceptance evidence")
@@ -414,8 +584,10 @@ route_input: "{route_input}"
         action("record", "verify", "--verdict", "na", next_step="certify")
     action("gate", "certify")
     write(change / "certification-report.md",
-          "certification: full\nEVIDENCE: Completed release verification, OE and layout checks.\n")
-    action("record", "certify", "--verdict", "pass", next_step="release-complete")
+          "certification: full\nEVIDENCE: Completed release verification, OE and layout checks.\n"
+          f"Тест-план — {PLAN_COVERAGE}.\n{COVERAGE_NOTE}\n")
+    certified = action("record", "certify", "--verdict", "pass", next_step="release-complete")
+    expect(certified["coverage"] == PLAN_COVERAGE and certified["coverage_note"] == COVERAGE_NOTE, str(certified))
     replace(project / "openspec/specs" / passport, "slug: as-billing",
             f'slug: as-billing\nmeta_model_version: "3.0"\nupdated: {now().date().isoformat()}')
     action("status", next_step="release-complete")
@@ -427,6 +599,8 @@ route_input: "{route_input}"
     expect(moved["base_commit"] == previous_sha and len(moved["archived"]) == 1, str(moved))
     archive = Path(moved["archived"][0])
     expect(not change.exists() and (archive / "certification-report.md").is_file(), "Archive incomplete")
+    expect("tc-acc-credits#zero" in (archive / "test-plan.md").read_text(encoding="utf-8"),
+           "Archived change lost the reviewed test plan")
     archive_cmd = [PY, installed / "skills/archive/scripts/archive_change.py", "--project", project, name]
     repeat = json.loads(run(project, *archive_cmd).stdout)
     expect(repeat["result"] == "already-archived" and Path(repeat["archive"]) == archive, str(repeat))
@@ -435,6 +609,50 @@ route_input: "{route_input}"
     expect(run(project, "git", "rev-parse", "HEAD").stdout.strip() == previous_sha, "Previous release moved")
     expect((change / "certification-report.md").is_file(), "Previous release lost its active package")
     action("status", next_step="release-complete")
+
+
+def check_fingerprint(package):
+    """Compare the full package to the trusted build inputs before extracting any code."""
+    root = Path(__file__).resolve().parents[1]
+    _, paths = build_extension.inventory(root)
+    expected = {name: (mode, hashlib.sha256(data).hexdigest())
+                for name, data, mode in build_extension.payload(root, paths)}
+    actual = {}
+    for entry in package.infolist():
+        name = entry.filename
+        expect(name not in actual, f"Duplicate file in package fingerprint: {name}")
+        actual[name] = (entry.external_attr >> 16, hashlib.sha256(package.read(entry)).hexdigest())
+    changed = sorted(name for name in expected.keys() | actual.keys() if expected.get(name) != actual.get(name))
+    expect(not changed, f"Package fingerprint differs from this checkout: {', '.join(changed)}")
+    manifest = json.dumps(actual, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(manifest).hexdigest()
+
+
+def check_test_plan_artifacts(package):
+    """Check the release contract independently of the source inventory."""
+    files = {
+        "commands/mspx-test-plan.md": ("`mspx:test-plan`",),
+        "skills/test-plan/SKILL.md": ("templates/test-plan.md", "examples/pagination.md", "examples/spec-only.md"),
+        "skills/test-plan/templates/test-plan.md": ("## Условия и данные", "## Проверки", "Тест-кейс", "## Восстановление"),
+        "skills/test-plan/examples/pagination.md": ("## Проверки",),
+        "skills/test-plan/examples/spec-only.md": ("## Проверки",),
+        "skills/init/assets/masterspec-v4/templates/test-plan.md": ("/mspx-test-plan",),
+        "skills/init/assets/masterspec-v4/schema.yaml": ("id: test-plan", "test-plan.md"),
+    }
+    for path, markers in files.items():
+        expect(package.namelist().count(path) == 1, f"Missing or duplicate packaged file: {path}")
+        body = package.read(path).decode("utf-8-sig")
+        expect(all(marker in body for marker in markers), f"Incomplete packaged file: {path}")
+        if path == "skills/test-plan/SKILL.md":
+            expect(re.search(r"(?m)^name: test-plan\s*$", body), f"Invalid skill name in {path}")
+
+
+def check_installed_examples(installed, temp):
+    examples = installed / "skills/test-plan/examples"
+    filled = temp / "test-plan.md"
+    write(filled, fixture_plan(installed))
+    check_fixture_plan(installed / "skills/masterspec/scripts", filled,
+                       examples / "pagination.md", examples / "spec-only.md")
 
 
 def main():
@@ -448,10 +666,17 @@ def main():
         temp = Path(temp)
         installed = temp / "extension"
         with ZipFile(args.zip) as package:
+            check_test_plan_artifacts(package)
+            fingerprint = check_fingerprint(package)
+            print(f"PASS package fingerprint SHA256={fingerprint}", flush=True)
             package.extractall(installed)
+        check_installed_examples(installed, temp)
+        print("PASS installed test-plan template, multiple step addresses and reason for a missing case", flush=True)
+        exercise_cases(installed, temp / "migration")
+        print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):
             exercise(installed, temp / route, route, openspec)
-            print(f"PASS {route}: packaged init, feature planning, release merge, sync, verification, certification and successor rollover",
+            print(f"PASS {route}: packaged init, test-plan, review, feature planning, release merge, sync, verification, certification and successor rollover",
                   flush=True)
     print("Implementation acceptance test: FAIL before code change, PASS after; stale gates blocked.")
     print("Fixture inputs: agent-authored documents, semantic review verdict and owner's consent. "

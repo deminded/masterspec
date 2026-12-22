@@ -75,6 +75,35 @@ class InitProjectTests(ProjectCase):
         self.assertFalse((self.home / "config.yaml").exists())
         self.assertEqual(meta.read_bytes(), before[meta.relative_to(self.root)])
 
+    def test_upgrade_exact_v4_schema_preserves_customizations_and_existing_packages(self):
+        self.init()
+        folder = self.home / "schemas/masterspec-v4"
+        schema = folder / "schema.yaml"
+        template = folder / "templates/test-plan.md"
+        current = schema.read_text(encoding="utf-8")
+        previous_schema = Path(__file__).with_name("fixtures") / "masterspec-v4-before-test-plan.yaml"
+        previous = previous_schema.read_text(encoding="utf-8").replace("\n", "\r\n").encode()
+        template.unlink()
+        change = self.home / "changes/probe"
+        change.mkdir()
+        (change / ".openspec.yaml").write_bytes(b"schema: masterspec-v4\n")
+        (change / "change.md").write_bytes(b"Reviewed proposal")
+        schema.write_bytes(previous + b"# custom\n")
+        snapshot = self.tree()
+        self.assertEqual(self.init("--adopt-schema", code=2)["status"], "conflict")
+        self.assertEqual(self.tree(), snapshot)
+        schema.write_bytes(previous)
+        snapshot = self.tree()
+        dry = self.init("--dry-run")
+        self.assertEqual(dry["upgrade"], ["openspec/schemas/masterspec-v4/schema.yaml"])
+        self.assertEqual(self.tree(), snapshot)
+        self.assertEqual(self.init()["status"], "installed")
+        self.assertEqual(schema.read_bytes(), current.replace("\n", "\r\n").encode())
+        self.assertTrue(template.exists())
+        self.assertEqual((change / "change.md").read_bytes(), b"Reviewed proposal")
+        self.assertFalse((change / "test-plan.md").exists())
+        self.assertEqual(self.init()["status"], "unchanged")
+
     def test_existing_schema_without_default_and_repair_of_missing_template(self):
         self.home.mkdir()
         config = self.home / "config.yaml"
@@ -192,15 +221,29 @@ class OpenspecLayoutAcceptance(ProjectCase):
         status = native("status")
         self.assertEqual(status["schemaName"], "masterspec-v4")
         self.assertEqual({key: val["outputPath"] for key, val in status["artifactPaths"].items()}, {
-            "proposal": "proposal.md", "change": "change.md", "review": "verify-report.md",
+            "proposal": "proposal.md", "change": "change.md", "test-plan": "test-plan.md", "review": "verify-report.md",
             "design": "design.md", "tasks": "tasks.md"})
         states = {a["id"]: a["status"] for a in status["artifacts"]}
         self.assertEqual(states["proposal"], "ready")
         self.assertTrue(all(state == "blocked" for key, state in states.items() if key != "proposal"))
-        for path in ("proposal.md", "change.md", "verify-report.md"):
+        for path in ("proposal.md", "change.md"):
             (change / path).write_text("# Example", encoding="utf-8")
         states = {a["id"]: a["status"] for a in native("status")["artifacts"]}
-        self.assertEqual(states, {"proposal": "done", "change": "done", "review": "done",
+        self.assertEqual((states["test-plan"], states["review"]), ("ready", "blocked"))
+        instructions = native("instructions", "test-plan")
+        self.assertEqual(instructions["outputPath"], "test-plan.md")
+        self.assertIn("/mspx-test-plan", instructions["template"])
+        # A report copied from a pre-upgrade change must not unlock new plans.
+        (change / "verify-report.md").write_text("# Old review", encoding="utf-8")
+        states = {a["id"]: a["status"] for a in native("status")["artifacts"]}
+        self.assertEqual((states["design"], states["tasks"]), ("blocked", "blocked"))
+        (change / "verify-report.md").unlink()
+        (change / "test-plan.md").write_text("# Checks", encoding="utf-8")
+        states = {a["id"]: a["status"] for a in native("status")["artifacts"]}
+        self.assertEqual((states["review"], states["tasks"]), ("ready", "blocked"))
+        (change / "verify-report.md").write_text("# Review", encoding="utf-8")
+        states = {a["id"]: a["status"] for a in native("status")["artifacts"]}
+        self.assertEqual(states, {"proposal": "done", "change": "done", "test-plan": "done", "review": "done",
                                   "design": "ready", "tasks": "ready"})
         instructions = native("instructions", "design")
         self.assertEqual(instructions["outputPath"], "design.md")

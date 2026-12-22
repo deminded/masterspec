@@ -17,30 +17,7 @@ SCOPE = module_from_spec(_scope_spec)
 _scope_spec.loader.exec_module(SCOPE)
 require = SCOPE.require
 safe_path = SCOPE.safe_path
-
-
-def visible_lines(text: str) -> tuple[list[str], list[str]]:
-    """Keep line numbers/content while hiding headings inside examples/comments."""
-    original = text.splitlines()
-    cleaned = re.sub(r"<!--.*?-->", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
-    require("<!--" not in cleaned, "unterminated HTML comment")
-    visible = []
-    fence = None
-    for line in cleaned.splitlines():
-        marker = re.match(r"^\s{0,3}(`{3,}|~{3,})(.*)$", line)
-        if fence:
-            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
-                fence = None
-            visible.append("")
-        elif marker:
-            fence = marker[1]
-            visible.append("")
-        else:
-            visible.append(line)
-    require(fence is None, "unterminated code fence")
-    # A trailing all-comment line can disappear with splitlines().
-    visible.extend([""] * (len(original) - len(visible)))
-    return original, visible
+visible_lines = SCOPE.visible_lines
 
 
 def regular(path: Path) -> Path:
@@ -165,13 +142,19 @@ def spec_slice(factory: Path, *, review: bool = False, targets: tuple = (), targ
     return result
 
 
+def body_start(lines: list[str]) -> int:
+    if not lines or lines[0].lstrip("\ufeff") != "---":
+        return 0
+    end = next((i for i in range(1, len(lines)) if lines[i] == "---"), None)
+    require(end is not None, "unterminated target frontmatter")
+    return end + 1
+
+
 def visible_body_lines(text: str) -> list[str]:
     original, visible = visible_lines(text)
     # Frontmatter is metadata, never the body of a normal diff operation.
-    if original and original[0].lstrip("\ufeff") == "---":
-        end = next((i for i in range(1, len(original)) if original[i] == "---"), None)
-        require(end is not None, "unterminated target frontmatter")
-        visible[:end + 1] = [""] * (end + 1)
+    start = body_start(original)
+    visible[:start] = [""] * start
     return visible
 
 
@@ -185,10 +168,14 @@ def h2_title(line: str) -> str:
 
 def section_range(text: str, selector: str, *, glossary: bool = False) -> tuple[int, int, int]:
     """Return body line bounds and level, ignoring fenced examples and comments."""
-    visible = visible_body_lines(text)
     selector = selector.strip()
     if selector.startswith("`") and selector.endswith("`") and selector.count("`") == 2:
         selector = selector[1:-1]
+    if selector == "## Шаги выполнения" or selector.startswith(("## Шаг ", "## НФТ NFR-")):
+        from evidence_markdown import Document
+        start, end = Document(text).section_range(selector[3:])
+        return start, end, 2
+    visible = visible_body_lines(text)
     chain = [SCOPE.literal(part) for part in selector.split("→")]
     lower, upper, level = 0, len(visible), 0 if glossary else 1
     for heading in chain:
@@ -272,6 +259,10 @@ def apply_block(data: bytes, block: dict[str, str]) -> bytes:
         after_visible = after_visible[heading_index + 1:]
     require(not any(re.match(rf"^ {{0,3}}#{{1,{level}}}(?:[ \t]|$)", line) for line in after_visible),
             "payload escapes its selected section")
+    if level == 2 and block["section"].strip(" `").startswith(("## Шаг ", "## НФТ NFR-", "## Шаги выполнения")):
+        from evidence_markdown import Document
+        content = after[1:] if operation == "add-section" else after
+        require(not Document("\n".join(content)).sections, "payload escapes its selected section")
     if operation == "modify-bullet":
         before = block["before"].splitlines()
         require(bool(before), "modify-bullet requires nonempty BEFORE")

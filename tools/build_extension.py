@@ -69,6 +69,17 @@ def inventory(root):
     return manifest, sorted(paths, key=lambda p: p.relative_to(root).as_posix())
 
 
+def payload(root, paths):
+    """Describe the installed bytes and file modes independently of the ZIP compressor."""
+    for path in paths:
+        name = path.relative_to(root).as_posix()
+        data = path.read_bytes()
+        if not name.startswith(VERBATIM) and path.suffix.lower() in {".md", ".txt", ".sh", ".py", ".yaml", ".yml", ".json"}:
+            data = data.replace(b"\r\n", b"\n")
+        mode = 0o755 if path.suffix == ".sh" else 0o644
+        yield name, data, stat.S_IFREG | mode
+
+
 def build(root, output=None):
     manifest, paths = inventory(root)
     output = output or root / "dist" / f"{manifest['name']}-{manifest['version']}.zip"
@@ -77,15 +88,10 @@ def build(root, output=None):
         temp_path = Path(tmp.name)
     try:
         with zipfile.ZipFile(temp_path, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-            for path in paths:
-                name = path.relative_to(root).as_posix()
-                data = path.read_bytes()
-                if not name.startswith(VERBATIM) and path.suffix.lower() in {".md", ".txt", ".sh", ".py", ".yaml", ".yml", ".json"}:
-                    data = data.replace(b"\r\n", b"\n")
+            for name, data, mode in payload(root, paths):
                 info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
                 info.create_system = 3
-                mode = 0o755 if path.suffix == ".sh" else 0o644
-                info.external_attr = (stat.S_IFREG | mode) << 16
+                info.external_attr = mode << 16
                 bundle.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
         os.replace(temp_path, output)
     finally:
