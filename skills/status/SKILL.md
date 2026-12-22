@@ -10,6 +10,8 @@ argument-hint: "[<change>]"
 
 Запусти `python "<kernel>/scripts/workflow.py" --root "<project>" status <change>`. Покажи ветку и релиз, маршрут, фактические артефакты, поле `next`, актуальность проверок, `approval_basis`, счётчики задач и корни кода. Различай отсутствие проверки, FAIL и изменение её входов. При расхождении покажи конкретное основание и действие по таблице `mspx:continue`. Шаг `release-complete` оставляет пакет в `openspec/changes/<change>/` до открытия следующей ветки релиза.
 
+Начиная с `proposal.md` показывай `summary.state` и список недостающих или устаревших частей `summary.pending`. [Резюме](../masterspec/references/change-summary.md) растёт по мере подготовки пакета. Различай отсутствие (`missing`), черновик (`draft`), смену источников (`stale`) и ручную правку (`edited`). При `current` редакции совпадают, при `frozen` сохранена редакция на момент публикации. При `invalid` сообщи `summary.reason`. Готовность описания PR показывает `pr_ready`. При `next=feature-pr` и `pr_ready=false` предложи `/mspx-continue <имя>`.
+
 Для подготовленной заявки покажи `route_run.state` и `route_run.file`. При `missing` или `stale` перечисли причины из `route_run.errors` и вернись к расчёту каскада. `current` подтверждает только редакцию и состав. Для сверки связей плана используй `coverage <change> --test-plan`. Поясни предупреждения `warnings` о недоступных проверках в сабмодулях.
 
 Покажи `checks.test_plan`. Значения `missing` и `stale` до вычитки требуют `/mspx-test-plan <change>` после актуализации маршрута. При `pass` выведи ID и обязательность из `test_plan`. Отдельно покажи `test_plan_debt` с причинами отсутствия постоянных кейсов. Статус `legacy` сохраняет порядок 4.1.

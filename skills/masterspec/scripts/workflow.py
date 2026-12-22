@@ -28,6 +28,7 @@ if str(SCRIPTS) not in sys.path:
 from change_projection import SCOPE as scope, checked_review_plan, declared_review_sidecar
 from norm_coverage import NORM_PREFIXES, norm_content, step_dependencies
 from route_run import inspect_route
+import change_summary
 import change_test_plan
 import spec_compatibility as compatibility
 import test_links
@@ -524,7 +525,20 @@ class Workflow:
         self.dependency_blockers = []
         # A route precedes the test plan. Editing checks must never force a new
         # cascade, but review and approval bind both artifacts and their sources.
-        route_input = key(self.delta, self.review_dependencies())
+        review_sources = self.review_dependencies()
+        route_input = key(self.delta, review_sources)
+        # A new contract's companion is implicit in §2.2. Its destination must
+        # stay free, even though no existing owner can link to it yet.
+        self.summary_sidecars = {}
+        staged_paths = dict(staged)
+        for target in review_sources:
+            owner = Path(target)
+            if owner.suffix == ".md" and f"new/{owner.name}" in staged_paths:
+                sidecar = declared_review_sidecar(child(self.change, "new", owner.name).read_bytes())
+                if sidecar:
+                    path = owner.with_name(sidecar).as_posix()
+                    self.summary_sidecars[path] = self.master_files.get(path)
+        self.summary_base = key(route_input, self.master_files.get("00-glossary.md"), self.summary_sidecars)
         self.route_run, self.route_text = inspect_route(self.change, self.change_text, route_input)
         self.route_identity = (self.route_run["file"], self.route_run["sha256"])
         self.review_input = route_input
@@ -1222,6 +1236,93 @@ class Workflow:
             return "На согласовании"
         return "Черновик"
 
+    def summary_sources(self):
+        # A later stage must not make unrelated, already written sections stale.
+        base = self.summary_base
+        cases = key(base, self.review_input)
+        deployment = key(base, self.code_roots, self.design_hash, self.tasks_hash)
+        questions = key(cases, deployment, self.report_hash("review"), self.state.get("approve", {}).get("basis"))
+        return dict(intro=base, behavior=base, diagram=base, comparison=base, artifacts=base,
+                    cases=cases, deployment=deployment, questions=questions)
+
+    def summary_status(self):
+        try:
+            data = optional(child(self.change, "summary.md"))
+            receipt = self.state.get("summary", {})
+            ensure(isinstance(receipt, dict) and isinstance(receipt.get("sources", {}), dict),
+                   "Invalid summary receipt in .mspx-state.json")
+        except (Blocked, OSError) as exc:
+            return dict(state="invalid", reason=str(exc), token=None, pending=[])
+        content = digest(data)
+        sources = self.summary_sources()
+        saved = receipt.get("sources", {}) if data.strip() else {}
+        pending = [field for field in sources if saved.get(field) != sources[field]]
+        if not data.strip():
+            state = "missing"
+        elif receipt.get("sha256") != content:
+            state = "edited"
+        elif "sync" in self.state or "sync_ticket" in self.state:
+            state, pending = "frozen", []
+        elif any(field in saved for field in pending):
+            state = "stale"
+        elif pending or not self.has_change:
+            state = "draft"
+        else:
+            state = "current"
+        # The test-plan preflight deliberately omits design/tasks. Only a full
+        # snapshot can issue a token for edits to a document spanning all stages.
+        token = None if self.preparing_plan else key(sources, content, receipt)
+        return dict(state=state, pending=pending, sha256=content, token=token)
+
+    def patch_summary(self, token, patch, reconcile):
+        ensure(self.has_proposal or self.has_change, "Prepare proposal.md before starting summary.md")
+        ensure(self.branch["role"] in ("feature", "release") and
+               "sync" not in self.state and "sync_ticket" not in self.state,
+               "Update summary.md in the owning branch before sync")
+        status = self.summary_status()
+        ensure(status["token"] == token, "Summary or sources changed. Reread status and summary.md")
+        ensure(status["state"] != "edited" or reconcile,
+               "Reconcile manual changes in summary.md before patching with --reconcile")
+        path = child(self.change, "summary.md")
+        previous = optional(path)
+        ensure(digest(previous) == status["sha256"], "Summary changed during preparation")
+        text, fields = change_summary.render(patch, previous.decode("utf-8-sig").replace("\r\n", "\n"),
+                                             self.change, self.specs, self.change_text)
+        # Re-read the inputs after projecting the change. A patch only vouches for
+        # fields its author supplied, even if other sections also need updating.
+        self.inputs()
+        ensure(self.summary_status()["token"] == token, "Summary or sources changed during preparation")
+        content = text.encode("utf-8")
+        saved = self.state.get("summary", {}).get("sources", {})
+        sources = {k: v for k, v in saved.items() if k in fields}
+        current = self.summary_sources()
+        sources.update({k: current[k] for k in patch})
+        receipt = dict(sources=sources, sha256=digest(content))
+        if status["sha256"] != receipt["sha256"]:
+            out = tempfile.NamedTemporaryFile(dir=self.change, delete=False, prefix=".mspx-write-")
+            temp = Path(out.name)
+            try:
+                with out:
+                    out.write(content)
+                ensure(digest(optional(child(self.change, "summary.md"))) == status["sha256"],
+                       "Summary changed during preparation")
+                os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
+        if self.state.get("summary") != receipt:
+            self.state["summary"] = receipt
+            write_json(self.state_file, self.state)
+        return self.snapshot()
+
+    def summary_body(self, previous):
+        status = self.status()
+        ensure(status["next"] == "feature-pr", "Complete feature planning before preparing the PR")
+        summary = status["summary"]
+        data = optional(child(self.change, "summary.md"))
+        ensure(summary["state"] == "current" and summary["sha256"] == digest(data),
+               f"Refresh the pending sections of summary.md with /mspx-continue {self.name} before preparing the PR")
+        return dict(body=change_summary.pr_body(self.name, data.decode("utf-8"), previous))
+
     def snapshot(self):
         checks = self.checks()
         checks.update(sync="missing", verify="missing", certify="missing")
@@ -1343,10 +1444,12 @@ class Workflow:
         plan = self.state.get("test-plan", {}).get("checks", {})
         if self.published_checks is not None:
             plan = {k: v.level for k, v in self.published_checks.items()}
+        summary = self.summary_status()
         return dict(change=self.name, schema=self.schema, route=self.route, next=step, checks=checks,
+                    summary=summary, pr_ready=step == "feature-pr" and summary["state"] == "current",
                     route_run=route, test_bases=self.test_bases,
                     artifacts={"proposal": self.has_proposal, "change": self.has_change,
-                               "test_plan": bool(self.test_plan_text.strip())},
+                               "test_plan": bool(self.test_plan_text.strip()), "summary": summary["state"] not in ("missing", "invalid")},
                     test_plan=plan if checks["test_plan"] == "pass" else {},
                     test_plan_debt=self.plan_debt,
                     coverage=(COVERAGE if checks["test_plan"] == checks["review"] == "pass"
@@ -1649,13 +1752,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     verbs = parser.add_subparsers(dest="verb", required=True)
-    for verb in ("new", "status", "coverage", "begin", "gate", "record", "abort-sync", "code-roots"):
+    for verb in ("new", "status", "summary", "coverage", "begin", "gate", "record", "abort-sync", "code-roots"):
         p = verbs.add_parser(verb)
         p.add_argument("change")
         if verb == "new":
             p.add_argument("--route", choices=ROUTES, default="spec-only")
         if verb == "coverage":
             p.add_argument("--test-plan", action="store_true", help="also check the change plan against the projection")
+        if verb == "summary":
+            action = p.add_mutually_exclusive_group(required=True)
+            action.add_argument("--patch", metavar="TOKEN", help="update named Markdown fragments from UTF-8 JSON on stdin")
+            p.add_argument("--reconcile", action="store_true", help="manual summary edits have been checked")
+            action.add_argument("--pr-body", action="store_true", help="return the current summary as a PR block")
+            action.add_argument("--update-pr", action="store_true", help="update the PR description read from stdin")
         if verb in ("new", "code-roots"):
             p.add_argument("--code-root", action="append", required=(verb == "code-roots"))
         if verb == "begin":
@@ -1673,6 +1782,18 @@ def main(argv=None):
             result = flow.new(args.route, args.code_root)
         elif args.verb == "status":
             result = flow.status()
+        elif args.verb == "summary":
+            text = "" if args.pr_body else sys.stdin.buffer.read().decode("utf-8-sig")
+            if args.patch is None:
+                ensure(not args.reconcile, "Use --reconcile with --patch only")
+                result = flow.summary_body(text)
+            else:
+                ensure(flow.change.is_dir(), "Unknown change")
+                with exclusive(flow.change):
+                    flow.load()
+                    ensure(flow.schema == SCHEMA, "Unknown change or incompatible schema")
+                    flow.inputs()
+                    result = flow.patch_summary(args.patch, json.loads(text), args.reconcile)
         elif args.verb == "coverage":
             flow.load(preparing_plan=True)
             ensure(flow.schema == SCHEMA, "Unknown change or incompatible schema")

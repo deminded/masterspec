@@ -112,7 +112,7 @@ def target_path(value: str) -> PurePosixPath:
     require(path.as_posix() == "00-glossary.md" or
             (len(path.parts) > 1 and path.parts[0] in LAYERS),
             f"target outside spec-only scope: {value}")
-    require(not any(part.lower() in {"test-plan.md", "design.md", "tasks.md", "03-codemap"} for part in path.parts),
+    require(not any(part.lower() in {"test-plan.md", "design.md", "tasks.md", "summary.md", "03-codemap"} for part in path.parts),
             f"implementation target is forbidden: {value}")
     return path
 

@@ -1,0 +1,44 @@
+name: masterspec-v4
+version: 1
+description: Подготовка изменения MasterSpec 4.2 для метамодели 3.0.
+artifacts:
+  - id: proposal
+    description: Цель и границы изменения, затем проекция канонического change
+    generates: proposal.md
+    template: proposal.md
+    instruction: Вызови /mspx-continue для одного шага или /mspx-propose для подготовки предложения.
+    requires: []
+  - id: change
+    description: Каноническое изменение MasterSpec и его типизированные правки
+    generates: change.md
+    template: change.md
+    instruction: Вызови /mspx-continue для подготовки change.md и объявленных в нём файлов.
+    requires: [proposal]
+  - id: test-plan
+    description: Проверки этой доработки, исходные данные, ожидаемые результаты и восстановление
+    generates: test-plan.md
+    template: test-plan.md
+    instruction: Вызови /mspx-test-plan для подготовки и регистрации проверок без привязки к стенду.
+    requires: [change]
+  - id: review
+    description: Совместная вычитка изменения и его тест-плана
+    generates: verify-report.md
+    template: review.md
+    instruction: Вызови /mspx-review layer=change и сверь вердикт по текущей редакции через /mspx-status.
+    requires: [change, test-plan]
+  - id: design
+    description: Проектирование реализации согласованного изменения
+    generates: design.md
+    template: design.md
+    instruction: Вызови /mspx-continue. Design нужен для implementation. Для spec-only после согласования доступен облегчённый tasks.
+    requires: [test-plan, review]
+  - id: tasks
+    description: Задачи реализации изменения
+    generates: tasks.md
+    template: tasks.md
+    instruction: Вызови /mspx-continue для подготовки задач по согласованному change; для implementation сначала зарегистрируй design.
+    requires: [test-plan, review]
+apply:
+  requires: [tasks]
+  tracks: tasks.md
+  instruction: После PR и утверждения релизного плана выполни /mspx-sync для каждого пакета. Затем сверяй реализацию через /mspx-verify и сертифицируй её в той же ветке.

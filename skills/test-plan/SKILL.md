@@ -6,7 +6,7 @@ argument-hint: "<имя change>"
 
 # Проверки доработки
 
-Вызов `/mspx-test-plan <имя>`. Запиши только `openspec/changes/<имя>/test-plan.md` по [шаблону](templates/test-plan.md). См. [пример пагинации](examples/pagination.md) и [разовую сверку словаря](examples/spec-only.md). Ядро установлено в `../masterspec/`.
+Вызов `/mspx-test-plan <имя>`. Запиши `openspec/changes/<имя>/test-plan.md` по [шаблону](templates/test-plan.md). См. [пример пагинации](examples/pagination.md) и [разовую сверку словаря](examples/spec-only.md). Ядро установлено в `../masterspec/`.
 
 1. Выполни `python "<kernel>/scripts/workflow.py" --root "<project>" status <имя>`. Работай в ветке фичи или её релиза до начала sync. При `checks.test_plan=legacy` заверши пакет 4.1 по прежнему маршруту. Если план уже есть, сохрани ID неизменных строк. Для пояснений к согласованному плану оставь файл без изменений.
 2. Прочитай `proposal.md`, `change.md` (§2, §4–6, §8), объявленные `new/` и выбранный `route_run.file`. Запусти `python "<kernel>/scripts/workflow.py" --root "<project>" coverage <имя>`. Возьми ключи из `clauses` и проверь [исключения в маршруте](../masterspec/references/norm-coverage.md). Ошибки дельты и маршрута верни в `propose` или импорт.
@@ -31,4 +31,6 @@ argument-hint: "<имя change>"
 
 При успехе сообщи «покрытие есть». Качество проверок оценивает рецензент, выполнение не отслеживается.
 
-Зарегистрируй редакцию через `python "<kernel>/scripts/workflow.py" --root "<project>" record <имя> test-plan`. Покажи путь, ID и обязательность из `test_plan`, долг из `test_plan_debt`, вопросы и следующий шаг. Отдельный вызов заверши здесь. Вычитку запускает `/mspx-review <имя> layer=change`. Правка плана или нормы требует повторной вычитки и согласования.
+Зарегистрируй редакцию через `python "<kernel>/scripts/workflow.py" --root "<project>" record <имя> test-plan`. После успешной регистрации обнови [резюме пакета](../masterspec/references/change-summary.md) по свежему `summary.token`. В `cases` перечисли только добавленные и исправленные `tc-*` из §2.1–2.2 `change.md`. При отсутствии таких правок поставь «—». В `questions` уточни открытые вопросы о проверках, сохрани остальные оговорки. Остальные части резюме оставь без изменений.
+
+Покажи путь, ID и обязательность из `test_plan`, долг из `test_plan_debt`, вопросы и следующий шаг. Отдельный вызов заверши здесь. Вычитку запускает `/mspx-review <имя> layer=change`. Правка плана или нормы требует повторной вычитки и согласования.

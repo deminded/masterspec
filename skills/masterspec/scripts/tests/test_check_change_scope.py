@@ -272,7 +272,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_forbidden_targets_in_every_operation(self):
         forbidden = ["03-codemap/cmap-send.md", "src/send.py", "test-plan.md", "design.md", "tasks.md",
-                     "02-specifications/design.md", "00-masterspec-index.md"]
+                     "02-specifications/design.md", "summary.md", "01-requirements/summary.md", "00-masterspec-index.md"]
         for operation in ("modified", "added", "removed"):
             for path in forbidden:
                 with self.subTest(operation=operation, path=path):
