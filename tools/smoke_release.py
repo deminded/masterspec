@@ -73,10 +73,10 @@ def expect(condition, message):
         raise RuntimeError(message)
 
 
-def run(project, *args, expected=0):
+def run(project, *args, expected=0, stdin=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8",
                DO_NOT_TRACK="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    result = subprocess.run(list(args), cwd=project, env=env, capture_output=True,
+    result = subprocess.run(list(args), cwd=project, env=env, capture_output=True, input=stdin,
                             encoding="utf-8", timeout=90)
     if result.returncode != expected:
         raise RuntimeError(f"{args}: expected exit {expected}, got {result.returncode}\n"
@@ -263,6 +263,78 @@ def fixture_plan(installed):
         text, count = re.subn(pattern, value, text, flags=re.M)
         expect(count == 1, f"Cannot fill {template.name}: expected one {pattern}")
     return text
+
+
+def exercise_summary(change, action):
+    """Supply the editorial parts and check the installed engine's actual diff and PR text."""
+    draft = f"""# {change.name} — Нижняя граница баланса (summary)
+
+> Человекочитаемое резюме change-пакета **{change.name}**. Канон — **change.md**.
+
+**Суть в одной фразе.** Вместо отрицательного баланса клиент увидит ноль.
+
+## 1. Что меняется в поведении
+
+- **Баланс (billing).** Раньше клиент видел −2. Теперь при таком же запросе он увидит 0.
+
+## 2. Компонентная схема
+
+Синий прямоугольник — сервис с новой логикой, серый — клиент.
+
+```mermaid
+flowchart TD
+    app["billing"] -->|"Баланс"| user["Клиент"]
+    style app fill:#dbeafe,stroke:#2563eb,color:#172554
+    style user fill:#f3f4f6,stroke:#6b7280,color:#111827
+```
+
+## 3. AS IS — TO BE по компонентам
+
+| Компонент / контракт | AS IS | TO BE |
+|---|---|---|
+| **billing** | Возвращает исходный баланс | Ограничивает баланс снизу нулём |
+
+## 4. Добавленные или исправленные тест-кейсы
+
+### Параметры развертывания
+
+—
+
+### Тест-кейсы
+
+- **tc-acc-credits** — исправлено ожидание для отрицательного баланса.
+
+## 5. Затрагиваемые компоненты и существо изменений
+
+- **fn-credits** — нижняя граница в **AC-01**.
+- **tc-acc-credits** — пример для шага **zero**.
+
+## 6. Перечень изменённых артефактов и diff
+
+<!-- mspx-diff -->
+
+## 7. Оговорки к текущей редакции **change.md**
+
+—
+"""
+    summary = action("status", next_step="feature-pr")["summary"]
+    expect(summary["state"] == "missing", str(summary))
+    for text in (draft, draft.replace("при таком же запросе", "при исходном балансе −2")):
+        summary = action("summary", "--save", summary["token"], stdin=text, next_step="feature-pr")["summary"]
+        expect(summary["state"] == "current", str(summary))
+    saved = (change / "summary.md").read_text(encoding="utf-8")
+    expect("при исходном балансе −2" in saved and "<!-- mspx-diff -->" not in saved,
+           "Summary was not refreshed or still contains its draft placeholder")
+    lines = saved.splitlines()
+    for line in ("```diff", "-" + OLD, "+" + NEW, "-" + OLD_EXPECTED, "+" + NEW_EXPECTED):
+        expect(line in lines, f"Summary omitted the exact projected diff line: {line}")
+    body = action("summary", "--pr-body")["body"]
+    start = f"<!-- mspx-summary:{change.name}:start -->"
+    end = f"<!-- mspx-summary:{change.name}:end -->"
+    expect(body.count(start) == body.count(end) == body.count(saved) == 1
+           and body.index(start) < body.index(saved) < body.index(end),
+           "The PR body must include the saved summary exactly once between its markers")
+    return saved
 
 
 def check_fixture_plan(scripts, path, *examples):
@@ -481,9 +553,9 @@ def exercise(installed, project, route, openspec):
     name = "bound-credits"
     change = project / "openspec/changes" / name
 
-    def action(verb, *arguments, next_step=None, blocked=False):
+    def action(verb, *arguments, next_step=None, blocked=False, stdin=None):
         command = [PY, scripts / "workflow.py", "--root", project, verb, name, *arguments]
-        result = run(project, *command, expected=1 if blocked else 0)
+        result = run(project, *command, expected=1 if blocked else 0, stdin=stdin)
         response = json.loads(result.stderr if blocked else result.stdout)
         if blocked:
             expect("error" in response, str(response))
@@ -556,6 +628,7 @@ route_input: "{route_input}"
             "Publish the AC-01 bound and check the normative function and index")
     write(change / "tasks.md", f"## 1. Billing\n- [ ] 1.1 {task} TP:B1 TP:R1\n")
     action("record", "tasks", next_step="feature-pr")
+    summary = exercise_summary(change, action)
     action("gate", "sync", blocked=True)
     expect(OLD in (project / "openspec/specs" / FN).read_text(encoding="utf-8"),
            "Feature planning changed normative content")
@@ -601,6 +674,7 @@ route_input: "{route_input}"
     expect(not change.exists() and (archive / "certification-report.md").is_file(), "Archive incomplete")
     expect("tc-acc-credits#zero" in (archive / "test-plan.md").read_text(encoding="utf-8"),
            "Archived change lost the reviewed test plan")
+    expect((archive / "summary.md").read_text(encoding="utf-8") == summary, "Rollover changed the PR summary")
     archive_cmd = [PY, installed / "skills/archive/scripts/archive_change.py", "--project", project, name]
     repeat = json.loads(run(project, *archive_cmd).stdout)
     expect(repeat["result"] == "already-archived" and Path(repeat["archive"]) == archive, str(repeat))
@@ -628,9 +702,13 @@ def check_fingerprint(package):
     return hashlib.sha256(manifest).hexdigest()
 
 
-def check_test_plan_artifacts(package):
+def check_change_artifacts(package):
     """Check the release contract independently of the source inventory."""
     files = {
+        "commands/mspx-summary.md": ("`mspx:summary`",),
+        "skills/summary/SKILL.md": ("templates/summary.md",),
+        "skills/summary/templates/summary.md": ("## 1. Что меняется", "## 3. AS IS — TO BE",
+                                                "### Параметры развертывания", "### Тест-кейсы", "<!-- mspx-diff -->"),
         "commands/mspx-test-plan.md": ("`mspx:test-plan`",),
         "skills/test-plan/SKILL.md": ("templates/test-plan.md", "examples/pagination.md", "examples/spec-only.md"),
         "skills/test-plan/templates/test-plan.md": ("## Условия и данные", "## Проверки", "Тест-кейс", "## Восстановление"),
@@ -666,7 +744,7 @@ def main():
         temp = Path(temp)
         installed = temp / "extension"
         with ZipFile(args.zip) as package:
-            check_test_plan_artifacts(package)
+            check_change_artifacts(package)
             fingerprint = check_fingerprint(package)
             print(f"PASS package fingerprint SHA256={fingerprint}", flush=True)
             package.extractall(installed)
@@ -676,7 +754,7 @@ def main():
         print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):
             exercise(installed, temp / route, route, openspec)
-            print(f"PASS {route}: packaged init, test-plan, review, feature planning, release merge, sync, verification, certification and successor rollover",
+            print(f"PASS {route}: packaged init, test-plan, review, feature planning, PR summary, release merge, sync, verification, certification and successor rollover",
                   flush=True)
     print("Implementation acceptance test: FAIL before code change, PASS after; stale gates blocked.")
     print("Fixture inputs: agent-authored documents, semantic review verdict and owner's consent. "

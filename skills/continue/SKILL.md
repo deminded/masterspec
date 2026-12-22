@@ -16,7 +16,7 @@ argument-hint: "[<change>]"
 | review | Вызови `/mspx-review <change> layer=change`. При успешной регистрации движок переводит черновик на согласование. При FAIL покажи блокеры. |
 | approval | Покажи проверенную редакцию `change.md` вместе с открытыми вопросами. Для пакета 4.2 приложи `test-plan.md` и список `test_plan_debt`. Если остались `major`, укажи последствия каждого и дождись решения владельца по [порядку в playbook](../../PLAYBOOK.md#если-после-pass-остались-major). При явном согласовании редакции запиши решение через `python "<kernel>/scripts/workflow.py" --root "<project>" record <change> approve --basis "<решение и его источник>"`. |
 | design, tasks | Выполни указанный шаг `/mspx-impl-plan <change> step=design` или `step=tasks`. Для spec-only нужен план задач по спецификации. |
-| feature-pr | Пакет готов к PR из ветки фичи в её релизную ветку. Укажи обе ветки и подготовленные файлы. |
+| feature-pr | При `pr_ready=false` вызови `/mspx-summary <change>`. При `pr_ready=true` покажи `summary.md`, ветки и подготовленные файлы. Для описания PR возьми `body` по [инструкции](../summary/SKILL.md#передай-резюме-в-pr). |
 | release-plan, wait-sync | Покажи порядок из `/mspx-release status` или предложи `/mspx-release plan`. Назови пакет, который требуется опубликовать первым. |
 | sync | Назови `/mspx-sync <change>` для публикации выбранного пакета. |
 | wait-release-sync, commit-sync | Покажи оставшиеся пакеты или перечисли результаты публикации, которые требуется зафиксировать в Git. Сверка кода начинается после всех публикаций и коммитов. |

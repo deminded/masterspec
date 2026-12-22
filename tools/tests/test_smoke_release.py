@@ -21,6 +21,7 @@ KERNEL = "skills/masterspec/"
 
 def smoke_archive(path, *, missing=(), edits=None):
     files = {"commands/mspx-test-plan.md", "skills/test-plan/SKILL.md", "skills/test-plan/templates/test-plan.md",
+             "commands/mspx-summary.md", "skills/summary/SKILL.md", "skills/summary/templates/summary.md",
              "skills/test-plan/examples/pagination.md", "skills/test-plan/examples/spec-only.md",
              "skills/init/assets/masterspec-v4/templates/test-plan.md", "skills/init/assets/masterspec-v4/schema.yaml",
              KERNEL + "references/artifact-routing.md"}
@@ -252,6 +253,7 @@ class ReleaseSmokeTests(unittest.TestCase):
 
     def test_incomplete_archive_stops_before_running_fixture_projects(self):
         required = ("commands/mspx-test-plan.md", "skills/test-plan/SKILL.md",
+                    "commands/mspx-summary.md", "skills/summary/SKILL.md", "skills/summary/templates/summary.md",
                     "skills/test-plan/templates/test-plan.md", "skills/test-plan/examples/pagination.md",
                     "skills/test-plan/examples/spec-only.md", "skills/init/assets/masterspec-v4/templates/test-plan.md",
                     "skills/init/assets/masterspec-v4/schema.yaml")

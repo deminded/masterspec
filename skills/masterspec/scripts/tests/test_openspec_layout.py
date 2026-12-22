@@ -79,30 +79,36 @@ class InitProjectTests(ProjectCase):
         self.init()
         folder = self.home / "schemas/masterspec-v4"
         schema = folder / "schema.yaml"
-        template = folder / "templates/test-plan.md"
         current = schema.read_text(encoding="utf-8")
-        previous_schema = Path(__file__).with_name("fixtures") / "masterspec-v4-before-test-plan.yaml"
-        previous = previous_schema.read_text(encoding="utf-8").replace("\n", "\r\n").encode()
-        template.unlink()
         change = self.home / "changes/probe"
         change.mkdir()
         (change / ".openspec.yaml").write_bytes(b"schema: masterspec-v4\n")
         (change / "change.md").write_bytes(b"Reviewed proposal")
-        schema.write_bytes(previous + b"# custom\n")
-        snapshot = self.tree()
-        self.assertEqual(self.init("--adopt-schema", code=2)["status"], "conflict")
-        self.assertEqual(self.tree(), snapshot)
-        schema.write_bytes(previous)
-        snapshot = self.tree()
-        dry = self.init("--dry-run")
-        self.assertEqual(dry["upgrade"], ["openspec/schemas/masterspec-v4/schema.yaml"])
-        self.assertEqual(self.tree(), snapshot)
-        self.assertEqual(self.init()["status"], "installed")
-        self.assertEqual(schema.read_bytes(), current.replace("\n", "\r\n").encode())
-        self.assertTrue(template.exists())
-        self.assertEqual((change / "change.md").read_bytes(), b"Reviewed proposal")
-        self.assertFalse((change / "test-plan.md").exists())
-        self.assertEqual(self.init()["status"], "unchanged")
+        fixtures = Path(__file__).with_name("fixtures")
+        for version, missing in (("test-plan", ("test-plan", "summary")), ("summary", ("summary",))):
+            with self.subTest(before=version):
+                previous_schema = fixtures / f"masterspec-v4-before-{version}.yaml"
+                previous = previous_schema.read_text(encoding="utf-8").replace("\n", "\r\n").encode()
+                templates = [folder / f"templates/{name}.md" for name in missing]
+                for template in templates:
+                    template.unlink()
+                schema.write_bytes(previous + b"# custom\n")
+                snapshot = self.tree()
+                self.assertEqual(self.init("--adopt-schema", code=2)["status"], "conflict")
+                self.assertEqual(self.tree(), snapshot)
+                schema.write_bytes(previous)
+                snapshot = self.tree()
+                dry = self.init("--dry-run")
+                self.assertEqual(dry["upgrade"], ["openspec/schemas/masterspec-v4/schema.yaml"])
+                self.assertCountEqual(dry["add"], [t.relative_to(self.root).as_posix() for t in templates])
+                self.assertEqual(self.tree(), snapshot)
+                self.assertEqual(self.init()["status"], "installed")
+                self.assertEqual(schema.read_bytes(), current.replace("\n", "\r\n").encode())
+                self.assertTrue(all(t.is_file() for t in templates))
+                self.assertEqual((change / "change.md").read_bytes(), b"Reviewed proposal")
+                self.assertFalse((change / "test-plan.md").exists())
+                self.assertFalse((change / "summary.md").exists())
+                self.assertEqual(self.init()["status"], "unchanged")
 
     def test_existing_schema_without_default_and_repair_of_missing_template(self):
         self.home.mkdir()
@@ -222,7 +228,7 @@ class OpenspecLayoutAcceptance(ProjectCase):
         self.assertEqual(status["schemaName"], "masterspec-v4")
         self.assertEqual({key: val["outputPath"] for key, val in status["artifactPaths"].items()}, {
             "proposal": "proposal.md", "change": "change.md", "test-plan": "test-plan.md", "review": "verify-report.md",
-            "design": "design.md", "tasks": "tasks.md"})
+            "design": "design.md", "tasks": "tasks.md", "summary": "summary.md"})
         states = {a["id"]: a["status"] for a in status["artifacts"]}
         self.assertEqual(states["proposal"], "ready")
         self.assertTrue(all(state == "blocked" for key, state in states.items() if key != "proposal"))
@@ -244,11 +250,24 @@ class OpenspecLayoutAcceptance(ProjectCase):
         (change / "verify-report.md").write_text("# Review", encoding="utf-8")
         states = {a["id"]: a["status"] for a in native("status")["artifacts"]}
         self.assertEqual(states, {"proposal": "done", "change": "done", "test-plan": "done", "review": "done",
-                                  "design": "ready", "tasks": "ready"})
+                                  "design": "ready", "tasks": "ready", "summary": "blocked"})
         instructions = native("instructions", "design")
         self.assertEqual(instructions["outputPath"], "design.md")
         self.assertIn("/mspx-continue", instructions["template"])
         self.assertIn("Метамодель MasterSpec 3.0", instructions["context"])
+        # spec-only packages have no design. The summary is a leaf, not an apply gate.
+        (change / "tasks.md").write_text("- [ ] 1.1 Publish", encoding="utf-8")
+        status = native("status")
+        self.assertEqual(status["applyRequires"], ["tasks"])
+        self.assertEqual({a["id"]: a["status"] for a in status["artifacts"]}["summary"], "ready")
+        instructions = native("instructions", "summary")
+        self.assertEqual(instructions["outputPath"], "summary.md")
+        self.assertIn("/mspx-summary", instructions["template"])
+        self.assertEqual([d["id"] for d in instructions["dependencies"]], ["tasks"])
+        self.assertEqual(instructions["unlocks"], [])
+        (change / "summary.md").write_text("# Summary", encoding="utf-8")
+        self.assertEqual({a["id"]: a["status"] for a in native("status")["artifacts"]}["summary"], "done")
+
 
     def test_native_capabilities_and_archive_coexist(self):
         _native_spec(self.root)

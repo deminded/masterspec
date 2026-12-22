@@ -15,8 +15,11 @@ import yaml
 
 SCHEMA = "masterspec-v4"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
-# Shipped masterspec-v4 before the test-plan step, with LF line endings.
-PREVIOUS_SCHEMA = "d47feebf3d5c767f0bf6da41fd322f757da51d3df29b9ab7f7ee01870df40ac8"
+# Exact shipped masterspec-v4 revisions, with LF line endings.
+PREVIOUS_SCHEMAS = {
+    "d47feebf3d5c767f0bf6da41fd322f757da51d3df29b9ab7f7ee01870df40ac8",  # before test-plan
+    "a0daa7e7cc6d191c62e9008506624146d5517bc25932e743cb87e4615bc2fc8f",  # before summary
+}
 
 
 def checked(root: Path, path: Path) -> Path:
@@ -135,7 +138,7 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
             if local.splitlines() == content.splitlines():
                 continue
             if (dst == target / "schema.yaml" and
-                    hashlib.sha256(local.replace(b"\r\n", b"\n")).hexdigest() == PREVIOUS_SCHEMA):
+                    hashlib.sha256(local.replace(b"\r\n", b"\n")).hexdigest() in PREVIOUS_SCHEMAS):
                 newline = b"\r\n" if b"\r\n" in local else b"\n"
                 upgrades[dst] = (local, content.replace(b"\r\n", b"\n").replace(b"\n", newline))
             else:

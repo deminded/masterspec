@@ -38,6 +38,12 @@ artifacts:
     template: tasks.md
     instruction: Вызови /mspx-continue для подготовки задач по согласованному change; для implementation сначала зарегистрируй design.
     requires: [test-plan, review]
+  - id: summary
+    description: Резюме изменения для владельца, аналитика и разработчика
+    generates: summary.md
+    template: summary.md
+    instruction: Перед PR вызови /mspx-summary для подготовки или обновления резюме по текущей редакции пакета.
+    requires: [tasks]
 apply:
   requires: [tasks]
   tracks: tasks.md
