@@ -2,6 +2,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
+import json
 import unittest
 from unittest.mock import patch
 
@@ -11,13 +12,14 @@ fixtures = module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 flow = fixtures.flow
 summary = flow.change_summary
-EXAMPLE = summary.TEMPLATE.parents[1] / "examples/pagination.md"
+EXAMPLE = summary.TEMPLATE.parents[1] / "examples/summary/pagination.md"
 
 
 def draft():
-    # Keep the authored headings and replace only the teaching example's quotes.
-    source = EXAMPLE.read_text(encoding="utf-8")
-    return source[:source.index("\n", source.index("## 6."))] + "\n\n<!-- mspx-diff -->\n\n" + source[source.index("## 7."):]
+    # The reference example contributes only the authored parts. §6 belongs to the kernel.
+    parts = summary.fragments(EXAMPLE.read_text(encoding="utf-8"), summary.headings())
+    del parts["diff"]
+    return parts
 
 
 class SummaryTests(unittest.TestCase):
@@ -31,9 +33,59 @@ class SummaryTests(unittest.TestCase):
         with patch("sys.stdin", TextIOWrapper(BytesIO(text.encode()), encoding="utf-8")):
             return self.c.cli("summary", *args, ok=ok)
 
-    def save(self, text=None, token=None, ok=True):
+    def save(self, fields=None, token=None, ok=True, reconcile=False):
         token = token or self.c.cli("status")["summary"]["token"]
-        return self.run_summary("--save", token, text=draft() if text is None else text, ok=ok)
+        flags = ["--reconcile"] if reconcile else []
+        return self.run_summary("--patch", token, *flags, text=json.dumps(draft() if fields is None else fields), ok=ok)
+
+    def test_first_draft_only_needs_a_proposal(self):
+        c = self.c
+        c.cli("new")
+        c.write(c.change / "proposal.md", "# Why\nDeliver messages.")
+        state = self.save({"intro": "# Send", "behavior": "- Deliver messages."})
+        self.assertEqual(state["next"], "change")
+        self.assertEqual(state["summary"]["state"], "draft")
+        self.assertFalse(state["pr_ready"])
+        text = self.path.read_text(encoding="utf-8")
+        self.assertEqual(text, "# Send\n\n## 1. Что меняется в поведении\n\n- Deliver messages.\n")
+        self.save({"diagram": draft()["diagram"]}, ok=False)
+        self.run_summary("--pr-body", ok=False)
+        self.assertEqual(text, self.path.read_text(encoding="utf-8"))
+        self.save({"questions": "Есть ли срок?"})
+        self.assertIn("Есть ли срок?", self.path.read_text(encoding="utf-8"))
+        self.assertFalse((c.change / "change.md").exists())
+
+    def test_accumulation_and_selective_refresh_across_steps(self):
+        c = self.c
+        c.staged()
+        fields = draft()
+        initial = {k: v for k, v in fields.items() if k not in ("cases", "deployment")}
+        state = self.save(initial)
+        self.assertCountEqual(state["summary"]["pending"], ("cases", "deployment"))
+        partial = self.path.read_text(encoding="utf-8")
+        self.assertNotIn("## 4.", partial)
+        self.assertIn("-Pending\n+Sent", partial)
+        c.planned()
+        self.assertFalse(c.cli("status")["pr_ready"])
+        self.save({"cases": "—"})
+        self.run_summary("--pr-body", ok=False)
+        self.assertIn("### Тест-кейсы\n\n—", self.path.read_text(encoding="utf-8"))
+        state = self.save({"deployment": "—", "questions": "—"})
+        self.assertTrue(state["pr_ready"])
+        text = self.path.read_text(encoding="utf-8")
+        self.assertLess(text.index("### Параметры"), text.index("### Тест-кейсы"))
+        for k in ("intro", "behavior", "diagram", "comparison", "artifacts"):
+            self.assertIn(fields[k], text)
+        tasks = c.change / "tasks.md"
+        c.write(tasks, tasks.read_text(encoding="utf-8").replace("Delivery", "Publish"))
+        c.cli("record", "tasks")
+        status = c.cli("status")
+        self.assertCountEqual(status["summary"]["pending"], ("deployment", "questions"))
+        state = self.save({"questions": "—"})
+        self.assertEqual(state["summary"]["state"], "stale")
+        self.assertEqual(state["summary"]["pending"], ["deployment"])
+        self.assertFalse(state["pr_ready"])
+        self.assertTrue(self.save({"deployment": "Опубликовать."})["pr_ready"])
 
     def test_create_update_and_pr_are_separate_from_consent(self):
         c = self.c
@@ -49,7 +101,7 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(saved["approval_basis"], state["approval_basis"])
         before = self.path.read_text(encoding="utf-8")
         self.assertIn("-Pending\n+Sent", before)
-        self.assertNotIn(summary.DIFF, before)
+        self.assertNotIn("<!-- mspx-diff -->", before)
         self.assertEqual((c.specs / fixtures.TARGET).read_text(encoding="utf-8"), fixtures.ORIGINAL)
         journal = c.change / ".mspx-state.json"
         times = [p.stat().st_mtime_ns for p in (journal, self.path)]
@@ -57,7 +109,7 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual([p.stat().st_mtime_ns for p in (journal, self.path)], times)
         body = self.run_summary("--pr-body")["body"]
         self.assertIn(before, body)
-        updated = self.save(draft().replace("покупателю", "пользователю"))
+        updated = self.save({"intro": draft()["intro"].replace("покупателю", "пользователю")})
         self.assertEqual(updated["checks"], state["checks"])
         previous = "Авторский текст\n\n" + body + "\n\nЗависимости"
         result = self.run_summary("--update-pr", text=previous)["body"]
@@ -131,7 +183,9 @@ class SummaryTests(unittest.TestCase):
         self.run_summary("--pr-body", ok=False)
         self.save(token=token, ok=False)
         self.assertEqual(self.path.read_bytes(), edited)
-        self.assertTrue(self.save(draft() + "\nOwner note\n")["pr_ready"])
+        self.save({"cases": "—"}, ok=False)
+        self.assertTrue(self.save({"cases": "—"}, reconcile=True)["pr_ready"])
+        self.assertIn("Owner note", self.path.read_text(encoding="utf-8"))
 
     def test_refresh_replaces_the_diff_but_cannot_approve_a_new_change(self):
         c = self.c
@@ -158,14 +212,27 @@ class SummaryTests(unittest.TestCase):
         c.staged()
         self.save()
         previous = self.path.read_bytes()
-        for invalid in ("", summary.TEMPLATE.read_text(encoding="utf-8"),
-                        summary.TEMPLATE.read_text(encoding="utf-8").replace("<KEY>", "send"),
-                        draft().replace("## 3.", "## 5."), draft().replace(summary.DIFF, ""),
-                        draft().replace("```mermaid", "```text"), draft().replace("|---|---|---|", ""),
-                        draft().replace("### Тест-кейсы", ""), draft().replace(summary.DIFF, "```\n" + summary.DIFF + "\n```")):
-            with self.subTest(prefix=invalid[:25]):
+        for invalid in ("", {}, {"behavior": " "}, {"comparison": []}, {"intro": "# <KEY>"},
+                        {"diagram": "```text\nchart\n```"}, {"comparison": "Без таблицы"},
+                        {"questions": "<!-- mspx-summary:send:start -->"}, {"questions": "## 5. Заголовок"},
+                        {"diff": "Fake"}, {"behavior": "```"}):
+            with self.subTest(fields=invalid):
                 self.save(invalid, ok=False)
                 self.assertEqual(previous, self.path.read_bytes())
+
+    def test_manual_changes_cannot_erase_required_parts_on_an_unrelated_patch(self):
+        c = self.c
+        c.staged()
+        c.planned()
+        self.save()
+        old = self.path.read_text(encoding="utf-8")
+        for field in ("intro", "behavior", "artifacts"):
+            with self.subTest(field=field):
+                edited = old.replace(draft()[field], "")
+                self.path.write_text(edited, encoding="utf-8")
+                self.save({"questions": "—"}, reconcile=True, ok=False)
+                self.assertEqual(self.path.read_text(encoding="utf-8"), edited)
+                self.run_summary("--pr-body", ok=False)
 
     def test_summary_is_read_only_after_sync_and_not_a_release_gate(self):
         c = self.c

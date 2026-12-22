@@ -164,7 +164,7 @@ jsonschema и его зависимости. При сбое окружения 
    собрать wall-time, число agent-вызовов, доступные token/cost counters и axis-run по judge.
    Сформировать `verify-report.md` строго по `../masterspec/templates/tpl-verify-report.md`, затем
    прогнать `python "<kernel>/scripts/check-verify-report.py" "<verify-report.md>"`; для новой вычитки change добавь `--require-findings`. Неизвестный
-   счётчик = `N/A — причина`, а не пропуск. При layer=change записывай только отчёты и штатное состояние workflow. Любая запись last_verified в постоянную модель во время этого аудита меняет проверяемую базу.
+   счётчик = `N/A — причина`, а не пропуск. При layer=change записывай только отчёты и штатное состояние workflow. Открытые вопросы передай автору в отчёте. Не редактируй `summary.md` и не используй его как основание вердикта. Любая запись last_verified в постоянную модель во время этого аудита меняет проверяемую базу.
    `started_at`/`finished_at` содержат Z (новые отчёты) или явный UTC-offset.
    Date-only поля и age_days относятся к календарной дате `finished_at` в его зоне,
    а не к локальной дате машины, позже проверяющей сохранённый отчёт.

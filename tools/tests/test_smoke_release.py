@@ -17,11 +17,13 @@ smoke = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(smoke)
 
 KERNEL = "skills/masterspec/"
+SUMMARY_FILES = (KERNEL + "references/change-summary.md", KERNEL + "templates/tpl-summary.md",
+                 KERNEL + "examples/summary/pagination.md")
 
 
 def smoke_archive(path, *, missing=(), edits=None):
     files = {"commands/mspx-test-plan.md", "skills/test-plan/SKILL.md", "skills/test-plan/templates/test-plan.md",
-             "commands/mspx-summary.md", "skills/summary/SKILL.md", "skills/summary/templates/summary.md",
+             *SUMMARY_FILES,
              "skills/test-plan/examples/pagination.md", "skills/test-plan/examples/spec-only.md",
              "skills/init/assets/masterspec-v4/templates/test-plan.md", "skills/init/assets/masterspec-v4/schema.yaml",
              KERNEL + "references/artifact-routing.md"}
@@ -251,9 +253,18 @@ class ReleaseSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, reason):
                     smoke.check_installed_examples(Path(tmp) / "extension", Path(tmp))
 
+    def test_summary_is_not_an_independent_command_or_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "unexpected.zip"
+            for name in ("commands/mspx-summary.md", "skills/summary/SKILL.md"):
+                with self.subTest(name=name), ZipFile(path, "w") as archive:
+                    archive.writestr(name, "Obsolete file")
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected independent summary step: " + name):
+                        smoke.check_change_artifacts(archive)
+
     def test_incomplete_archive_stops_before_running_fixture_projects(self):
         required = ("commands/mspx-test-plan.md", "skills/test-plan/SKILL.md",
-                    "commands/mspx-summary.md", "skills/summary/SKILL.md", "skills/summary/templates/summary.md",
+                    *SUMMARY_FILES,
                     "skills/test-plan/templates/test-plan.md", "skills/test-plan/examples/pagination.md",
                     "skills/test-plan/examples/spec-only.md", "skills/init/assets/masterspec-v4/templates/test-plan.md",
                     "skills/init/assets/masterspec-v4/schema.yaml")

@@ -19,7 +19,9 @@ ASSETS = Path(__file__).resolve().parents[1] / "assets"
 PREVIOUS_SCHEMAS = {
     "d47feebf3d5c767f0bf6da41fd322f757da51d3df29b9ab7f7ee01870df40ac8",  # before test-plan
     "a0daa7e7cc6d191c62e9008506624146d5517bc25932e743cb87e4615bc2fc8f",  # before summary
+    "c9ab31c72ec1648fc0407068f4c57ad137c932ac22ccf132b39f9b2f21b790cd",  # standalone summary preview
 }
+PREVIEW_CONFIG = "43477a82520e4257b07695fdffc681d1095fe3cd137370a01e98c8b767bfad84"
 
 
 def checked(root: Path, path: Path) -> Path:
@@ -147,6 +149,11 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
     content, needs_consent = config_edit(previous) if previous is not None else (
         (ASSETS / "config.yaml").read_bytes(), False)
     schema_change = previous != content
+    # Only the unmodified preview context points to the retired standalone command.
+    if previous and hashlib.sha256(previous.replace(b"\r\n", b"\n")).hexdigest() == PREVIEW_CONFIG:
+        newline = b"\r\n" if b"\r\n" in previous else b"\n"
+        content = (ASSETS / "config.yaml").read_bytes().replace(b"\r\n", b"\n").replace(b"\n", newline)
+    config_change = previous != content
     unpinned = unpinned_changes(project, home / "changes")
     if needs_consent and not adopt_schema:
         conflicts.append("project already selects another schema; review diff and use --adopt-schema")
@@ -156,7 +163,7 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
     diff = list(difflib.unified_diff(
         (previous or b"").decode("utf-8").splitlines(), content.decode("utf-8").splitlines(),
         fromfile=cfg.name, tofile=cfg.name, n=0, lineterm=""
-    )) if schema_change else []
+    )) if config_change else []
 
     changed_dirs = [folder for folder in folders if not folder.is_dir()]
     result = {
@@ -170,7 +177,7 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
     if conflicts:
         result["status"] = "conflict"
         return result
-    if not additions and not upgrades and not schema_change and not changed_dirs:
+    if not additions and not upgrades and not config_change and not changed_dirs:
         return result
     if dry_run:
         result["status"] = "planned"
@@ -184,7 +191,7 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
         install_file(dst, data, None)
     for dst, (before, data) in upgrades.items():
         install_file(dst, data, before)
-    if schema_change:
+    if config_change:
         install_file(cfg, content, previous)
     result["status"] = "installed"
     return result

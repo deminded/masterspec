@@ -6,44 +6,38 @@ artifacts:
     description: Цель и границы изменения, затем проекция канонического change
     generates: proposal.md
     template: proposal.md
-    instruction: Вызови /mspx-continue для одного шага или /mspx-propose для подготовки предложения.
+    instruction: Вызови /mspx-continue для одного шага или /mspx-propose для подготовки предложения. Начни summary.md с проблемы, участников и ожидаемого эффекта.
     requires: []
   - id: change
     description: Каноническое изменение MasterSpec и его типизированные правки
     generates: change.md
     template: change.md
-    instruction: Вызови /mspx-continue для подготовки change.md и объявленных в нём файлов.
+    instruction: Вызови /mspx-continue для подготовки change.md и объявленных в нём файлов. Уточни поведение в summary.md, добавь схему, сравнение AS IS — TO BE и список артефактов. Ядро вставит точный diff.
     requires: [proposal]
   - id: test-plan
     description: Проверки этой доработки, исходные данные, ожидаемые результаты и восстановление
     generates: test-plan.md
     template: test-plan.md
-    instruction: Вызови /mspx-test-plan для подготовки и регистрации проверок без привязки к стенду.
+    instruction: Вызови /mspx-test-plan для подготовки и регистрации проверок без привязки к стенду. В summary.md перечисли добавленные и исправленные кейсы, отметь открытые вопросы.
     requires: [change]
   - id: review
     description: Совместная вычитка изменения и его тест-плана
     generates: verify-report.md
     template: review.md
-    instruction: Вызови /mspx-review layer=change и сверь вердикт по текущей редакции через /mspx-status.
+    instruction: Вызови /mspx-review layer=change и сверь вердикт по текущей редакции через /mspx-status. Рецензент пишет только отчёт. Открытые вопросы из него переносит в summary.md автор пакета.
     requires: [change, test-plan]
   - id: design
     description: Проектирование реализации согласованного изменения
     generates: design.md
     template: design.md
-    instruction: Вызови /mspx-continue. Design нужен для implementation. Для spec-only после согласования доступен облегчённый tasks.
+    instruction: Вызови /mspx-continue. Для implementation уточни параметры развёртывания в summary.md по design.md. Для spec-only после согласования переходи к задачам.
     requires: [test-plan, review]
   - id: tasks
     description: Задачи реализации изменения
     generates: tasks.md
     template: tasks.md
-    instruction: Вызови /mspx-continue для подготовки задач по согласованному change; для implementation сначала зарегистрируй design.
+    instruction: Вызови /mspx-continue для подготовки задач по согласованному change. Для implementation сначала зарегистрируй design. Перед PR сверь summary.md с планом публикации норм или развёртывания и уточни открытые вопросы.
     requires: [test-plan, review]
-  - id: summary
-    description: Резюме изменения для владельца, аналитика и разработчика
-    generates: summary.md
-    template: summary.md
-    instruction: Перед PR вызови /mspx-summary для подготовки или обновления резюме по текущей редакции пакета.
-    requires: [tasks]
 apply:
   requires: [tasks]
   tracks: tasks.md

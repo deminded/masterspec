@@ -265,76 +265,47 @@ def fixture_plan(installed):
     return text
 
 
-def exercise_summary(change, action):
-    """Supply the editorial parts and check the installed engine's actual diff and PR text."""
-    draft = f"""# {change.name} — Нижняя граница баланса (summary)
+def summary_fragments(name):
+    """Author only the fragments known once the change has been specified."""
+    return dict(
+        intro=f"""# {name} — Нижняя граница баланса (summary)
 
-> Человекочитаемое резюме change-пакета **{change.name}**. Канон — **change.md**.
+> Резюме пакета **{name}**. Канон — **change.md**.
 
-**Суть в одной фразе.** Вместо отрицательного баланса клиент увидит ноль.
-
-## 1. Что меняется в поведении
-
-- **Баланс (billing).** Раньше клиент видел −2. Теперь при таком же запросе он увидит 0.
-
-## 2. Компонентная схема
-
-Синий прямоугольник — сервис с новой логикой, серый — клиент.
+**Суть в одной фразе.** Вместо отрицательного баланса клиент увидит ноль.""",
+        behavior="- **Баланс (billing).** Раньше клиент видел −2. Теперь при исходном балансе −2 он увидит 0.",
+        diagram="""Синий прямоугольник — сервис с новой логикой, серый — клиент.
 
 ```mermaid
 flowchart TD
     app["billing"] -->|"Баланс"| user["Клиент"]
     style app fill:#dbeafe,stroke:#2563eb,color:#172554
     style user fill:#f3f4f6,stroke:#6b7280,color:#111827
-```
-
-## 3. AS IS — TO BE по компонентам
-
-| Компонент / контракт | AS IS | TO BE |
+```""",
+        comparison="""| Компонент / контракт | AS IS | TO BE |
 |---|---|---|
-| **billing** | Возвращает исходный баланс | Ограничивает баланс снизу нулём |
+| **billing** | Возвращает исходный баланс | Ограничивает баланс снизу нулём |""",
+        artifacts="- **fn-credits** — нижняя граница в **AC-01**.\n- **tc-acc-credits** — пример для шага **zero**.",
+        questions="Как проверить ноль и положительный баланс?",
+    )
 
-## 4. Добавленные или исправленные тест-кейсы
 
-### Параметры развертывания
-
-—
-
-### Тест-кейсы
-
-- **tc-acc-credits** — исправлено ожидание для отрицательного баланса.
-
-## 5. Затрагиваемые компоненты и существо изменений
-
-- **fn-credits** — нижняя граница в **AC-01**.
-- **tc-acc-credits** — пример для шага **zero**.
-
-## 6. Перечень изменённых артефактов и diff
-
-<!-- mspx-diff -->
-
-## 7. Оговорки к текущей редакции **change.md**
-
-—
-"""
-    summary = action("status", next_step="feature-pr")["summary"]
-    expect(summary["state"] == "missing", str(summary))
-    for text in (draft, draft.replace("при таком же запросе", "при исходном балансе −2")):
-        summary = action("summary", "--save", summary["token"], stdin=text, next_step="feature-pr")["summary"]
-        expect(summary["state"] == "current", str(summary))
-    saved = (change / "summary.md").read_text(encoding="utf-8")
-    expect("при исходном балансе −2" in saved and "<!-- mspx-diff -->" not in saved,
-           "Summary was not refreshed or still contains its draft placeholder")
+def check_summary_diff(saved):
     lines = saved.splitlines()
     for line in ("```diff", "-" + OLD, "+" + NEW, "-" + OLD_EXPECTED, "+" + NEW_EXPECTED):
         expect(line in lines, f"Summary omitted the exact projected diff line: {line}")
+
+
+def check_pr_summary(change, action, saved):
+    expect(re.findall(r"^## (\d+)\.", saved, re.M) == list("1234567"), "Expected seven summary sections")
+    expect(0 <= saved.find("### Параметры развертывания") < saved.find("### Тест-кейсы"),
+           "Expected deployment parameters before the changed cases")
     body = action("summary", "--pr-body")["body"]
     start = f"<!-- mspx-summary:{change.name}:start -->"
     end = f"<!-- mspx-summary:{change.name}:end -->"
     expect(body.count(start) == body.count(end) == body.count(saved) == 1
            and body.index(start) < body.index(saved) < body.index(end),
            "The PR body must include the saved summary exactly once between its markers")
-    return saved
 
 
 def check_fixture_plan(scripts, path, *examples):
@@ -566,6 +537,30 @@ def exercise(installed, project, route, openspec):
     def release(*args):
         return json.loads(run(project, PY, scripts / "release_flow.py", "--root", project, *args).stdout)
 
+    expected_fragments = {}
+
+    def update_summary(step, **fragments):
+        status = action("status", next_step=step)
+        updated = action("summary", "--patch", status["summary"]["token"], next_step=step,
+                         stdin=json.dumps(fragments, ensure_ascii=False))
+        saved = (change / "summary.md").read_text(encoding="utf-8")
+        for key, value in fragments.items():
+            old = expected_fragments.get(key)
+            if old and old != value:
+                expect(old not in saved, f"Summary retained an obsolete {key} at {step}")
+        expected_fragments.update(fragments)
+        for key, value in expected_fragments.items():
+            expect(value in saved, f"Summary lost {key} at {step}")
+        if step == "change":
+            expect(updated["summary"]["state"] == "draft" and "## 6." not in saved and "```diff" not in saved,
+                   "The proposal should start a draft without a diff")
+        else:
+            check_summary_diff(saved)
+        expect(updated["pr_ready"] == (step == "feature-pr"), str(updated))
+        if step == "feature-pr":
+            expect(updated["summary"]["state"] == "current", str(updated))
+        return saved
+
     preflight = release("preflight")
     expect(preflight["compatible"] and not preflight["issues"], str(preflight))
     expect(release("start", "one")["compatibility"] == preflight, "Start must report its preflight")
@@ -577,7 +572,9 @@ def exercise(installed, project, route, openspec):
     write(change / "proposal.md", "## Why\nBalances must be non-negative.\n\n"
           "## What Changes\nClamp negative credit balances to zero in AC-01.\n\n"
           "## Impact\nDisplay balance for negative credit inputs.\n")
-    action("status", next_step="change")
+    update_summary("change", intro=f"# {name} — Баланс клиента\n\n**Суть в одной фразе.** Клиенту нужен баланс не ниже нуля.",
+                   behavior="- **Баланс.** Клиент сможет увидеть ноль для счёта в минусе.")
+    action("summary", "--pr-body", blocked=True)
     write(change / "change.md", change_doc(name))
     route_input = action("status", next_step="test-plan")["route_run"]["input"]
     write(change / "route-run-20261217T1020Z.md", f"""---
@@ -594,6 +591,7 @@ route_input: "{route_input}"
 """)
     coverage = action("coverage")
     expect(coverage["clauses"] == ["fn-credits#AC-01"] and not coverage["errors"], str(coverage))
+    update_summary("test-plan", **summary_fragments(name))
     action("begin", "review", blocked=True)
     action("gate", "plan", blocked=True)
     write(change / "test-plan.md", fixture_plan(installed))
@@ -604,6 +602,8 @@ route_input: "{route_input}"
     expect(registered["route_run"]["input"] == route_input and
            registered["test_plan"] == {"B1": "блокер", "R1": "блокер"},
            "The change plan must not alter the route or need an environment")
+    update_summary("review", cases="- **tc-acc-credits** — исправлено ожидание для отрицательного баланса.",
+                   questions="Покрывают ли проверки **B1** и **R1** все условия **AC-01**?")
     action("gate", "sync", blocked=True)
     checked_input = action("begin", "review")["report_inputs"]["review"]
     started = now()
@@ -618,17 +618,23 @@ route_input: "{route_input}"
            "Review copies must show the updated result of the corresponding test step")
     write(change / "verify-report.md", review_report(started, now(), baseline, checked_input))
     action("record", "review", "--verdict", "pass", next_step="approval")
+    update_summary("approval", questions="Согласованы ли проверки **B1** и **R1**?")
     action("gate", "sync", blocked=True)
     action("record", "approve", "--basis", BASIS, next_step="tasks" if route == "spec-only" else "design")
+    update_summary("tasks" if route == "spec-only" else "design", questions="—")
     action("gate", "plan")
     if route == "implementation":
         write(change / "design.md", "Use a zero lower bound in credits.balance.\n")
         action("record", "design", next_step="tasks")
+        update_summary("tasks", deployment="- **Сервис.** Обновить **billing**.")
+        action("summary", "--pr-body", blocked=True)
     task = ("Apply the AC-01 bound to credits.balance" if route == "implementation" else
             "Publish the AC-01 bound and check the normative function and index")
     write(change / "tasks.md", f"## 1. Billing\n- [ ] 1.1 {task} TP:B1 TP:R1\n")
     action("record", "tasks", next_step="feature-pr")
-    summary = exercise_summary(change, action)
+    deployment = "- **Порядок наката.** Обновить **billing**, затем проверить **B1** и **R1**."
+    summary = update_summary("feature-pr", deployment=deployment if route == "implementation" else "—", questions="—")
+    check_pr_summary(change, action, summary)
     action("gate", "sync", blocked=True)
     expect(OLD in (project / "openspec/specs" / FN).read_text(encoding="utf-8"),
            "Feature planning changed normative content")
@@ -704,11 +710,13 @@ def check_fingerprint(package):
 
 def check_change_artifacts(package):
     """Check the release contract independently of the source inventory."""
+    for path in ("commands/mspx-summary.md", "skills/summary/SKILL.md"):
+        expect(path not in package.namelist(), f"Unexpected independent summary step: {path}")
     files = {
-        "commands/mspx-summary.md": ("`mspx:summary`",),
-        "skills/summary/SKILL.md": ("templates/summary.md",),
-        "skills/summary/templates/summary.md": ("## 1. Что меняется", "## 3. AS IS — TO BE",
-                                                "### Параметры развертывания", "### Тест-кейсы", "<!-- mspx-diff -->"),
+        "skills/masterspec/references/change-summary.md": ("summary.md", "--patch"),
+        "skills/masterspec/templates/tpl-summary.md": ("## 1. Что меняется", "## 3. AS IS — TO BE",
+                                                     "### Параметры развертывания", "### Тест-кейсы"),
+        "skills/masterspec/examples/summary/pagination.md": ("```mermaid", "```diff"),
         "commands/mspx-test-plan.md": ("`mspx:test-plan`",),
         "skills/test-plan/SKILL.md": ("templates/test-plan.md", "examples/pagination.md", "examples/spec-only.md"),
         "skills/test-plan/templates/test-plan.md": ("## Условия и данные", "## Проверки", "Тест-кейс", "## Восстановление"),
@@ -754,7 +762,7 @@ def main():
         print("PASS cases: plan filters, legacy preview, change export, direct migration and strict coverage", flush=True)
         for route in ("spec-only", "implementation"):
             exercise(installed, temp / route, route, openspec)
-            print(f"PASS {route}: packaged init, test-plan, review, feature planning, PR summary, release merge, sync, verification, certification and successor rollover",
+            print(f"PASS {route}: packaged init, test-plan, review, feature planning, incremental PR summary, release merge, sync, verification, certification and successor rollover",
                   flush=True)
     print("Implementation acceptance test: FAIL before code change, PASS after; stale gates blocked.")
     print("Fixture inputs: agent-authored documents, semantic review verdict and owner's consent. "

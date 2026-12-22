@@ -7,11 +7,13 @@ from pathlib import Path
 import re
 
 from change_projection import checked_review_plan, require
-from evidence_markdown import inline_text, parser
+from evidence_markdown import parser
 
 
-DIFF = "<!-- mspx-diff -->"
-TEMPLATE = Path(__file__).resolve().parents[2] / "summary/templates/summary.md"
+TEMPLATE = Path(__file__).resolve().parents[1] / "templates/tpl-summary.md"
+FIELDS = ("intro", "behavior", "diagram", "comparison", "deployment", "cases", "artifacts", "questions")
+# §4 is a container. Its two subsections arrive independently, often in reverse order.
+SECTIONS = ("behavior", "diagram", "comparison", "tests", "artifacts", "diff", "questions")
 
 
 def changes(before: dict[str, bytes], after: dict[str, bytes]) -> str:
@@ -37,35 +39,79 @@ def changes(before: dict[str, bytes], after: dict[str, bytes]) -> str:
     return "\n\n".join(sections) or "—"
 
 
-def headings(tokens):
-    """Only real top-level Markdown headings establish the seven sections."""
-    for i, t in enumerate(tokens):
-        if not t.level and t.type == "heading_open" and t.tag in ("h2", "h3"):
-            yield t.tag, inline_text(tokens[i + 1].content).strip(), t.map[0]
-
-
-def render(draft, change, specs, canonical):
+def headings():
     template = TEMPLATE.read_text(encoding="utf-8")
-    draft = draft.replace("\r\n", "\n").replace("\r", "\n")
-    placeholders = re.findall(r"<[^!<>\n][^<>\n]*>", template)
-    require(not any(field in draft for field in placeholders), "Fill in the summary template before saving")
-    tokens = parser().parse(draft)
-    titles = list(headings(tokens))
-    h2 = [(name, line) for tag, name, line in titles if tag == "h2"]
-    expected = [title for tag, title, _ in headings(parser().parse(template)) if tag == "h2"]
-    require([title for title, _ in h2] == expected, "Expected the seven summary.md sections in template order")
-    require(any(t.type == "fence" and not t.level and t.info.strip() == "mermaid" and t.content.strip()
-                and h2[1][1] < t.map[0] < h2[2][1] for t in tokens), "Expected a Mermaid diagram in §2")
-    require(any(t.type == "tbody_open" and h2[2][1] < t.map[0] < h2[3][1] for t in tokens),
-            "Expected an AS IS — TO BE table with data rows in §3")
-    subheads = [name for tag, name, pos in titles if tag == "h3" and h2[3][1] < pos < h2[4][1]]
-    require(subheads[:2] == ["Параметры развертывания", "Тест-кейсы"], "Expected deployment and test cases in §4")
-    lines = draft.split("\n")
-    require(lines.count(DIFF) == 1 and [s for s in lines[h2[5][1] + 1:h2[6][1]] if s.strip()] == [DIFF],
-            f"Place only {DIFF} on its own line in §6")
-    _, _, before, after = checked_review_plan(change, specs, expected_change=canonical)
-    lines[lines.index(DIFF)] = changes(before, after)
-    return "\n".join(lines).rstrip("\n") + "\n"
+    titles = dict(zip(SECTIONS, re.findall(r"^## .+$", template, re.M), strict=True))
+    titles.update(deployment="### Параметры развертывания", cases="### Тест-кейсы")
+    return titles
+
+
+def fragments(text, titles):
+    """Split only at template headings. Quoted and fenced headings are ordinary data."""
+    if not text.strip():
+        return {}
+    lines = text.split("\n")
+    keys = {title: key for key, title in titles.items()}
+    starts = [("intro", 0)]
+    for t in parser().parse(text):
+        if t.type != "heading_open" or t.level or t.tag not in ("h2", "h3"):
+            continue
+        key = keys.get(lines[t.map[0]])
+        if t.tag == "h3" and starts[-1][0] not in ("tests", "deployment", "cases"):
+            continue
+        require(key is not None, "Unexpected summary heading. Restore the template heading before updating.")
+        starts.append((key, t.map[0]))
+    result = {}
+    for i, (key, line) in enumerate(starts):
+        end = starts[i + 1][1] if i + 1 < len(starts) else len(lines)
+        require(key not in result, f"Duplicate summary section: {key}")
+        result[key] = "\n".join(lines[line + (key != "intro"):end]).strip("\n")
+    require(not result.pop("tests", "").strip(), "Place §4 content under deployment or cases")
+    return result
+
+
+def render(patch, previous, change, specs, canonical):
+    """Keep authored fragments in one Markdown file. Rebuild §6 from the actual delta."""
+    require(isinstance(patch, dict) and patch and patch.keys() <= set(FIELDS),
+            "Expected a JSON object with summary fields: " + ", ".join(FIELDS))
+    titles = headings()
+    parts = fragments(previous, titles)
+    placeholders = re.findall(r"<[^!<>\n][^<>\n]*>", TEMPLATE.read_text(encoding="utf-8"))
+    parts.update(patch)
+    for name, value in parts.items():
+        if name == "diff":
+            continue
+        require(isinstance(value, str) and value.strip(), f"Empty summary field: {name}")
+        require(not any(field in value for field in placeholders), "Fill in the summary template before saving")
+        parts[name] = value.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    require("intro" in parts and "behavior" in parts, "Start with intro and behavior from proposal.md")
+    require(any(t.type == "heading_open" and not t.level and t.tag == "h1"
+                for t in parser().parse(parts["intro"])), "Expected a title in the summary introduction")
+    if canonical.strip():
+        _, _, before, after = checked_review_plan(change, specs, expected_change=canonical)
+        parts["diff"] = changes(before, after)
+    else:
+        require(parts.keys() <= {"intro", "behavior", "questions"}, "Prepare change.md before other sections")
+    if "diagram" in parts:
+        require(any(t.type == "fence" and not t.level and t.info.strip() == "mermaid" and t.content.strip()
+                    for t in parser().parse(parts["diagram"])), "Expected a Mermaid diagram in §2")
+    if "comparison" in parts:
+        require(any(t.type == "tbody_open" for t in parser().parse(parts["comparison"])),
+                "Expected an AS IS — TO BE table with data rows in §3")
+    blocks = [parts["intro"]]
+    for key in SECTIONS:
+        if key == "tests":
+            if "deployment" in parts or "cases" in parts:
+                blocks.append(titles[key])
+            for field in ("deployment", "cases"):
+                if field in parts:
+                    blocks.extend([titles[field], parts[field]])
+        elif key in parts:
+            blocks.extend([titles[key], parts[key]])
+    text = "\n\n".join(blocks) + "\n"
+    require(f"<!-- mspx-summary:{change.name}:" not in text, "Reserved PR marker in summary.md")
+    require(fragments(text, titles) == parts, "A summary field hides or introduces a section heading")
+    return text, parts.keys() - {"diff"}
 
 
 def pr_body(name, text, previous=""):

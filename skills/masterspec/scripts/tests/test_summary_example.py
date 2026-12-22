@@ -10,9 +10,8 @@ from change_projection import diff_blocks
 from evidence_markdown import inline_text, parser
 sys.path.pop(0)
 
-SUMMARY = SCRIPTS.parents[1] / "summary"
-TEMPLATE = SUMMARY / "templates/summary.md"
-EXAMPLE = SUMMARY / "examples/pagination.md"
+TEMPLATE = SCRIPTS.parent / "templates/tpl-summary.md"
+EXAMPLE = SCRIPTS.parent / "examples/summary/pagination.md"
 SOURCE = EXAMPLE.with_name("pagination-change.md")
 
 
