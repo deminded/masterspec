@@ -134,10 +134,10 @@ def gist(intro):
 def pr_excerpt(text):
     titles = headings()
     parts = fragments(text, titles)
-    require(all(parts.get(k) for k in ("intro", "behavior", "comparison", "deployment", "cases")),
+    require(all(parts.get(k) for k in ("intro", "behavior", "comparison", "deployment", "cases", "questions")),
             "Missing summary content for the PR")
     parts["intro"] = gist(parts["intro"])
-    return assemble(parts, titles, ("behavior", "comparison", "tests"))
+    return assemble(parts, titles, ("behavior", "comparison", "tests", "questions"))
 
 
 def pr_body(name, text, previous=""):

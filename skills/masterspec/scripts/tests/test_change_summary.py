@@ -87,6 +87,35 @@ class SummaryTests(unittest.TestCase):
         self.assertFalse(state["pr_ready"])
         self.assertTrue(self.save({"deployment": "Опубликовать."})["pr_ready"])
 
+    def test_author_can_refresh_stale_parts_before_showing_the_approval_draft(self):
+        c = self.c
+        c.staged(outcome="5 секунд")
+        fields = draft()
+        del fields["deployment"]  # The owner sees the draft before implementation planning.
+        fields["behavior"] = "- Срок доставки — 5 секунд."
+        self.save(fields)
+        source = c.change / "change.md"
+        c.write(source, source.read_text(encoding="utf-8").replace("5 секунд", "8 секунд"))
+        c.write_route()
+        c.start_review()
+        c.write_review()
+        status = c.cli("record", "review")
+        self.assertEqual(status["next"], "approval")
+        self.assertEqual(status["summary"]["state"], "stale")
+        self.assertIn("behavior", status["summary"]["pending"])
+        self.assertIn("5 секунд", self.path.read_text(encoding="utf-8"))
+
+        # Follow the author step in mspx:continue. Do not register any consent yet.
+        fields.update(behavior="- Срок доставки — 8 секунд.", questions="—")
+        status = self.save({k: fields[k] for k in status["summary"]["pending"] if k in fields})
+        self.assertEqual(status["next"], "approval")
+        self.assertEqual(status["summary"]["state"], "draft")
+        self.assertEqual(status["summary"]["pending"], ["deployment"])
+        shown = self.path.read_text(encoding="utf-8")
+        self.assertNotIn("5 секунд", shown)
+        self.assertIn("Срок доставки — 8 секунд.", shown)
+        self.assertIn("+8 секунд", shown)
+
     def test_create_update_and_pr_are_separate_from_consent(self):
         c = self.c
         c.staged()
@@ -109,24 +138,26 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual([p.stat().st_mtime_ns for p in (journal, self.path)], times)
         body = self.run_summary("--pr-body")["body"]
         excerpt = (before[before.index("**Суть в одной фразе.**"):before.index("## 2.")]
-                   + before[before.index("## 3."):before.index("## 5.")].rstrip() + "\n")
+                   + before[before.index("## 3."):before.index("## 5.")] + before[before.index("## 7."):])
         self.assertEqual(body.split("\n", 2)[2].removesuffix("<!-- mspx-summary:send:end -->"), excerpt)
         self.assertEqual(self.path.read_text(encoding="utf-8"), before)
-        self.save({"questions": "Служебное уточнение", "artifacts": "Список изменился"})
+        self.save({"artifacts": "Список изменился"})
         self.assertEqual(self.run_summary("--pr-body")["body"], body)
-        updated = self.save({"intro": draft()["intro"].replace("покупателю", "пользователю")})
+        question = "Какой размер страницы выбрать для партнёров?"
+        updated = self.save({"questions": question})
         self.assertEqual(updated["checks"], state["checks"])
         previous = "Авторский текст\n\n" + body + "\n\nЗависимости"
         result = self.run_summary("--update-pr", text=previous)["body"]
         self.assertEqual(result, previous.replace(body, self.run_summary("--pr-body")["body"]))
-        self.assertIn(excerpt.replace("покупателю", "пользователю"), result)
+        self.assertIn(excerpt.replace(draft()["questions"], question), result)
+        self.assertNotIn(draft()["questions"], result)
         self.assertNotEqual(result, previous)
         self.assertEqual(self.run_summary("--update-pr", text=result)["body"], result)
         self.run_summary("--update-pr", text=result + body, ok=False)
         self.run_summary("--update-pr", text=body.split("<!-- mspx-summary:send:end")[0], ok=False)
         self.run_summary("--update-pr", text=previous.replace(excerpt, excerpt + "Ручной комментарий\n"), ok=False)
 
-    def test_pr_includes_only_the_authored_gist_and_sections_1_3_4(self):
+    def test_pr_includes_only_the_authored_gist_and_sections_1_3_4_7(self):
         full = EXAMPLE.read_text(encoding="utf-8")
         gist = "**Суть в одной фразе.** Первая строка\nи **вторая**."
         intro = ("# Заголовок\n\n> **Суть в одной фразе.** Ложная цитата.\n\n"
@@ -134,8 +165,10 @@ class SummaryTests(unittest.TestCase):
                  + gist + "\n\nДругой абзац.\n\n")
         source = intro + full[full.index("## 1."):]
         expected = (gist + "\n\n" + full[full.index("## 1."):full.index("## 2.")]
-                    + full[full.index("## 3."):full.index("## 5.")].rstrip() + "\n")
+                    + full[full.index("## 3."):full.index("## 5.")] + full[full.index("## 7."):])
         self.assertEqual(summary.pr_excerpt(source), expected)
+        with self.assertRaisesRegex(ValueError, "Missing summary content"):
+            summary.pr_excerpt(source[:source.index("## 7.")])
         for invalid in ("", "**Суть в одной фразе.**", gist + "\n\n" + gist):
             with self.subTest(gist=invalid), self.assertRaises(ValueError):
                 summary.pr_excerpt(source.replace(gist, invalid))

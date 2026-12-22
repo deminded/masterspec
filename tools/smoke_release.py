@@ -310,14 +310,15 @@ def check_pr_summary(change, action, saved):
     # This fixture has one introductory paragraph and no nested H2s in its diff.
     sections = re.split(r"(?m)(?=^## \d+\.)", saved)
     essence = "**Суть в одной фразе.** Вместо отрицательного баланса клиент увидит ноль."
-    excerpt = "\n\n".join([essence, *(sections[i].strip() for i in (1, 3, 4))]) + "\n"
+    excerpt = "\n\n".join([essence, *(sections[i].strip() for i in (1, 3, 4, 7))]) + "\n"
     body = action("summary", "--pr-body")["body"]
-    expect(body == marked(excerpt), "Expected only the essence and original §§1, 3 and 4 in the PR")
-    # Replace the previous extension's full-summary block in an existing description.
+    expect(body == marked(excerpt), "Expected only the essence and original §§1, 3, 4 and 7 in the PR")
+    # Upgrade both the full block and the earlier excerpt without §7.
     prefix, suffix = "Слова автора\n\n", "\n\nЗависимости релиза"
-    old = prefix + marked(saved) + suffix
-    updated = action("summary", "--update-pr", stdin=old)["body"]
-    expect(updated == prefix + body + suffix, "Updating the PR lost the surrounding text or retained old sections")
+    for prior in (saved, excerpt.partition("## 7.")[0].rstrip() + "\n"):
+        old = prefix + marked(prior) + suffix
+        updated = action("summary", "--update-pr", stdin=old)["body"]
+        expect(updated == prefix + body + suffix, "PR update must preserve author text and include §7")
     expect(action("summary", "--update-pr", stdin=updated)["body"] == updated, "Repeated PR update changed the text")
     expect((change / "summary.md").read_bytes() == saved.encode("utf-8"), "PR export modified the full summary")
 
