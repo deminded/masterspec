@@ -2,6 +2,8 @@
 
 MasterSpec связывает требования, спецификации, тесты и код с изменениями в релизе. Расширение добавляет 25 команд GigaCode и схему OpenSpec `masterspec-v4`. «Фабрика» в шаблонах — автоматизированная система, которую вы описываете. Версия её метамодели — **3.0**.
 
+С версии 4.2.1 `/mspx-status` показывает историю шагов в поле `trail`. После повторной вычитки видны обе попытки и их вердикты. Для старых пакетов доступны только сохранившиеся отметки и документы.
+
 В 4.2 команда `/mspx-cases` показывает, какие шаги проверяют каждый критерий, где нет приёмочного теста и какие поверхности нужны на стенде. Существующие фабрики можно переводить по одному кейсу. Начните с `/mspx-migrate cases` без записи. [Подборки, план и миграция](skills/masterspec/references/test-management.md) · [Стандарт кейса](skills/masterspec/references/test-case-standard.md) · [Проверка изменений и кода](skills/masterspec/references/change-coverage.md).
 
 В новом пакете `/mspx-test-plan <имя>` готовит `openspec/changes/<имя>/test-plan.md` до вычитки. В колонке «Основание» укажите изменённые нормы, критерии §8 и отказы. В «Тест-кейсе» перечислите шаги постоянных кейсов через запятую или укажите `нет: причина`. Такие строки останутся видны в `/mspx-status`.
@@ -30,7 +32,7 @@ MasterSpec связывает требования, спецификации, т
 
 Понадобятся корпоративный GigaCode CLI с менеджером расширений, Git, Bash (на Windows — Git Bash), Python 3.10+ с модулем `venv` и Node.js 20.19+. Ниже используется проверенная версия OpenSpec CLI 1.13.2. Совместимость с 2.x пока не подтверждена. [Установка GigaCode](https://gitverse.ru/docs/ai/ai-assistant-gigacode/getting-started-with-gigacode/quick-start/) · [OpenSpec 1.13.2](https://github.com/Fission-AI/OpenSpec/tree/v1.13.2).
 
-1. Возьмите исходники командой `git clone --branch main https://github.com/deminded/masterspec.git masterspec-extension` и перейдите в `masterspec-extension`. Также доступен [ZIP исходников этой ветки](https://github.com/deminded/masterspec/archive/refs/heads/main.zip). Если у вас уже есть собранный `mspx-4.2.0.zip`, распакуйте его в постоянный каталог. Корень расширения содержит `gigacode-extension.json`, `skills/` и `commands/`.
+1. Возьмите исходники командой `git clone --branch main https://github.com/deminded/masterspec.git masterspec-extension` и перейдите в `masterspec-extension`. Также доступен [ZIP исходников этой ветки](https://github.com/deminded/masterspec/archive/refs/heads/main.zip). Если у вас уже есть собранный `mspx-4.2.1.zip`, распакуйте его в постоянный каталог. Корень расширения содержит `gigacode-extension.json`, `skills/` и `commands/`.
 2. Создайте виртуальное окружение для проверок. Выполняйте команды из корня расширения. На Linux и macOS:
 
    ```sh
@@ -103,7 +105,7 @@ python -m pip install pytest
 python tools/build_extension.py
 python -m pytest -q skills/masterspec/scripts/tests tools/tests
 python tools/check_coverage_mutations.py
-python tools/smoke_release.py dist/mspx-4.2.0.zip
+python tools/smoke_release.py dist/mspx-4.2.1.zip
 ```
 
 [Сценарии оценки](skills/masterspec/references/skill-evaluation.md#сценарии-поведенческой-оценки)
@@ -113,4 +115,4 @@ python tools/smoke_release.py dist/mspx-4.2.0.zip
 Запускайте smoke из той же редакции исходников, из которой собран ZIP.
 До распаковки он сверяет весь состав поставки и содержимое файлов.
 
-Собранный файл — `dist/mspx-4.2.0.zip`. Для интеграционных тестов `openspec` должен быть в PATH. На Windows поставьте каталог `Git/bin` перед `Windows/System32` в PATH текущего терминала для проверок с Git Bash.
+Собранный файл — `dist/mspx-4.2.1.zip`. Для интеграционных тестов `openspec` должен быть в PATH. На Windows поставьте каталог `Git/bin` перед `Windows/System32` в PATH текущего терминала для проверок с Git Bash.

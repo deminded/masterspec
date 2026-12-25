@@ -12,6 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "workflow.py"
 
@@ -760,6 +761,136 @@ class WorkflowTest(unittest.TestCase):
         self.write_review()
         self.assertEqual(self.cli("record", "review")["next"], "approval")
         self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["review_history"], [journal["review"]])
+
+    def test_trail_ignores_blank_artifacts(self):
+        self.cli("new")
+        for name in ("proposal.md", "change.md"):
+            self.write(self.change / name, "  \n\t")
+        state = self.cli("status")
+        self.assertEqual(state["next"], "proposal")
+        self.assertEqual(state["trail"], [])
+        self.assertFalse((self.change / ".mspx-state.json").exists())
+
+    def test_trail_rejects_bad_events_and_contradictory_evidence(self):
+        self.staged()
+        self.start_review()
+        self.write_review("no")
+        self.cli("record", "review", "--verdict", "fail")
+        path = self.change / ".mspx-state.json"
+        journal = json.loads(path.read_bytes())
+        event = next(e for e in journal["trail"] if e["step"] == "review")
+        self.assertEqual(event["verdict"], "fail")
+        invalid = [None, {}, [None], [{k: v for k, v in event.items() if k != "verdict"}],
+                   [dict(event, step="proposal", source="artifact")],
+                   [dict(event, verdict="pass")],  # contradicts the actual review stamp
+                   [event, dict(event, verdict="pass")]]
+        for field, value in (("step", " "), ("step", []), ("source", "other"), ("source", "artifact"),
+                             ("at", "junk"), ("at", "2026-01-01T00:00:00+03:00"), ("verdict", "na"),
+                             ("at", "2026-01-01T00:00:00.0000001Z"), ("at", "2026-02-31T12:00:00Z")):
+            invalid.append([dict(event, **{field: value})])
+        for bad in invalid:
+            with self.subTest(trail=bad):
+                self.write(path, json.dumps(dict(journal, trail=bad)))
+                self.assertIn("Invalid workflow trail", self.cli("status", ok=False)["error"])
+
+    def test_trail_orders_instants_and_deduplicates_equivalent_utc_times(self):
+        self.cli("new")
+        first = dict(step="verify", source="record", at="2026-01-01T00:00:00Z", verdict="fail")
+        second = dict(first, at="2026-01-01T00:00:00.500Z", verdict="pass")
+        duplicate = dict(first, at="2026-01-01T00:00:00+00:00")
+        path = self.change / ".mspx-state.json"
+        self.write(path, json.dumps(dict(version=1, trail=[second, first, duplicate])))
+        before = path.read_bytes()
+        self.assertEqual([e["verdict"] for e in self.cli("status")["trail"]], ["fail", "pass"])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_trail_keeps_opposite_reviews_on_one_clock_tick(self):
+        class Frozen(flow.datetime):
+            @classmethod
+            def now(cls, tz):
+                return cls(2026, 1, 1, tzinfo=tz)
+
+        self.staged()
+        with patch.object(flow, "datetime", Frozen):
+            self.write_route()
+            self.start_review()
+            self.write_review()
+            self.cli("record", "review")
+            self.write_route()
+            self.start_review()
+            self.write_review("no")
+            self.cli("record", "review", "--verdict", "fail")
+        state = self.cli("status")
+        self.assertEqual(state["checks"]["review"], "fail")
+        reviews = [e for e in state["trail"] if e["step"] == "review"]
+        self.assertEqual([e["verdict"] for e in reviews], ["pass", "fail"])
+        self.assertNotEqual(reviews[0]["at"], reviews[1]["at"])
+        self.assertEqual(reviews[1]["at"], state["review"]["last_completed"]["at"])
+        with patch.object(flow, "datetime", Frozen):
+            self.write_route()
+            self.start_review()
+            self.write_review()
+            self.cli("record", "review")
+            self.cli("record", "approve", "--basis", "Owner confirmed delivery")
+        state = self.cli("status")
+        recorded = [e for e in state["trail"] if e["source"] == "record"]
+        self.assertEqual([(e["step"], e["verdict"]) for e in recorded[-2:]],
+                         [("review", "pass"), ("approve", "pass")])
+        self.assertEqual(len(recorded), len({e["at"] for e in recorded}))
+        journal = json.loads((self.change / ".mspx-state.json").read_bytes())
+        self.assertEqual(journal["trail"], state["trail"])
+
+    def test_trail_records_observed_artifacts_and_repeated_steps(self):
+        self.staged()
+        trail = self.cli("status")["trail"]
+        observed = {item["step"]: item for item in trail if item["source"] == "artifact"}
+        self.assertEqual(set(observed), {"proposal", "change"})
+        self.assertTrue(observed["proposal"]["at"] and observed["change"]["at"])
+        self.assertFalse([item for item in trail if item["source"] == "record"])
+        self.write(self.change / "test-plan.md", plan_for("fn-send"))
+        self.assertEqual(self.cli("record", "test-plan")["checks"]["test_plan"], "pass")
+        self.write(self.change / "test-plan.md", plan_for("fn-send") + "\n")
+        self.cli("record", "test-plan")
+        steps = [item for item in self.cli("status")["trail"] if item["step"] == "test-plan"]
+        self.assertEqual([item["source"] for item in steps], ["record", "record"])
+        self.assertEqual(len({item["at"] for item in steps}), 2)
+        journal = json.loads((self.change / ".mspx-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(journal["trail"], self.cli("status")["trail"])
+        self.assertEqual(sum(1 for item in journal["trail"] if item["step"] == "proposal"), 1)
+
+    def test_trail_keeps_every_review_attempt(self):
+        self.staged()
+        self.start_review()
+        self.write_review("no")
+        self.assertEqual(self.cli("record", "review", "--verdict", "fail")["status"], "Заблокировано")
+        self.write_route()
+        self.start_review()
+        self.write_review("yes")
+        self.assertEqual(self.cli("record", "review")["next"], "approval")
+        reviews = [item for item in self.cli("status")["trail"] if item["step"] == "review"]
+        self.assertEqual([item["verdict"] for item in reviews], ["fail", "pass"])
+        self.assertEqual(len({item["at"] for item in reviews}), 2)
+        journal = json.loads((self.change / ".mspx-state.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["verdict"] for item in journal["trail"] if item["step"] == "review"],
+                         ["fail", "pass"])
+
+    def test_trail_reads_legacy_journal_and_rejects_invalid_trail(self):
+        self.staged()
+        self.planned()
+        state_file = self.change / ".mspx-state.json"
+        journal = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertIn("trail", journal)
+        del journal["trail"]
+        state_file.write_text(json.dumps(journal), encoding="utf-8")
+        before = state_file.read_bytes()
+        trail = self.cli("status")["trail"]
+        self.assertEqual(state_file.read_bytes(), before)
+        steps = [item["step"] for item in trail]
+        for step in ("proposal", "change", "test-plan", "review", "approve", "tasks"):
+            self.assertIn(step, steps)
+        journal["trail"] = [{"step": "review"}]
+        state_file.write_text(json.dumps(journal), encoding="utf-8")
+        self.assertIn("Invalid workflow trail", self.cli("status", ok=False)["error"])
 
     def test_redirected_change_is_rejected(self):
         target = self.root.parent / "other"

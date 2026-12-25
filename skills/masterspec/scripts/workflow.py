@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 from importlib.util import module_from_spec, spec_from_file_location
 import json
@@ -20,6 +20,12 @@ import yaml
 
 
 ROUTES = ("spec-only", "implementation")
+TRAIL_VERDICTS = {
+    "test-plan": ("pass",), "review": ("pass", "fail"), "approve": ("pass",),
+    "design": ("pass",), "tasks": ("pass",), "sync": ("pass",),
+    "verify": ("pass", "fail", "na"), "certify": ("pass", "partial"),
+}
+TRAIL_ERROR = "Invalid workflow trail"
 REPORT = {"test-plan": "test-plan.md", "review": "verify-report.md", "verify": "implementation-verification.md",
           "sync": "apply-report.md", "certify": "certification-report.md", "design": "design.md", "tasks": "tasks.md"}
 SCRIPTS = Path(__file__).resolve().parent
@@ -55,6 +61,18 @@ class Blocked(ValueError):
 def ensure(value, message):
     if not value:
         raise Blocked(message)
+
+
+def trail_time(at):
+    # Accept the kernel's UTC precision without silently truncating distinct events.
+    ensure(isinstance(at, str), TRAIL_ERROR)
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(?:Z|\+00:00)", at)
+    ensure(match, TRAIL_ERROR)
+    try:
+        fraction = (match[2] or "").ljust(6, "0")
+        return datetime.fromisoformat(f"{match[1]}.{fraction}+00:00")
+    except ValueError:
+        raise Blocked(TRAIL_ERROR) from None
 
 
 def digest(data):
@@ -458,6 +476,7 @@ class Workflow:
             # drafts on the same route as an existing format-3 review.
             version = meta.get("mspx_review_format", 3 if meta.get("mspx_test_bases") else PLAN_FORMAT)
             self.state = {"version": 1, "review_format": version}
+        self.saved_trail = self.state.get("trail")
         if meta.get("mspx_release"):
             self.branch = release.context(self.root, self.name, meta, inspect_plan=not preparing_plan)
         else:
@@ -506,6 +525,8 @@ class Workflow:
                            canonical, count=1, flags=re.S)
         proposal = optional(child(self.change, "proposal.md"))
         self.has_proposal = bool(proposal.strip())
+        # Preserve evidence before a transition replaces or clears old stamps.
+        self.state["trail"] = self.trail()
         staged = [(p.relative_to(self.change).as_posix(), file_hash(p))
                   for p in files(child(self.change, "new"))]
         evidence = [(p, digest(v)) for p in ("import-map.json", "source-inventory.json", "import-review.md")
@@ -685,9 +706,55 @@ class Workflow:
                 temp.unlink(missing_ok=True)
         self.lifecycle = status
 
+    def trail(self):
+        """Project the journal and surviving legacy evidence without writing on status."""
+        entries = {}
+        observed = set()
+
+        def add(item):
+            ensure(isinstance(item, dict), TRAIL_ERROR)
+            step, source = item.get("step"), item.get("source")
+            moment = trail_time(item.get("at"))
+            ensure(isinstance(step, str) and source in ("record", "artifact"), TRAIL_ERROR)
+            token = (step, moment, source)
+            entry = dict(step=step, at=moment.isoformat(), source=source)
+            if source == "record":
+                ensure(item.get("verdict") in TRAIL_VERDICTS.get(step, ()), TRAIL_ERROR)
+                entry["verdict"] = item["verdict"]
+            else:
+                ensure(step in ("proposal", "change") and "verdict" not in item, TRAIL_ERROR)
+                ensure(step not in observed or token in entries, TRAIL_ERROR)
+                observed.add(step)
+            # Never let a cached verdict hide a conflicting stamp or review.
+            ensure(token not in entries or entries[token] == entry, TRAIL_ERROR)
+            entries[token] = entry
+
+        stored = self.state.get("trail", [])
+        ensure(isinstance(stored, list), TRAIL_ERROR)
+        for item in stored:
+            add(item)
+        stamps = [("review", item) for item in self.state.get("review_history") or []]
+        stamps.extend((step, self.state.get(step)) for step in TRAIL_VERDICTS)
+        for step, item in stamps:
+            if isinstance(item, dict) and item.get("at"):
+                add(dict(step=step, at=item["at"], source="record", verdict=item.get("verdict")))
+        for step, present in (("proposal", self.has_proposal), ("change", self.has_change)):
+            if present and step not in observed:
+                modified = child(self.change, step + ".md").stat().st_mtime
+                add(dict(step=step, at=datetime.fromtimestamp(modified, timezone.utc).isoformat(), source="artifact"))
+        return [entries[token] for token in sorted(entries, key=lambda token: token[1])]
+
     def stamp(self, event, fingerprint, verdict="pass", **kwargs):
-        self.state[event] = dict(inputs=fingerprint, verdict=verdict,
-                                 at=datetime.now(timezone.utc).isoformat(), **kwargs)
+        trail = self.state["trail"]
+        now = datetime.now(timezone.utc)
+        # Order all recorded steps even on coarse clocks. File mtimes are independent.
+        previous = next((e for e in reversed(trail) if e["source"] == "record"), None)
+        if previous:
+            now = max(now, trail_time(previous["at"]) + timedelta(microseconds=1))
+        at = now.isoformat()
+        self.state[event] = dict(inputs=fingerprint, verdict=verdict, at=at, **kwargs)
+        trail.append(dict(step=event, at=at, source="record", verdict=verdict))
+        trail.sort(key=lambda item: trail_time(item["at"]))
 
     def result(self, event, fingerprint):
         item = self.state.get(event)
@@ -1309,7 +1376,7 @@ class Workflow:
                 os.replace(temp, path)
             finally:
                 temp.unlink(missing_ok=True)
-        if self.state.get("summary") != receipt:
+        if self.state.get("summary") != receipt or self.saved_trail != self.state["trail"]:
             self.state["summary"] = receipt
             write_json(self.state_file, self.state)
         return self.snapshot()
@@ -1447,7 +1514,7 @@ class Workflow:
         summary = self.summary_status()
         return dict(change=self.name, schema=self.schema, route=self.route, next=step, checks=checks,
                     summary=summary, pr_ready=step == "feature-pr" and summary["state"] == "current",
-                    route_run=route, test_bases=self.test_bases,
+                    route_run=route, test_bases=self.test_bases, trail=self.state["trail"],
                     artifacts={"proposal": self.has_proposal, "change": self.has_change,
                                "test_plan": bool(self.test_plan_text.strip()), "summary": summary["state"] not in ("missing", "invalid")},
                     test_plan=plan if checks["test_plan"] == "pass" else {},
@@ -1620,6 +1687,9 @@ class Workflow:
         return result.stdout.decode("utf-8")
 
     def record(self, event, verdict, basis):
+        # Reject an exhausted clock before changing the lifecycle in change.md.
+        limit = datetime.max.replace(tzinfo=timezone.utc).isoformat()
+        ensure(all(e["at"] != limit for e in self.state["trail"] if e["source"] == "record"), TRAIL_ERROR)
         ensure(self.branch["role"] in ("feature", "release"), "Switch to the package's feature or owning release branch")
         ensure(event in ("review", "verify", "sync", "certify") or verdict == "pass", f"Invalid verdict for {event}")
         ensure("sync" not in self.state or event in ("verify", "certify"), "Package already synchronized")

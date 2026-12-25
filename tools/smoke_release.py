@@ -682,6 +682,16 @@ route_input: "{route_input}"
           f"Тест-план — {PLAN_COVERAGE}.\n{COVERAGE_NOTE}\n")
     certified = action("record", "certify", "--verdict", "pass", next_step="release-complete")
     expect(certified["coverage"] == PLAN_COVERAGE and certified["coverage_note"] == COVERAGE_NOTE, str(certified))
+    trail = certified["trail"]
+    expect(sorted(e["step"] for e in trail if e["source"] == "artifact") == ["change", "proposal"], str(trail))
+    expected = [("test-plan", "pass"), ("review", "pass"), ("approve", "pass")]
+    if route == "implementation":
+        expected.append(("design", "pass"))
+    expected.extend([("tasks", "pass"), ("sync", "pass")])
+    expected.extend(("verify", v) for v in (("fail", "pass") if route == "implementation" else ("na",)))
+    expected.append(("certify", "pass"))
+    expect([(e["step"], e["verdict"]) for e in trail if e["source"] == "record"] == expected, str(trail))
+    expect(action("status", next_step="release-complete")["trail"] == trail, "Trail changed after reload")
     replace(project / "openspec/specs" / passport, "slug: as-billing",
             f'slug: as-billing\nmeta_model_version: "3.0"\nupdated: {now().date().isoformat()}')
     action("status", next_step="release-complete")
