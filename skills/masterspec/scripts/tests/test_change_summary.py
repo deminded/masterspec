@@ -38,6 +38,24 @@ class SummaryTests(unittest.TestCase):
         flags = ["--reconcile"] if reconcile else []
         return self.run_summary("--patch", token, *flags, text=json.dumps(draft() if fields is None else fields), ok=ok)
 
+    def test_summary_patch_persists_legacy_trail_once(self):
+        self.c.staged()
+        self.c.planned()
+        state = self.save()
+        path = self.c.change / ".mspx-state.json"
+        journal = json.loads(path.read_bytes())
+        del journal["trail"]
+        flow.write_json(path, journal)
+        restored = self.c.cli("status")
+        self.assertNotIn("trail", json.loads(path.read_bytes()))
+        self.assertEqual(restored["checks"], state["checks"])
+        self.assertEqual(restored["summary"], state["summary"])
+        self.save()
+        persisted = path.read_bytes()
+        self.assertEqual(json.loads(persisted)["trail"], restored["trail"])
+        self.save()
+        self.assertEqual(path.read_bytes(), persisted)
+
     def test_first_draft_only_needs_a_proposal(self):
         c = self.c
         c.cli("new")
