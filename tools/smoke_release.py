@@ -1,9 +1,9 @@
 """Exercise a packaged extension in disposable git projects.
 
 Agent-authored prose, the reviewer's semantic judgment and the owner's approval
-are fixture inputs. Init, workflow gates, scope, telemetry, layout, OE and the
-example program's acceptance test execute from their normal command-line entry
-points. A local feature merge represents the hosting service's merged PR. The
+are fixture inputs. Init, workflow gates, scope, telemetry, layout, OE, local
+RED/GREEN probes and acceptance tests execute from their normal command-line
+entry points. A local feature merge represents the hosting service's merged PR. The
 fixture performs the sync writes, certifies in the release branch and opens its
 successor to check rollover while preserving the old release's committed tree.
 """
@@ -221,7 +221,19 @@ def make_corpus(project, route, passport):
           "   **Тестовые данные:** Баланс 0 и 2.\n"
           "   **Ожидаемый результат:** Отображаются 0 и 2 соответственно. -> fn-credits#AC-01\n")
     if route == "implementation":
-        write(project / "credits.py", "def balance(value):\n    return value\n")
+        write(project / "credits.py", """import json
+import sys
+
+
+def balance(value):
+    return value
+
+
+if __name__ == "__main__":
+    print("ready", flush=True)
+    for request in sys.stdin:
+        print(json.dumps([balance(v) for v in json.loads(request)]), flush=True)
+""")
         write(project / "test_credits.py", """import json
 import unittest
 from credits import balance
@@ -229,7 +241,7 @@ from credits import balance
 
 class Acceptance(unittest.TestCase):
     def test_ac01(self):
-        for value, expected in [(-2, 0), (0, 0), (2, 2)]:
+        for value, expected in [(-2, 0), (-1, 0), (0, 0), (2, 2)]:
             with self.subTest(value=value):
                 actual = balance(value)
                 print("test_ac01", json.dumps([value, actual]))
@@ -404,24 +416,73 @@ def check_acceptance(result):
            f"test_ac01 did not complete as expected: {output}")
     pairs = [json.loads(line.removeprefix("test_ac01 ")) for line in result.stdout.splitlines()
              if line.startswith("test_ac01 ")]
-    expect(len(pairs) == 3 and all(isinstance(p, list) and len(p) == 2 and all(type(n) is int for n in p)
-                                   for p in pairs) and sorted(v for v, _ in pairs) == [-2, 0, 2],
-           f"test_ac01 must execute exactly once for each of -2, 0 and 2: {output}")
-    observed = dict(pairs)
-    expect(observed[0] == 0 and observed[2] == 2 and (observed[-2] == 0) == (result.returncode == 0),
+    expected_values = {-2: 0, -1: -1 if result.returncode else 0, 0: 0, 2: 2}
+    expect(len(pairs) == len(expected_values)
+           and all(isinstance(p, list) and len(p) == 2 and all(type(n) is int for n in p) for p in pairs),
+           f"test_ac01 must execute exactly once for each of -2, -1, 0 and 2: {output}")
+    expect(dict(pairs) == expected_values,
            f"test_ac01 outcomes disagree with the expected transition: {output}")
 
 
-def implementation(project, change, action):
-    tasks = change / "tasks.md"
+def feature_implementation(project, change, action, installed):
+    action("record", "feature-pr", "--basis", "Fixture PR #1", next_step="red-tests")
+    red = change / "red"
+    write(red / "probe.py", (installed / "skills/red-tests/examples/credits/probe.py").read_text(encoding="utf-8"))
+    action("begin", "red-tests", next_step="red-tests")
+    plan = json.loads((red / "plan.json").read_bytes())["checks"]
+    for name, (_, step, request, outcome, _) in PLAN_CHECKS.items():
+        row = plan["TP:" + name]
+        expect((row["steps"], row["action"], row["expected"]) == ([step], request, outcome),
+               f"RED scenario differs from the approved test plan for {name}: {row}")
+    action("gate", "apply", blocked=True)
+    action("record", "red-tests", blocked=True)
+    runner = red / "run.py"
+    before = json.loads(run(project, PY, "-B", runner).stdout)
+    results = red / "results.json"
+    saved = results.read_bytes()
+    checks = before["checks"]
+    expect(before == json.loads(saved) and set(checks) == {"TP:B1", "TP:R1"}
+           and checks["TP:B1"]["verdict"] == "RED" and checks["TP:B1"]["observed"] == [-2]
+           and checks["TP:R1"]["verdict"] == "PASS" and checks["TP:R1"]["observed"] == [0, 2], str(before))
+    action("record", "red-tests", next_step="apply")
     action("gate", "apply")
-    replace(tasks, "[ ]", "[x]")
-    action("status", next_step="verify")
+    replace(change / "tasks.md", "[ ]", "[x]")
+    action("status", next_step="green-tests")
+    action("green-tests", blocked=True)
+    action("status", next_step="green-tests")
+    action("gate", "apply")
+    replace(project / "credits.py", "return value", "return max(0, value)")
+    after = action("green-tests", next_step="wait-merge")["green_result"]
+    green = after["checks"]
+    expect(after["run_id"] != before["run_id"] and results.read_bytes() == saved
+           and set(green) == set(checks) and all(c["verdict"] == "PASS" for c in green.values())
+           and green["TP:B1"]["observed"] == [0] and green["TP:R1"]["observed"] == [0, 2], str(after))
+    action("status", next_step="wait-merge")
+    for gate in ("verify", "sync", "certify"):
+        action("gate", gate, blocked=True)
+    expect(OLD in (project / "openspec/specs" / FN).read_text(encoding="utf-8"),
+           "Feature implementation published a normative change before merge")
+    commit(project, "Apply AC-01 on the feature branch and retain the original RED evidence")
+
+
+def implementation(project, change, action):
+    # A feature GREEN cannot authorize release verification, even on identical code.
+    action("status", next_step="green-tests")
+    action("begin", "verify", blocked=True)
+    replace(project / "credits.py", "return max(0, value)", "return value")
+    action("green-tests", blocked=True)
+    action("gate", "verify", blocked=True)
+    action("gate", "apply")
+    # This partial repair passes the plan's -2, 0, 2 probes but fails acceptance at -1.
+    partial = "return 0 if value < -1 else value"
+    replace(project / "credits.py", "return value", partial)
     report = change / "implementation-verification.md"
     for verdict, rc in [("fail", 1), ("pass", 0)]:
         if verdict == "pass":
             action("gate", "apply")
-            replace(project / "credits.py", "return value", "return max(0, value)")
+            replace(project / "credits.py", partial, "return max(0, value)")
+        action("status", next_step="green-tests")
+        action("green-tests", next_step="verify")
         action("gate", "verify")
         checked_input = action("begin", "verify")["report_inputs"]["verify"]
         result = run(project, PY, "-B", "-m", "unittest", "-v", "test_credits", expected=rc)
@@ -655,9 +716,12 @@ route_input: "{route_input}"
            "Feature planning changed normative content")
     commit(project, "Prepare feature PR with plan")
     if route == "spec-only":
+        action("begin", "red-tests", blocked=True)
         scratch = run(project, "git", "ls-files", "--others", "--exclude-standard", "--",
                       change.relative_to(project) / ".work")
         expect(scratch.stdout.strip(), "Expected an untracked review snapshot before release planning")
+    else:
+        feature_implementation(project, change, action, installed)
     run(project, "git", "switch", release_one)
     run(project, "git", "merge", "--no-ff", f"feature/one/{name}", "-m", "Merge fixture feature PR")
     action("status", next_step="release-plan")
@@ -668,7 +732,7 @@ route_input: "{route_input}"
     check_publication(project / "openspec/specs", passport, updated)
     if route == "implementation":
         implementation(project, change, action)
-        commit(project, "Implement AC-01 and commit its passing acceptance evidence")
+        commit(project, "Record verification and passing acceptance evidence for AC-01")
     else:
         action("gate", "apply", blocked=True)
         checked_input = action("begin", "verify")["report_inputs"]["verify"]
@@ -687,8 +751,15 @@ route_input: "{route_input}"
     expected = [("test-plan", "pass"), ("review", "pass"), ("approve", "pass")]
     if route == "implementation":
         expected.append(("design", "pass"))
-    expected.extend([("tasks", "pass"), ("sync", "pass")])
-    expected.extend(("verify", v) for v in (("fail", "pass") if route == "implementation" else ("na",)))
+    expected.append(("tasks", "pass"))
+    if route == "implementation":
+        expected.extend([("feature-pr", "pass"), ("red-tests", "pass"), ("green-tests", "pass")])
+    expected.append(("sync", "pass"))
+    if route == "implementation":
+        for verdict in ("fail", "pass"):
+            expected.extend([("green-tests", "pass"), ("verify", verdict)])
+    else:
+        expected.append(("verify", "na"))
     expected.append(("certify", "pass"))
     expect([(e["step"], e["verdict"]) for e in trail if e["source"] == "record"] == expected, str(trail))
     expect(action("status", next_step="release-complete")["trail"] == trail, "Trail changed after reload")
@@ -706,6 +777,9 @@ route_input: "{route_input}"
     expect("tc-acc-credits#zero" in (archive / "test-plan.md").read_text(encoding="utf-8"),
            "Archived change lost the reviewed test plan")
     expect((archive / "summary.md").read_text(encoding="utf-8") == summary, "Rollover changed the PR summary")
+    if route == "implementation":
+        saved = json.loads((archive / "red/results.json").read_bytes())
+        expect(saved["checks"]["TP:B1"]["verdict"] == "RED", "Archive lost the original RED observation")
     archive_cmd = [PY, installed / "skills/archive/scripts/archive_change.py", "--project", project, name]
     repeat = json.loads(run(project, *archive_cmd).stdout)
     expect(repeat["result"] == "already-archived" and Path(repeat["archive"]) == archive, str(repeat))
@@ -743,6 +817,10 @@ def check_change_artifacts(package):
                                                      "### Параметры развертывания", "### Тест-кейсы"),
         "skills/masterspec/examples/summary/pagination.md": ("```mermaid", "```diff"),
         "commands/mspx-test-plan.md": ("`mspx:test-plan`",),
+        "commands/mspx-red-tests.md": ("`mspx:red-tests`",),
+        "skills/red-tests/SKILL.md": ("probe.py", "red-tests", "green-tests"),
+        "skills/red-tests/examples/credits/probe.py": ("TARGETS", "def up(", "def check(", "def down("),
+        "skills/masterspec/scripts/red_tests.py": ("runner_bytes", "validate"),
         "skills/test-plan/SKILL.md": ("templates/test-plan.md", "examples/pagination.md", "examples/spec-only.md"),
         "skills/test-plan/templates/test-plan.md": ("## Условия и данные", "## Проверки", "Тест-кейс", "## Восстановление"),
         "skills/test-plan/examples/pagination.md": ("## Проверки",),
@@ -789,7 +867,8 @@ def main():
             exercise(installed, temp / route, route, openspec)
             print(f"PASS {route}: packaged init, test-plan, review, feature planning, incremental PR summary, release merge, sync, verification, certification and successor rollover",
                   flush=True)
-    print("Implementation acceptance test: FAIL before code change, PASS after; stale gates blocked.")
+    print("Implementation: local RED and regression control, feature apply and GREEN before merge. "
+          "Release GREEN caught a regression, verification caught a boundary error and both passed after repair.")
     print("Fixture inputs: agent-authored documents, semantic review verdict and owner's consent. "
           "The script uses a local merge in place of the PR host and performs the documented sync writes.")
 

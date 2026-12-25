@@ -105,7 +105,7 @@ allowed-tools:
 | Вычитать документы, оформить решение человека по слою | `/mspx-review`, `/mspx-accept` |
 | Спланировать проверки доработки перед вычиткой и согласованием | `/mspx-test-plan` |
 | Дополнить [резюме пакета](references/change-summary.md) в ходе работы | `/mspx-continue`, `/mspx-update` |
-| Подготовить design и tasks, написать код, проверить реализацию | `/mspx-impl-plan`, `/mspx-apply`, `/mspx-verify` |
+| Подготовить design и tasks, проверить новое поведение до правки кода, реализовать и сверить с опубликованной нормой | `/mspx-impl-plan`, `/mspx-red-tests`, `/mspx-apply`, `/mspx-verify` |
 | Открыть ветку релиза, подготовить ветку фичи и порядок публикации пакетов | `/mspx-release` |
 | Синхронизировать и сертифицировать пакет в релизной ветке, архивировать в следующей | `/mspx-sync`, `/mspx-archive` |
 | Импортировать native OpenSpec delta | `/mspx-import-from-openspec` |

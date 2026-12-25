@@ -1,6 +1,6 @@
 name: masterspec-v4
 version: 1
-description: Подготовка изменения MasterSpec 4.2 для метамодели 3.0.
+description: Подготовка изменения MasterSpec 4.3 для метамодели 3.0.
 artifacts:
   - id: proposal
     description: Цель и границы изменения, затем проекция канонического change
@@ -41,4 +41,8 @@ artifacts:
 apply:
   requires: [tasks]
   tracks: tasks.md
-  instruction: После PR и утверждения релизного плана выполни /mspx-sync для каждого пакета. Затем сверяй реализацию через /mspx-verify и сертифицируй её в той же ветке.
+  instruction: >-
+    Прочитай /mspx-status. Для implementation с тест-планом зарегистрируй открытый PR через /mspx-continue,
+    выполни /mspx-red-tests и затем /mspx-apply в ветке фичи, не ожидая слияния. Для spec-only пропусти эти
+    проверки кода. После слияния следуй плану релиза, выполни /mspx-sync для всех пакетов и переходи к
+    /mspx-verify и сертификации в релизной ветке. При раннем слиянии выполни оставшиеся шаги по статусу.

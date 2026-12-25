@@ -1,6 +1,7 @@
 """The smoke test must observe the packaged artifacts and the actual sample runs."""
 
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -19,11 +20,13 @@ SPEC.loader.exec_module(smoke)
 KERNEL = "skills/masterspec/"
 SUMMARY_FILES = (KERNEL + "references/change-summary.md", KERNEL + "templates/tpl-summary.md",
                  KERNEL + "examples/summary/pagination.md")
+RED_FILES = ("commands/mspx-red-tests.md", "skills/red-tests/SKILL.md", KERNEL + "scripts/red_tests.py",
+             "skills/red-tests/examples/credits/probe.py")
 
 
 def smoke_archive(path, *, missing=(), edits=None):
     files = {"commands/mspx-test-plan.md", "skills/test-plan/SKILL.md", "skills/test-plan/templates/test-plan.md",
-             *SUMMARY_FILES,
+             *SUMMARY_FILES, *RED_FILES,
              "skills/test-plan/examples/pagination.md", "skills/test-plan/examples/spec-only.md",
              "skills/init/assets/masterspec-v4/templates/test-plan.md", "skills/init/assets/masterspec-v4/schema.yaml",
              KERNEL + "references/artifact-routing.md"}
@@ -203,12 +206,27 @@ class ReleaseSmokeTests(unittest.TestCase):
                     smoke.check_installed_examples(Path(tmp) / "extension", Path(tmp))
 
     def test_failed_acceptance_still_requires_each_input_once(self):
-        run = subprocess.CompletedProcess([], 1, "test_ac01 [-2, -7]\ntest_ac01 [0, 0]\ntest_ac01 [2, 2]\n",
+        run = subprocess.CompletedProcess([], 1, "test_ac01 [-2, 0]\ntest_ac01 [-1, -1]\ntest_ac01 [0, 0]\ntest_ac01 [2, 2]\n",
                                           "test_ac01 ... FAIL\nFAILED (failures=1)\n")
         smoke.check_acceptance(run)
         run.stdout = run.stdout.replace("[2, 2]", "[0, 0]")
         with self.assertRaisesRegex(RuntimeError, "test_ac01"):
             smoke.check_acceptance(run)
+
+    def test_unavailable_local_service_cannot_supply_a_product_red(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            red = root / "openspec/changes/credits/red"
+            smoke.write(root / "credits.py", "raise SystemExit(3)\n")
+            smoke.write(red / "probe.py", (ROOT / "skills/red-tests/examples/credits/probe.py").read_text(encoding="utf-8"))
+            smoke.write(red / "plan.json", json.dumps(dict(
+                run_id="a" * 32, checked_input="b" * 64, checks={"TP:B1": {}, "TP:R1": {}})))
+            smoke.write(red / "run.py", (ROOT / KERNEL / "scripts/red_tests.py").read_text(encoding="utf-8"))
+            smoke.run(root, sys.executable, "-B", red / "run.py", expected=1)
+            report = json.loads((red / "results.json").read_bytes())
+            self.assertNotEqual(report["up"], 0)
+            self.assertEqual(report["checks"]["TP:B1"]["verdict"], "NOT CHECKED")
+            self.assertEqual(report["checks"]["TP:B1"]["cause"], "environment")
 
     def test_partial_or_skipped_execution_cannot_record_a_passing_report(self):
         for variant in ("skip", "partial", "none"):
@@ -216,7 +234,8 @@ class ReleaseSmokeTests(unittest.TestCase):
                 root = Path(tmp)
                 smoke.make_corpus(root, "implementation", "01-requirements/01-system/as-billing.md")
                 change = root / "openspec/changes/credits"
-                smoke.write(change / "tasks.md", "## 1. Test\n- [ ] Apply lower bound TP:B1 TP:R1\n")
+                smoke.replace(root / "credits.py", "return value", "return max(0, value)")
+                smoke.write(change / "tasks.md", "## 1. Test\n- [x] Apply lower bound TP:B1 TP:R1\n")
                 test = root / "test_credits.py"
                 verdicts = []
 
@@ -264,7 +283,7 @@ class ReleaseSmokeTests(unittest.TestCase):
 
     def test_incomplete_archive_stops_before_running_fixture_projects(self):
         required = ("commands/mspx-test-plan.md", "skills/test-plan/SKILL.md",
-                    *SUMMARY_FILES,
+                    *SUMMARY_FILES, *RED_FILES,
                     "skills/test-plan/templates/test-plan.md", "skills/test-plan/examples/pagination.md",
                     "skills/test-plan/examples/spec-only.md", "skills/init/assets/masterspec-v4/templates/test-plan.md",
                     "skills/init/assets/masterspec-v4/schema.yaml")

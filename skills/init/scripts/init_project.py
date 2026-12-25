@@ -17,6 +17,7 @@ SCHEMA = "masterspec-v4"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 # Exact shipped masterspec-v4 revisions, with LF line endings.
 PREVIOUS_SCHEMAS = {
+    "56e4f820168d75f267256fb0dc296c15bc90388b15d31bf96c53485e8a4ae449",  # before feature-branch RED
     "d47feebf3d5c767f0bf6da41fd322f757da51d3df29b9ab7f7ee01870df40ac8",  # before test-plan
     "a0daa7e7cc6d191c62e9008506624146d5517bc25932e743cb87e4615bc2fc8f",  # before summary
     "c9ab31c72ec1648fc0407068f4c57ad137c932ac22ccf132b39f9b2f21b790cd",  # standalone summary preview

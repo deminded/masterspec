@@ -471,6 +471,8 @@ def plan_release(root, order, dependencies, resolutions):
                 documents.append("test-plan.md")
             if flow.route == "implementation":
                 documents.append("design.md")
+                if "red-tests" in flow.state:
+                    flow.require_committed_red()
             require_tracked(root, *(folder + doc for doc in documents),
                             *(p.relative_to(root).as_posix() for p in work.files(work.child(flow.change, "new"))))
             selected = package_targets(root, name)
