@@ -243,6 +243,18 @@ class WorkflowTest(unittest.TestCase):
         shutil.rmtree(self.specs / ".work")
         self.commit("publish change")
 
+    def run_red(self, *, register=True):
+        folder = self.change / "red"
+        self.write(folder / "probe.py", """TARGETS = {"TP:D1"}
+def up(run_id): pass
+def check(run_id, tp, row): return ("Sent", "Pending")
+def down(run_id): pass
+""")
+        self.cli("begin", "red-tests")
+        subprocess.run([sys.executable, "-B", str(folder / "run.py")], cwd=self.root, check=True, capture_output=True)
+        if register:
+            self.assertEqual(self.cli("record", "red-tests")["next"], "apply")
+
     def write_verification(self, checked_input, verdict, evidence):
         self.write(self.change / "implementation-verification.md",
                    f'---\nchecked_input: "{checked_input}"\n---\nEVIDENCE: {evidence}\nVERDICT: {verdict}\n')
@@ -385,6 +397,10 @@ class WorkflowTest(unittest.TestCase):
         self.planned("implementation")
         self.integrate()
         self.publish()
+        self.assertEqual(self.cli("status")["next"], "red-tests")
+        self.cli("gate", "apply", ok=False)
+        self.run_red()
+        self.commit("Keep RED for the external service")
         self.assertEqual(self.cli("status")["next"], "apply")
         self.cli("gate", "apply")
         self.cli("begin", "verify", ok=False)
@@ -430,6 +446,9 @@ class WorkflowTest(unittest.TestCase):
         self.planned("implementation")
         self.integrate()
         self.publish()
+        self.run_red()
+        self.commit("Keep RED in the nested project")
+        self.cli("gate", "apply")
         self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
         checked_input = self.cli("begin", "verify")["report_inputs"]["verify"]
         self.write_verification(checked_input, "PASS", "observed")

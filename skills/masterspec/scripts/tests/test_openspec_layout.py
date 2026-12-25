@@ -87,7 +87,7 @@ class InitProjectTests(ProjectCase):
         (change / ".openspec.yaml").write_bytes(b"schema: masterspec-v4\n")
         (change / "change.md").write_bytes(b"Reviewed proposal")
         fixtures = Path(__file__).with_name("fixtures")
-        for version, missing in (("test-plan", ("test-plan",)), ("summary", ())):
+        for version, missing in (("test-plan", ("test-plan",)), ("summary", ()), ("red-tests", ())):
             with self.subTest(before=version):
                 previous_schema = fixtures / f"masterspec-v4-before-{version}.yaml"
                 previous = previous_schema.read_text(encoding="utf-8").replace("\n", "\r\n").encode()
@@ -270,6 +270,9 @@ class OpenspecLayoutAcceptance(ProjectCase):
         (change / "tasks.md").write_text("- [ ] 1.1 Publish", encoding="utf-8")
         status = native("status")
         self.assertEqual(status["applyRequires"], ["tasks"])
+        instruction = native("instructions", "apply")["instruction"]
+        self.assertLess(instruction.index("/mspx-red-tests"), instruction.index("/mspx-apply"))
+        self.assertLess(instruction.index("/mspx-apply"), instruction.index("/mspx-sync"))
         self.assertNotIn("summary", status["artifactPaths"])
 
     def test_native_capabilities_and_archive_coexist(self):

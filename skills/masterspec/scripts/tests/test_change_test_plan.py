@@ -344,7 +344,9 @@ class PlanWorkflowTests(unittest.TestCase):
                 with patch.object(plan, "task_document", lambda text, **kw: parse(text, legacy_blocks=True)):
                     c.cli("record", "tasks")
                     c.integrate()
-                    c.publish()
+                    # Recreate an already published 4.2 receipt, predating RED.
+                    with patch.object(flow.Workflow, "needs_red", return_value=False):
+                        c.publish()
                     c.write(path, tasks.replace("[ ]", "[x]"))
                     self.assertEqual(c.verified("pass")["tasks_total"], 2)
                     c.commit("Both checkboxes marked")
@@ -431,6 +433,8 @@ class PlanWorkflowTests(unittest.TestCase):
         c.cli("record", "tasks")
         c.integrate()
         c.publish()
+        c.run_red()
+        c.cli("gate", "apply")
         status = c.cli("status")
         self.assertEqual((status["tasks_complete"], status["tasks_total"], status["next"]), (1, 2, "apply"))
         c.cli("gate", "verify", ok=False)
@@ -456,7 +460,8 @@ class PlanWorkflowTests(unittest.TestCase):
         with patch.object(plan, "task_document", previous_parser):
             c.cli("record", "tasks")
             c.integrate()
-            c.publish()
+            with patch.object(flow.Workflow, "needs_red", return_value=False):
+                c.publish()
             c.verified("pass")
             self.assertEqual(c.certified()["next"], "release-complete")
         status = c.cli("status")
@@ -1198,6 +1203,8 @@ status: draft
         c.planned("implementation", basis="fn-send#AC-01")
         c.integrate()
         c.publish(result=original + "\n- AC-02: Дубликата нет.")
+        c.run_red()
+        c.cli("gate", "apply")
         pending = c.cli("status")
         self.assertEqual(pending["next"], "apply")
         self.assertIsNone(pending["coverage"])
