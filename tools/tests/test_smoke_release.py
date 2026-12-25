@@ -206,7 +206,7 @@ class ReleaseSmokeTests(unittest.TestCase):
                     smoke.check_installed_examples(Path(tmp) / "extension", Path(tmp))
 
     def test_failed_acceptance_still_requires_each_input_once(self):
-        run = subprocess.CompletedProcess([], 1, "test_ac01 [-2, -7]\ntest_ac01 [0, 0]\ntest_ac01 [2, 2]\n",
+        run = subprocess.CompletedProcess([], 1, "test_ac01 [-2, 0]\ntest_ac01 [-1, -1]\ntest_ac01 [0, 0]\ntest_ac01 [2, 2]\n",
                                           "test_ac01 ... FAIL\nFAILED (failures=1)\n")
         smoke.check_acceptance(run)
         run.stdout = run.stdout.replace("[2, 2]", "[0, 0]")

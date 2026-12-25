@@ -241,7 +241,7 @@ from credits import balance
 
 class Acceptance(unittest.TestCase):
     def test_ac01(self):
-        for value, expected in [(-2, 0), (0, 0), (2, 2)]:
+        for value, expected in [(-2, 0), (-1, 0), (0, 0), (2, 2)]:
             with self.subTest(value=value):
                 actual = balance(value)
                 print("test_ac01", json.dumps([value, actual]))
@@ -416,11 +416,11 @@ def check_acceptance(result):
            f"test_ac01 did not complete as expected: {output}")
     pairs = [json.loads(line.removeprefix("test_ac01 ")) for line in result.stdout.splitlines()
              if line.startswith("test_ac01 ")]
-    expect(len(pairs) == 3 and all(isinstance(p, list) and len(p) == 2 and all(type(n) is int for n in p)
-                                   for p in pairs) and sorted(v for v, _ in pairs) == [-2, 0, 2],
-           f"test_ac01 must execute exactly once for each of -2, 0 and 2: {output}")
-    observed = dict(pairs)
-    expect(observed[0] == 0 and observed[2] == 2 and (observed[-2] == 0) == (result.returncode == 0),
+    expected_values = {-2: 0, -1: -1 if result.returncode else 0, 0: 0, 2: 2}
+    expect(len(pairs) == len(expected_values)
+           and all(isinstance(p, list) and len(p) == 2 and all(type(n) is int for n in p) for p in pairs),
+           f"test_ac01 must execute exactly once for each of -2, -1, 0 and 2: {output}")
+    expect(dict(pairs) == expected_values,
            f"test_ac01 outcomes disagree with the expected transition: {output}")
 
 
@@ -446,13 +446,17 @@ def feature_implementation(project, change, action, installed):
            and checks["TP:R1"]["verdict"] == "PASS" and checks["TP:R1"]["observed"] == [0, 2], str(before))
     action("record", "red-tests", next_step="apply")
     action("gate", "apply")
+    replace(change / "tasks.md", "[ ]", "[x]")
+    action("status", next_step="green-tests")
+    action("green-tests", blocked=True)
+    action("status", next_step="green-tests")
+    action("gate", "apply")
     replace(project / "credits.py", "return value", "return max(0, value)")
-    after = json.loads(run(project, PY, "-B", runner, "--green").stdout)
+    after = action("green-tests", next_step="wait-merge")["green_result"]
     green = after["checks"]
     expect(after["run_id"] != before["run_id"] and results.read_bytes() == saved
            and set(green) == set(checks) and all(c["verdict"] == "PASS" for c in green.values())
            and green["TP:B1"]["observed"] == [0] and green["TP:R1"]["observed"] == [0, 2], str(after))
-    replace(change / "tasks.md", "[ ]", "[x]")
     action("status", next_step="wait-merge")
     for gate in ("verify", "sync", "certify"):
         action("gate", gate, blocked=True)
@@ -462,15 +466,23 @@ def feature_implementation(project, change, action, installed):
 
 
 def implementation(project, change, action):
-    # A complete feature goes directly to verification after sync. Recreate an
-    # integration regression to exercise the release-side repair loop as well.
-    action("status", next_step="verify")
+    # A feature GREEN cannot authorize release verification, even on identical code.
+    action("status", next_step="green-tests")
+    action("begin", "verify", blocked=True)
     replace(project / "credits.py", "return max(0, value)", "return value")
+    action("green-tests", blocked=True)
+    action("gate", "verify", blocked=True)
+    action("gate", "apply")
+    # This partial repair passes the plan's -2, 0, 2 probes but fails acceptance at -1.
+    partial = "return 0 if value < -1 else value"
+    replace(project / "credits.py", "return value", partial)
     report = change / "implementation-verification.md"
     for verdict, rc in [("fail", 1), ("pass", 0)]:
         if verdict == "pass":
             action("gate", "apply")
-            replace(project / "credits.py", "return value", "return max(0, value)")
+            replace(project / "credits.py", partial, "return max(0, value)")
+        action("status", next_step="green-tests")
+        action("green-tests", next_step="verify")
         action("gate", "verify")
         checked_input = action("begin", "verify")["report_inputs"]["verify"]
         result = run(project, PY, "-B", "-m", "unittest", "-v", "test_credits", expected=rc)
@@ -741,9 +753,13 @@ route_input: "{route_input}"
         expected.append(("design", "pass"))
     expected.append(("tasks", "pass"))
     if route == "implementation":
-        expected.extend([("feature-pr", "pass"), ("red-tests", "pass")])
+        expected.extend([("feature-pr", "pass"), ("red-tests", "pass"), ("green-tests", "pass")])
     expected.append(("sync", "pass"))
-    expected.extend(("verify", v) for v in (("fail", "pass") if route == "implementation" else ("na",)))
+    if route == "implementation":
+        for verdict in ("fail", "pass"):
+            expected.extend([("green-tests", "pass"), ("verify", verdict)])
+    else:
+        expected.append(("verify", "na"))
     expected.append(("certify", "pass"))
     expect([(e["step"], e["verdict"]) for e in trail if e["source"] == "record"] == expected, str(trail))
     expect(action("status", next_step="release-complete")["trail"] == trail, "Trail changed after reload")
@@ -802,7 +818,7 @@ def check_change_artifacts(package):
         "skills/masterspec/examples/summary/pagination.md": ("```mermaid", "```diff"),
         "commands/mspx-test-plan.md": ("`mspx:test-plan`",),
         "commands/mspx-red-tests.md": ("`mspx:red-tests`",),
-        "skills/red-tests/SKILL.md": ("probe.py", "red-tests", "--green"),
+        "skills/red-tests/SKILL.md": ("probe.py", "red-tests", "green-tests"),
         "skills/red-tests/examples/credits/probe.py": ("TARGETS", "def up(", "def check(", "def down("),
         "skills/masterspec/scripts/red_tests.py": ("runner_bytes", "validate"),
         "skills/test-plan/SKILL.md": ("templates/test-plan.md", "examples/pagination.md", "examples/spec-only.md"),
@@ -852,7 +868,7 @@ def main():
             print(f"PASS {route}: packaged init, test-plan, review, feature planning, incremental PR summary, release merge, sync, verification, certification and successor rollover",
                   flush=True)
     print("Implementation: local RED and regression control, feature apply and GREEN before merge. "
-          "Release verification caught the simulated regression and passed after repair.")
+          "Release GREEN caught a regression, verification caught a boundary error and both passed after repair.")
     print("Fixture inputs: agent-authored documents, semantic review verdict and owner's consent. "
           "The script uses a local merge in place of the PR host and performs the documented sync writes.")
 

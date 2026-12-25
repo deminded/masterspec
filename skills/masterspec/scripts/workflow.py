@@ -23,12 +23,12 @@ import yaml
 ROUTES = ("spec-only", "implementation")
 TRAIL_VERDICTS = {
     "test-plan": ("pass",), "review": ("pass", "fail"), "approve": ("pass",),
-    "design": ("pass",), "tasks": ("pass",), "feature-pr": ("pass",), "red-tests": ("pass",),
-    "sync": ("pass",),
+    "design": ("pass",), "tasks": ("pass",), "feature-pr": ("pass",),
+    "red-tests": ("pass",), "green-tests": ("pass",), "sync": ("pass",),
     "verify": ("pass", "fail", "na"), "certify": ("pass", "partial"),
 }
 TRAIL_ERROR = "Invalid workflow trail"
-PR_STEPS = ("feature-pr", "red-tests", "apply", "wait-merge")
+PR_STEPS = ("feature-pr", "red-tests", "apply", "green-tests", "wait-merge")
 REPORT = {"test-plan": "test-plan.md", "review": "verify-report.md", "verify": "implementation-verification.md",
           "sync": "apply-report.md", "certify": "certification-report.md", "design": "design.md", "tasks": "tasks.md"}
 SCRIPTS = Path(__file__).resolve().parent
@@ -369,7 +369,17 @@ def enclosing_gitlink(root, project):
     return parent, name, indexed_gitlink(parent, name)
 
 
-def code_revision(root, project, selected, *, historical=False):
+def source_hash(path):
+    # A launcher can stop working without a byte change. Preserve older non-RED
+    # fingerprints and only use the POSIX executable bit where it is meaningful.
+    content = file_hash(path)
+    if os.name == "posix" and path.stat().st_mode & stat.S_IXUSR:
+        return key(content, "+x")
+    return content
+
+
+def code_revision(root, project, selected, *, historical=False, with_modes=False):
+    fingerprint = source_hash if with_modes else file_hash
     result = []
     materialized = set()
     for name, oid in sorted(code_files(root, project).items()):
@@ -387,7 +397,7 @@ def code_revision(root, project, selected, *, historical=False):
             ensure(item in selected, f"Include nested Git working tree with --code-root: {item}")
             result.append((name, "separate working tree"))
         else:
-            result.append((name, file_hash(item) if item.is_file() else None))
+            result.append((name, fingerprint(item) if item.is_file() else None))
     if materialized:
         # Check all populated unselected checkouts in one call, overriding local ignore settings.
         changed = git_output(root, "diff-files", "-z", "--name-only", "--ignore-submodules=none",
@@ -413,6 +423,7 @@ class Workflow:
         self.specs = child(self.root, "openspec", "specs")
         self.meta = child(self.change, ".openspec.yaml")
         self.state_file = child(self.change, ".mspx-state.json")
+        self.route = None  # Code roots can be inspected before loading a package.
         self.state = {}
         self.passports = {}
 
@@ -967,17 +978,25 @@ class Workflow:
                 and (not sync or "red_tests" in sync["checks"]))
 
     def feature_input(self):
-        # Stable across sync and task progress, but not a new approval or a changed plan.
-        return key(self.sync_subject(), self.state.get("approve"))
+        # The PR identifies a branch. Approval and plan freshness have their own gates.
+        return key(self.name, self.branch["owner"], self.branch.get("feature_branch"))
 
     def red_files(self, *, probes_only=False):
         folder = child(self.change, "red")
-        return {p.relative_to(folder).as_posix(): file_hash(p) for p in files(folder)
-                if not probes_only or p.relative_to(folder).as_posix() not in ("run.py", "plan.json", "results.json")}
+        generated = {"run.py", "plan.json", "results.json"}
+        manifest = {}
+        for path in files(folder):
+            name = path.relative_to(folder).as_posix()
+            if name == "README.md" or (probes_only and name in generated):
+                continue
+            manifest[name] = file_hash(path) if name in generated else source_hash(path)
+        return manifest
+
+    def red_binding(self, manifest, baseline):
+        return key(self.name, self.delta, self.test_plan_hash, self.code_roots, manifest, baseline)
 
     def red_input(self):
-        return key(self.feature_input(), self.state.get("feature-pr"), self.red_files(probes_only=True),
-                   self.code_fingerprint())
+        return self.red_binding(self.red_files(probes_only=True), self.code_fingerprint())
 
     def begin_red(self):
         ensure(self.snapshot()["next"] == "red-tests", "Run red-tests on a prepared implementation package")
@@ -1013,7 +1032,7 @@ class Workflow:
         results = red_tests.read_json(child(folder, "results.json"))
         red_tests.validate(plan, results)
         ensure(self.red_files() == manifest, "RED files changed during validation")
-        self.stamp("red-tests", key(self.feature_input(), self.state.get("feature-pr"), manifest),
+        self.stamp("red-tests", self.red_binding(manifest, self.code_fingerprint()),
                    checked_input=plan["checked_input"], run_id=plan["run_id"], baseline=self.code_fingerprint())
         del self.state["red_ticket"]
 
@@ -1023,7 +1042,7 @@ class Workflow:
         receipt = self.state.get("red-tests")
         if not receipt:
             return "missing"
-        current = key(self.feature_input(), self.state.get("feature-pr"), self.red_files())
+        current = self.red_binding(self.red_files(), receipt["baseline"])
         if self.result("red-tests", current) != "pass":
             return "stale"
         # Until the first apply the implementation must still be the tested baseline.
@@ -1032,13 +1051,50 @@ class Workflow:
             return "stale"
         return "pass"
 
+    def green_input(self):
+        # A feature run cannot authorize the release, even with byte-identical code.
+        published = self.release_progress()[0] if self.state.get("sync") else {}
+        return key(self.branch["role"], [(n, r["inputs"]) for n, r in published.items()],
+                   self.state["red-tests"], self.code_fingerprint())
+
+    def run_green(self):
+        status = self.snapshot()
+        ensure(self.needs_red() and status["next"] in ("green-tests", "wait-merge", "verify")
+               and status["checks"].get("red_tests") == "pass",
+               f"GREEN requires RED, completed tasks and a ready branch: next={status['next']}")
+        # A failed or interrupted retry must not leave the previous success in force.
+        previous = self.state.pop("green-tests", None)
+        if previous:
+            write_json(self.state_file, self.state)
+        subject = self.green_input()
+        folder = child(self.change, "red")
+        baseline = red_tests.read_json(child(folder, "results.json"))
+        run = subprocess.run([sys.executable, "-B", str(child(folder, "run.py")), "--green"],
+                             cwd=self.root, capture_output=True)
+        ensure(run.returncode == 0, "GREEN failed: " + run.stderr.decode("utf-8", "replace").strip()[-2000:])
+        result = json.loads(run.stdout)
+        run_id = result.get("run_id") if isinstance(result, dict) else None
+        ensure(isinstance(run_id, str) and re.fullmatch(r"[a-f0-9]{32}", run_id)
+               and run_id not in (baseline["run_id"], (previous or {}).get("run_id")), "Invalid GREEN run_id")
+        # Even an early exit(0) must prove every original expectation, including controls.
+        checks = {tp: red_tests.measurement(row["target"], row["expected"], row["expected"], green=True)
+                  for tp, row in baseline["checks"].items()}
+        expected = dict(mode="green", run_id=run_id, checked_input=baseline["checked_input"],
+                        up=0, down=0, checks=checks)
+        ensure(red_tests.encode(result) == red_tests.encode(expected), "Incomplete or inconsistent GREEN result")
+        ensure(self.status()["next"] == "green-tests" and self.green_input() == subject,
+               "Inputs changed during GREEN. Repeat green-tests")
+        self.stamp("green-tests", subject, run_id=run_id, sha256=key(result))
+        return result
+
     def require_committed_red(self):
         # The release must remain reproducible in a fresh checkout, even with broad ignore rules.
         path = f"openspec/changes/{self.name}/red"
         tracked = git_output(self.root, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", path)
         expected = {f"{path}/{name}" for name in self.red_files()}
-        ensure(expected and expected == set(os.fsdecode(tracked).split("\0")[:-1])
-               and not git_output(self.root, "diff", "--name-only", "HEAD", "--", path),
+        readme = f"{path}/README.md"
+        ensure(expected and expected == set(os.fsdecode(tracked).split("\0")[:-1]) - {readme}
+               and not git_output(self.root, "diff", "--name-only", "HEAD", "--", path, f":(exclude,literal){readme}"),
                f"Commit the complete {path}/ including RED evidence; check ignored files")
         journal = git_output(self.root, "show", f"HEAD:./openspec/changes/{self.name}/.mspx-state.json")
         ensure(json.loads(journal).get("red-tests") == self.state["red-tests"], "Commit the RED receipt")
@@ -1046,7 +1102,8 @@ class Workflow:
     def code_fingerprint(self):
         if self.code is None:
             selected = {p: (self.root / p).resolve() for p in self.code_roots}
-            self.revisions = {name: code_revision(path, self.root, selected.values()) for name, path in selected.items()}
+            self.revisions = {name: code_revision(path, self.root, selected.values(), with_modes=self.needs_red())
+                              for name, path in selected.items()}
             self.code = key(sorted(self.revisions.items()))
         return self.code
 
@@ -1174,7 +1231,7 @@ class Workflow:
             cases = {p: h for p, h in self.master_files.items() if Path(p).name.startswith("tc-")}
             inputs = key(inputs, self.test_bases, cases)
         if self.needs_red():
-            inputs = key(inputs, self.state.get("red-tests"))
+            inputs = key(inputs, self.state.get("red-tests"), self.state.get("green-tests"))
         if self.uses_test_plan and not legacy:
             # Receipts already pin all published targets. Bind the external
             # owners and machine contracts behind the selected steps as well.
@@ -1358,7 +1415,7 @@ class Workflow:
                 # A pre-gitlink certificate did not bind this child to the owning release's pin.
                 if indexed_gitlink(local, selected[name].relative_to(local).as_posix()):
                     return False
-            revisions[name] = (code_revision(local, self.root, selected.values(), historical=True)
+            revisions[name] = (code_revision(local, self.root, selected.values(), historical=True, with_modes=self.needs_red())
                                if selected[name] == local else row["content_sha256"])
         self.code = key(sorted(revisions.items()))
         return self.snapshot()["next"] == "release-complete"
@@ -1499,6 +1556,10 @@ class Workflow:
         if red:
             checks["feature_pr"] = self.result("feature-pr", self.feature_input())
             checks["red_tests"] = self.red_status()
+            checks["green_tests"] = "missing"
+            if self.state.get("green-tests"):
+                checks["green_tests"] = (self.result("green-tests", self.green_input())
+                                         if checks["red_tests"] == "pass" else "stale")
         if self.dependency_blockers:
             checks.update(review="blocked", approval="blocked")
             step = "resolve-inputs"
@@ -1532,6 +1593,8 @@ class Workflow:
                 step = "red-tests"
             elif not all(self.checkboxes) or self.state.get("apply_started") != self.state["red-tests"]["inputs"]:
                 step = "apply"
+            elif checks["green_tests"] != "pass":
+                step = "green-tests"
             else:
                 step = "wait-merge"
         elif prior and checks["sync"] == "stale":
@@ -1561,6 +1624,8 @@ class Workflow:
             elif self.route == "implementation" and (not self.checkboxes or not all(self.checkboxes)
                     or red and self.state.get("apply_started") != self.state["red-tests"]["inputs"]):
                 step = "apply"
+            elif red and checks["green_tests"] != "pass":
+                step = "green-tests"
             else:
                 vi = self.verify_input(receipts)
                 # Keep a complete pre-upgrade certificate only if its wider
@@ -1727,8 +1792,9 @@ class Workflow:
             self.state.pop(event, None)
 
     def require(self, action, status):
-        allowed = {"plan": ("design", "tasks", "feature-pr", "release-plan", "red-tests", "apply", "wait-merge"),
-                   "apply": ("apply", "wait-merge", "verify"), "verify": ("verify", "certify", "release-complete"),
+        allowed = {"plan": ("design", "tasks", "release-plan", *PR_STEPS),
+                   "apply": ("apply", "green-tests", "wait-merge", "verify"),
+                   "verify": ("verify", "certify", "release-complete"),
                    "sync": ("sync",), "certify": ("certify",), "archive": ("archive",)}
         ensure(status["next"] in allowed[action] and (action != "apply" or self.route == "implementation"),
                f"Cannot {action}: next={status['next']}. {status.get('reason', '')}")
@@ -1951,7 +2017,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     verbs = parser.add_subparsers(dest="verb", required=True)
-    for verb in ("new", "status", "summary", "coverage", "begin", "gate", "record", "abort-sync", "code-roots"):
+    for verb in ("new", "status", "summary", "coverage", "begin", "gate", "record",
+                 "green-tests", "abort-sync", "code-roots"):
         p = verbs.add_parser(verb)
         p.add_argument("change")
         if verb == "new":
@@ -2011,7 +2078,10 @@ def main(argv=None):
                 flow.load(preparing_plan=args.verb == "record" and args.event == "test-plan")
                 ensure(flow.schema == SCHEMA, "Change schema changed")
                 flow.inputs()
-                if args.verb == "begin":
+                green_result = None
+                if args.verb == "green-tests":
+                    green_result = flow.run_green()
+                elif args.verb == "begin":
                     flow.begin(args.event)
                 elif args.verb == "record":
                     flow.record(args.event, args.verdict, args.basis)
@@ -2023,6 +2093,8 @@ def main(argv=None):
                     result = flow.gate(args.action)
                 else:
                     result = flow.snapshot()
+                    if green_result is not None:
+                        result["green_result"] = green_result
                 if args.verb != "gate" or reserving or (args.action == "apply" and flow.needs_red()):
                     write_json(flow.state_file, flow.state)
         print(json.dumps(result, ensure_ascii=True, indent=2))

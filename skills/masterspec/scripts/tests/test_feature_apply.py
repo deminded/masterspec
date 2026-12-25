@@ -1,6 +1,7 @@
 """The open PR carries both the reviewed specification and its implementation."""
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -46,15 +47,16 @@ class FeatureApplyTests(unittest.TestCase):
                 self.assertEqual(c.cli("status")["next"], "red-tests")
                 c.cli("gate", "apply", ok=False)
                 path.write_bytes(saved)
-        source = c.root / "send.py"
+        source = c.root / "send.txt"
         c.write(source, "changed before apply")
         c.cli("gate", "apply", ok=False)
         source.unlink()
         self.assertEqual(c.cli("gate", "apply")["status"], "В реализации")
-        c.write(source, "changed after apply")
+        c.write(source, "Sent")
         self.assertEqual(c.cli("gate", "apply")["next"], "apply")
         c.write(c.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
-        self.assertEqual(c.cli("status")["next"], "wait-merge")
+        self.assertEqual(c.cli("status")["next"], "green-tests")
+        self.assertEqual(c.cli("green-tests")["next"], "wait-merge")
         self.assertIn("body", self.summary.run_summary("--pr-body"))
         for gate in ("sync", "verify", "certify"):
             c.cli("gate", gate, ok=False)
@@ -66,7 +68,7 @@ class FeatureApplyTests(unittest.TestCase):
         self.assertEqual(c.cli("status")["next"], "design")
         c.cli("gate", "apply", ok=False)
 
-    def test_ticket_binds_one_run_plan_probe_code_and_approval(self):
+    def test_ticket_binds_one_run_plan_probe_and_code(self):
         self.prepare()
         c = self.c
         c.run_red(register=False)
@@ -84,11 +86,128 @@ class FeatureApplyTests(unittest.TestCase):
         self.assertNotEqual(result["run_id"], json.loads((self.red / "plan.json").read_bytes())["run_id"])
         c.cli("record", "red-tests", ok=False)
         c.run_red()
-        c.cli("record", "approve", "--basis", "New decision")
-        self.summary.save()
-        self.assertEqual(c.cli("status")["next"], "feature-pr")
+        self.assertEqual(c.cli("gate", "apply")["next"], "apply")
+
+    def test_replanning_after_apply_preserves_pr_and_original_red(self):
+        self.prepare()
+        c = self.c
+        c.run_red()
+        c.cli("gate", "apply")
+        c.write(c.root / "send.txt", "Sent")
+        journal = c.change / ".mspx-state.json"
+        original = json.loads(journal.read_bytes())
+        tasks = c.change / "tasks.md"
+        c.write(tasks, "## 1. Plan\n- [x] Delivery TP:D1\n- [ ] Add metrics TP:D1\n")
+        self.assertEqual(c.cli("status")["next"], "tasks")
         c.cli("gate", "apply", ok=False)
-        self.assertEqual(c.cli("record", "feature-pr", "--basis", "#23")["next"], "red-tests")
+        c.cli("record", "tasks")
+        self.assertEqual(self.summary.save()["next"], "apply")
+        c.write(c.change / "design.md", "Updated delivery design")
+        self.assertEqual(c.cli("status")["next"], "design")
+        c.cli("record", "design")
+        c.cli("record", "tasks")
+        self.assertEqual(self.summary.save()["next"], "apply")
+        c.cli("record", "approve", "--basis", "New decision")
+        self.assertEqual(self.summary.save()["next"], "apply")
+        c.write(self.red / "README.md", "How to run locally")
+        state = c.cli("gate", "apply")
+        self.assertEqual((state["feature_pr"], state["next"]), ("#23", "apply"))
+        self.assertEqual((state["checks"]["feature_pr"], state["checks"]["red_tests"]), ("pass", "pass"))
+        current = json.loads(journal.read_bytes())
+        for field in ("feature-pr", "red-tests", "apply_started"):
+            self.assertEqual(current[field], original[field])
+        c.write(tasks, tasks.read_text().replace("[ ]", "[x]"))
+        self.assertEqual(c.cli("green-tests")["next"], "wait-merge")
+        c.write(self.red / "README.md", "Clarified instructions")
+        self.assertEqual(c.cli("status")["next"], "wait-merge")
+        for path in (c.change / "proposal.md", c.change / "test-plan.md"):
+            with self.subTest(changed=path.name):
+                saved = path.read_bytes()
+                path.write_bytes(saved + b"\n")
+                checks = c.cli("status")["checks"]
+                self.assertEqual((checks["red_tests"], checks["green_tests"]), ("stale", "stale"))
+                path.write_bytes(saved)
+        c.write(self.red / "fixture.json", "{}")
+        self.assertEqual(c.cli("status")["next"], "red-tests")
+
+    def test_green_required_in_both_branches_and_bound_to_current_code(self):
+        self.prepare()
+        c = self.c
+        c.run_red()
+        c.cli("green-tests", ok=False)
+        c.cli("gate", "apply")
+        c.cli("green-tests", ok=False)
+        c.write(c.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
+        self.assertIn("expected GREEN", c.cli("green-tests", ok=False)["error"])
+        self.assertEqual(c.cli("status")["next"], "green-tests")
+        c.cli("gate", "apply")
+        source = c.root / "send.txt"
+        c.write(source, "Sent")
+        feature = c.cli("green-tests")
+        self.assertEqual(feature["next"], "wait-merge")
+        self.assertEqual(feature["checks"]["green_tests"], "pass")
+        c.integrate()
+        c.cli("green-tests", ok=False)
+        c.publish()
+        state = c.cli("status")
+        self.assertEqual((state["next"], state["checks"]["green_tests"]), ("green-tests", "stale"))
+        c.cli("begin", "verify", ok=False)
+        c.write(source, "Pending")
+        c.cli("green-tests", ok=False)
+        for action in ("verify", "certify"):
+            c.cli("gate", action, ok=False)
+        c.write(source, "Sent")
+        release = c.cli("green-tests")
+        self.assertEqual(release["next"], "verify")
+        self.assertNotEqual(feature["green_result"]["run_id"], release["green_result"]["run_id"])
+        # Keep GREEN fixed. Verification must also bind RED directly.
+        engine = fixture.flow.Workflow(c.root, c.change.name)
+        engine.status()
+        before = engine.verify_input()
+        engine.state["red-tests"]["run_id"] = "0" * 32
+        self.assertNotEqual(before, engine.verify_input())
+        self.assertEqual(c.verified("pass")["next"], "certify")
+        c.write(source, "Pending")
+        self.assertEqual(c.cli("status")["next"], "green-tests")
+        c.cli("gate", "certify", ok=False)
+        c.cli("green-tests", ok=False)
+        c.write(source, "Sent")
+        self.assertEqual(c.cli("status")["next"], "green-tests")
+        self.assertEqual(c.cli("green-tests")["next"], "verify")
+        c.verified("pass")
+        self.assertEqual(c.certified()["next"], "release-complete")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable bit")
+    def test_green_detects_disabled_launcher_and_rechecks_after_probing(self):
+        self.prepare()
+        c = self.c
+        launcher = c.root / "start.sh"
+        c.write(launcher, "#!/bin/sh\necho Pending\n")
+        launcher.chmod(0o755)
+        c.write(self.red / "probe.py", """import subprocess
+from pathlib import Path
+TARGETS = {"TP:D1"}
+def up(run_id): pass
+def check(run_id, tp, row):
+    return "Sent", subprocess.check_output(["./start.sh"], text=True).strip()
+def down(run_id):
+    if Path(".work/change").exists():
+        Path("start.sh").chmod(0o644)
+""")
+        c.cli("begin", "red-tests")
+        subprocess.run([sys.executable, "-B", self.red / "run.py"], cwd=c.root, capture_output=True, check=True)
+        c.cli("record", "red-tests")
+        c.cli("gate", "apply")
+        c.write(c.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
+        c.write(launcher, "#!/bin/sh\necho Sent\n")
+        self.assertEqual(c.cli("green-tests")["next"], "wait-merge")
+        launcher.chmod(0o644)
+        self.assertEqual(c.cli("status")["next"], "green-tests")
+        c.cli("green-tests", ok=False)
+        launcher.chmod(0o755)
+        c.write(c.root / ".work/change", "change code during cleanup")
+        self.assertIn("Inputs changed during GREEN", c.cli("green-tests", ok=False)["error"])
+        self.assertEqual(c.cli("status")["checks"]["green_tests"], "missing")
 
     def test_feature_pr_does_not_replace_spec_publication(self):
         c = self.c
@@ -101,6 +220,22 @@ class FeatureApplyTests(unittest.TestCase):
         self.assertFalse(self.red.exists())
         self.assertEqual(c.cli("status")["next"], "feature-pr")
 
+    def test_release_plan_rejects_ignored_red_evidence_after_merge(self):
+        self.prepare()
+        c = self.c
+        c.run_red()
+        c.cli("gate", "apply")
+        c.write(c.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
+        c.implement()
+        c.write(c.root / ".git/info/exclude", "openspec/changes/*/red/\n")
+        c.commit("Omit ignored RED files")
+        c.git("switch", "release/one")
+        c.git("merge", "--no-ff", "feature/one/send", "-m", "Integrate reviewed feature")
+        self.assertTrue((c.change / "red/results.json").is_file())
+        self.assertEqual(c.git("ls-files", "openspec/changes/send/red"), "")
+        with self.assertRaisesRegex(ValueError, "Commit the complete openspec/changes/send/red/"):
+            fixture.flow.release.plan_release(c.root, ["send"], [], [])
+
     def test_untracked_red_evidence_blocks_full_release_after_early_merge(self):
         c = self.c
         c.staged("implementation")
@@ -111,6 +246,7 @@ class FeatureApplyTests(unittest.TestCase):
         c.run_red()
         c.cli("gate", "apply")
         c.write(c.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
+        c.implement()
         c.commit("Implement with ignored probes")
         c.verified("pass")
         c.cli("gate", "certify")

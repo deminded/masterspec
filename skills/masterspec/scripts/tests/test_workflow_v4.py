@@ -243,17 +243,25 @@ class WorkflowTest(unittest.TestCase):
         shutil.rmtree(self.specs / ".work")
         self.commit("publish change")
 
-    def run_red(self, *, register=True):
+    def run_red(self, *, register=True, product="send.txt"):
         folder = self.change / "red"
-        self.write(folder / "probe.py", """TARGETS = {"TP:D1"}
+        self.write(folder / "probe.py", f"""from pathlib import Path
+
+TARGETS = {{"TP:D1"}}
 def up(run_id): pass
-def check(run_id, tp, row): return ("Sent", "Pending")
+def check(run_id, tp, row):
+    product = Path({product!r})
+    return "Sent", product.read_text() if product.exists() else "Pending"
 def down(run_id): pass
 """)
         self.cli("begin", "red-tests")
         subprocess.run([sys.executable, "-B", str(folder / "run.py")], cwd=self.root, check=True, capture_output=True)
         if register:
             self.assertEqual(self.cli("record", "red-tests")["next"], "apply")
+
+    def implement(self):
+        self.write(self.root / "send.txt", "Sent")
+        self.assertEqual(self.cli("green-tests")["checks"]["green_tests"], "pass")
 
     def write_verification(self, checked_input, verdict, evidence):
         self.write(self.change / "implementation-verification.md",
@@ -399,12 +407,14 @@ def down(run_id): pass
         self.publish()
         self.assertEqual(self.cli("status")["next"], "red-tests")
         self.cli("gate", "apply", ok=False)
-        self.run_red()
+        self.run_red(product="../service/main.txt")
         self.commit("Keep RED for the external service")
         self.assertEqual(self.cli("status")["next"], "apply")
         self.cli("gate", "apply")
         self.cli("begin", "verify", ok=False)
         self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
+        self.write(self.root / "../service/main.txt", "Sent")
+        self.cli("green-tests")
         checked_input = self.cli("begin", "verify")["report_inputs"]["verify"]
         self.write_verification(checked_input, "N/A", "no")
         self.assertIn("reconciliation applies", self.cli("record", "verify", "--verdict", "na", ok=False)["error"])
@@ -428,7 +438,7 @@ def down(run_id): pass
         subprocess.run(["git", "-C", str(repo), "add", "main.txt"], check=True)
         subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
                         "commit", "-qm", "unreleased service revision"], check=True)
-        self.assertEqual(self.cli("status")["next"], "verify")
+        self.assertEqual(self.cli("status")["next"], "green-tests")
         self.cli("gate", "archive", ok=False)
         flow.release.start(self.root, "two")
         archived = next((self.changes / "archive").glob("*-send"))
@@ -446,21 +456,25 @@ def down(run_id): pass
         self.planned("implementation")
         self.integrate()
         self.publish()
-        self.run_red()
+        self.run_red(product="../service.py")
         self.commit("Keep RED in the nested project")
         self.cli("gate", "apply")
         self.write(self.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
+        self.write(self.root / "../service.py", "Sent")
+        self.cli("green-tests")
         checked_input = self.cli("begin", "verify")["report_inputs"]["verify"]
         self.write_verification(checked_input, "PASS", "observed")
         self.write(self.changes / ".scratch.txt", "unrelated planning data")
         self.assertEqual(self.cli("record", "verify")["next"], "certify")
         (self.changes / ".scratch.txt").unlink()
+        self.git("add", "../service.py")
+        self.commit("implement local code")
         self.certified()
         self.commit("certify local code")
         self.write(root / "service.py", "revision = 2\n")
         self.git("add", "../service.py")
         self.commit("unreviewed local change")
-        self.assertEqual(self.cli("status")["next"], "verify")
+        self.assertEqual(self.cli("status")["next"], "green-tests")
         with self.assertRaisesRegex(ValueError, "certif"):
             flow.release.start(self.root, "two")
 

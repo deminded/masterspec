@@ -51,10 +51,12 @@ class RedTests(unittest.TestCase):
         self.current = self.root / "current"
         self.current.write_text("-1")
 
-    def launch(self, *args, ok=True):
+    def launch(self, *args, ok=True, error=None):
         process = subprocess.run([sys.executable, "-IB", self.folder / "run.py", *args],
                                  cwd=self.root, capture_output=True, text=True)
         self.assertEqual(process.returncode == 0, ok, process.stdout + process.stderr)
+        if error:
+            self.assertIn(error, process.stderr)
         self.assertFalse((self.root / "started").exists())
         return json.loads(process.stdout) if process.stdout else None
 
@@ -74,6 +76,18 @@ class RedTests(unittest.TestCase):
         self.current.write_text("2")
         self.probe.write_text(PROBE.replace('expected = row["expected"]', 'expected = 2 if tp == "TP:B1" else True'))
         self.launch("--green", ok=False)
+
+    def test_green_rejects_environment_failures_even_with_correct_product(self):
+        self.launch()
+        self.current.write_text("0")
+        for stage, probe, verdict in [
+                ("up", PROBE.replace("write_text(run_id)", "write_text(run_id)\n    return 3"), "NOT CHECKED"),
+                ("down", PROBE + "    return 3\n", "PASS")]:
+            with self.subTest(stage=stage):
+                self.probe.write_text(probe)
+                result = self.launch("--green", ok=False, error="GREEN environment startup or cleanup failed")
+                self.assertEqual(result[stage], 3)
+                self.assertEqual({row["verdict"] for row in result["checks"].values()}, {verdict})
 
     def test_no_false_red_or_stale_success_on_failed_retry(self):
         self.launch()
