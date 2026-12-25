@@ -1,6 +1,7 @@
 """Exercise the same CLI and validators used by the v4 skills."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 from io import StringIO
 import hashlib
@@ -873,6 +874,29 @@ class WorkflowTest(unittest.TestCase):
         journal = json.loads((self.change / ".mspx-state.json").read_text(encoding="utf-8"))
         self.assertEqual([item["verdict"] for item in journal["trail"] if item["step"] == "review"],
                          ["fail", "pass"])
+
+    def test_trail_restores_legacy_attempts_after_checkout_touches_documents(self):
+        self.staged()
+        self.write_route()
+        self.start_review()
+        self.write_review("no")
+        self.cli("record", "review", "--verdict", "fail")
+        self.approved()
+        path = self.change / ".mspx-state.json"
+        journal = json.loads(path.read_bytes())
+        del journal["trail"]
+        self.write(path, json.dumps(journal))
+        # A clone gives both documents a date later than every recorded step.
+        later = datetime.now(timezone.utc).timestamp() + 3600
+        for name in ("proposal.md", "change.md"):
+            os.utime(self.change / name, (later, later))
+        trail = self.cli("status")["trail"]
+        self.assertEqual([(e["step"], e.get("verdict")) for e in trail],
+                         [("proposal", None), ("change", None), ("review", "fail"), ("test-plan", "pass"),
+                          ("review", "pass"), ("approve", "pass")])
+        # The next journal write must keep the same order.
+        self.write(self.change / "tasks.md", "## 1. Plan\n- [ ] Delivery TP:D1\n")
+        self.assertEqual(self.cli("record", "tasks")["trail"][:-1], trail)
 
     def test_trail_reads_legacy_journal_and_rejects_invalid_trail(self):
         self.staged()

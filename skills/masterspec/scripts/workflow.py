@@ -741,8 +741,11 @@ class Workflow:
         for step, present in (("proposal", self.has_proposal), ("change", self.has_change)):
             if present and step not in observed:
                 modified = child(self.change, step + ".md").stat().st_mtime
-                add(dict(step=step, at=datetime.fromtimestamp(modified, timezone.utc).isoformat(), source="artifact"))
-        return [entries[token] for token in sorted(entries, key=lambda token: token[1])]
+                moment = datetime.fromtimestamp(modified, timezone.utc)
+                # Checkout and status rewrites touch mtime; both files precede the first recorded step.
+                moment = min([moment, *(at for _, at, source in entries if source == "record")])
+                add(dict(step=step, at=moment.isoformat(), source="artifact"))
+        return [entries[token] for token in sorted(entries, key=lambda token: (token[1], token[2]))]
 
     def stamp(self, event, fingerprint, verdict="pass", **kwargs):
         trail = self.state["trail"]
