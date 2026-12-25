@@ -89,6 +89,12 @@ class RedTests(unittest.TestCase):
                 self.assertEqual(result[stage], 3)
                 self.assertEqual({row["verdict"] for row in result["checks"].values()}, {verdict})
 
+    def test_interrupted_retry_replaces_previous_red_before_loading_probe(self):
+        self.launch()
+        self.probe.write_text("raise SystemExit(0)")
+        self.launch(ok=False, error="probe.py exited before completing the run")
+        self.assertEqual(red.read_json(self.result), {"run_id": self.plan["run_id"], "mode": "in-progress"})
+
     def test_no_false_red_or_stale_success_on_failed_retry(self):
         self.launch()
         for problem, probe in [

@@ -324,7 +324,15 @@ def code_pathspec(root, project):
     return [".", *exclusions]
 
 
-def code_files(root, project):
+def indexed_entry(record):
+    header, raw = record.split(b"\t", 1)
+    _, mode, oid, stage = header.split()
+    name = os.fsdecode(raw)
+    ensure(stage == b"0", f"Resolve the conflicted Git entry before verification: {name}")
+    return name, mode, oid
+
+
+def code_files(root, project, *, executables=None):
     """Map each code path to its gitlink commit or None for an ordinary file."""
     git_root(root)
     listing = git_output(root, "ls-files", "-z", "-t", "--stage", "--others", "--exclude-standard",
@@ -334,14 +342,10 @@ def code_files(root, project):
         if record.startswith(b"? "):
             entries[os.fsdecode(record[2:])] = None
             continue
-        header, raw = record.split(b"\t", 1)
-        _, mode, oid, stage = header.split()
-        name = os.fsdecode(raw)
-        if mode == b"160000":
-            ensure(stage == b"0", f"Resolve the conflicted submodule entry before verification: {name}")
-            entries[name] = oid.decode("ascii")
-        else:
-            entries[name] = None
+        name, mode, oid = indexed_entry(record)
+        if executables is not None and mode == b"100755":
+            executables.add(name)
+        entries[name] = oid.decode("ascii") if mode == b"160000" else None
     return entries
 
 
@@ -369,20 +373,19 @@ def enclosing_gitlink(root, project):
     return parent, name, indexed_gitlink(parent, name)
 
 
-def source_hash(path):
-    # A launcher can stop working without a byte change. Preserve older non-RED
-    # fingerprints and only use the POSIX executable bit where it is meaningful.
+def source_hash(path, *, indexed_executable=False):
+    # POSIX must catch a local chmod. Windows checkouts only retain +x in Git.
     content = file_hash(path)
-    if os.name == "posix" and path.stat().st_mode & stat.S_IXUSR:
-        return key(content, "+x")
-    return content
+    executable = path.stat().st_mode & stat.S_IXUSR if os.name == "posix" else indexed_executable
+    return key(content, "+x") if executable else content
 
 
 def code_revision(root, project, selected, *, historical=False, with_modes=False):
-    fingerprint = source_hash if with_modes else file_hash
+    executables = set()
+    entries = code_files(root, project, executables=executables if with_modes and os.name != "posix" else None)
     result = []
     materialized = set()
-    for name, oid in sorted(code_files(root, project).items()):
+    for name, oid in sorted(entries.items()):
         item = child(root, *Path(name).parts)
         if oid is not None:
             if not historical and item not in selected and item.exists():
@@ -396,8 +399,11 @@ def code_revision(root, project, selected, *, historical=False, with_modes=False
         elif item.is_dir():
             ensure(item in selected, f"Include nested Git working tree with --code-root: {item}")
             result.append((name, "separate working tree"))
+        elif not item.is_file():
+            result.append((name, None))
         else:
-            result.append((name, fingerprint(item) if item.is_file() else None))
+            content = source_hash(item, indexed_executable=name in executables) if with_modes else file_hash(item)
+            result.append((name, content))
     if materialized:
         # Check all populated unselected checkouts in one call, overriding local ignore settings.
         changed = git_output(root, "diff-files", "-z", "--name-only", "--ignore-submodules=none",
@@ -984,12 +990,18 @@ class Workflow:
     def red_files(self, *, probes_only=False):
         folder = child(self.change, "red")
         generated = {"run.py", "plan.json", "results.json"}
+        executables = set()
+        if os.name != "posix" and folder.is_dir():
+            listing = git_output(folder, "ls-files", "-z", "-t", "--stage", "--", ".")
+            entries = map(indexed_entry, listing.split(b"\0")[:-1])
+            executables = {name for name, mode, _ in entries if mode == b"100755"}
         manifest = {}
         for path in files(folder):
             name = path.relative_to(folder).as_posix()
             if name == "README.md" or (probes_only and name in generated):
                 continue
-            manifest[name] = file_hash(path) if name in generated else source_hash(path)
+            manifest[name] = (file_hash(path) if name in generated else
+                              source_hash(path, indexed_executable=name in executables))
         return manifest
 
     def red_binding(self, manifest, baseline):

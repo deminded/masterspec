@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 spec = spec_from_file_location("feature_fixture", Path(__file__).with_name("test_change_summary.py"))
@@ -207,6 +209,28 @@ def down(run_id):
         c.verified("pass")
         self.assertEqual(c.certified()["next"], "release-complete")
 
+    @unittest.skipUnless(os.name == "posix", "Simulate a Windows checkout of a POSIX baseline")
+    def test_windows_uses_indexed_executable_mode_for_probes_and_code(self):
+        self.prepare()
+        c = self.c
+        probe = "openspec/changes/send/red/up.sh"
+        for name in (probe, "start.sh"):
+            c.write(c.root / name, "#!/bin/sh\nexit 0\n")
+            (c.root / name).chmod(0o755)
+        c.run_red()
+        c.commit("Track executable launchers")
+        for name in (probe, "start.sh"):
+            (c.root / name).chmod(0o644)
+        self.assertEqual(c.cli("status")["checks"]["red_tests"], "stale")
+        windows = SimpleNamespace(**vars(os))
+        windows.name = "nt"
+        with patch.object(fixture.flow, "os", windows):
+            self.assertEqual(c.cli("status")["checks"]["red_tests"], "pass")
+            for name in (probe, "start.sh"):
+                c.git("update-index", "--chmod=-x", name)
+                self.assertEqual(c.cli("status")["checks"]["red_tests"], "stale")
+                c.git("update-index", "--chmod=+x", name)
+
     @unittest.skipUnless(os.name == "posix", "POSIX executable bit")
     def test_green_detects_disabled_launcher_and_rechecks_after_probing(self):
         self.prepare()
@@ -277,14 +301,17 @@ def down(run_id):
         c.cli("gate", "apply")
         c.write(c.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
         c.implement()
-        c.commit("Implement with ignored probes")
+        c.git("add", ".gitignore", "send.txt")
+        c.git("commit", "-qm", "Implement with ignored probes")
         c.verified("pass")
         c.cli("gate", "certify")
         c.write(c.change / "certification-report.md", "certification: full\nEVIDENCE: checks\n")
         error = c.cli("record", "certify", ok=False)["error"]
         self.assertIn("Commit the complete", error)
         c.git("add", "-f", "openspec/changes/send/red")
-        c.commit("Include RED evidence")
+        c.git("commit", "-qm", "Include RED evidence without the journal entry")
+        self.assertIn("Commit the RED receipt", c.cli("record", "certify", ok=False)["error"])
+        c.commit("Include RED receipt")
         self.assertEqual(c.certified()["next"], "release-complete")
         (self.red / "results.json").unlink()
         self.assertEqual(c.cli("status")["next"], "red-tests")
