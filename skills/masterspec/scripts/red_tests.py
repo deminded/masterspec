@@ -114,7 +114,7 @@ def save(path, data):
         tmp.unlink(missing_ok=True)
 
 
-def main():
+def main(result_stream):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--green", action="store_true")
     green = parser.parse_args().green
@@ -145,7 +145,7 @@ def main():
             raise ValueError("probe.py exited before completing the run") from exc
     if not green:
         save(output, result)
-    print(encode(result))
+    print(encode(result), file=result_stream)
     if not green:
         validate(plan, result)
         return
@@ -159,6 +159,10 @@ def main():
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     try:
-        main()
+        # redirect_stdout only affects Python. Reserve the original stdout for
+        # one JSON result and give subprocesses the diagnostic stream on fd 1.
+        with os.fdopen(os.dup(1), "w", encoding="utf-8") as result_stream:
+            os.dup2(2, 1)
+            main(result_stream)
     except (KeyError, OSError, TypeError, ValueError) as error:
         sys.exit(str(error))

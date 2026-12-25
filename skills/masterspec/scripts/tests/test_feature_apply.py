@@ -68,6 +68,36 @@ class FeatureApplyTests(unittest.TestCase):
         self.assertEqual(c.cli("status")["next"], "design")
         c.cli("gate", "apply", ok=False)
 
+    def test_probe_subprocess_logs_do_not_break_green_registration(self):
+        self.prepare()
+        c = self.c
+        c.write(self.red / "probe.py", """import subprocess, sys
+from pathlib import Path
+
+TARGETS = {"TP:D1"}
+def command(stage):
+    subprocess.run([sys.executable, "-c", "import sys; print(sys.argv[1])", stage], check=True)
+def up(run_id):
+    command("starting service")
+def check(run_id, tp, row):
+    command("checking service")
+    return "Sent", Path("status.txt").read_text()
+def down(run_id):
+    command("stopping service")
+""")
+        product = c.root / "status.txt"
+        c.write(product, "Pending")
+        c.cli("begin", "red-tests")
+        red = subprocess.run([sys.executable, "-B", self.red / "run.py"], cwd=c.root, capture_output=True, check=True)
+        c.cli("record", "red-tests")
+        c.cli("gate", "apply")
+        c.write(product, "Sent")
+        c.write(c.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
+        green = c.cli("green-tests")
+        self.assertEqual((green["next"], green["checks"]["green_tests"]), ("wait-merge", "pass"))
+        self.assertEqual(json.loads(red.stdout), json.loads((self.red / "results.json").read_bytes()))
+        self.assertEqual(red.stderr.splitlines(), [b"starting service", b"checking service", b"stopping service"])
+
     def test_ticket_binds_one_run_plan_probe_and_code(self):
         self.prepare()
         c = self.c
