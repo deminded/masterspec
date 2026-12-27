@@ -42,6 +42,7 @@ import change_test_plan
 import red_tests
 import spec_compatibility as compatibility
 import test_links
+import drift
 import release_scope
 
 SCHEMA = scope.PROJECT_SCHEMA
@@ -1369,7 +1370,10 @@ class Workflow:
         revisions = previous.get("code_revisions", [])
 
         def matches(files):
-            return key(*reports, files, revisions) == previous["inputs"]
+            fingerprint = key(*reports, files, revisions)
+            if previous.get("drift") is not None:
+                fingerprint = key(fingerprint, previous["drift"])
+            return fingerprint == previous["inputs"]
 
         if matches(basis):
             return previous["verdict"], None
@@ -1731,7 +1735,7 @@ class Workflow:
             return dict(change=self.name, schema=self.schema, next="use-original-version",
                         message="No explicit v4 schema; use the original workflow of this package")
         self.inputs(strict=False)
-        return self.snapshot()
+        return dict(self.snapshot(), drift=drift.cached(self.root))
 
     def use_review_format(self):
         if self.state.get("review_format") not in ROUTED:
@@ -1856,6 +1860,7 @@ class Workflow:
                      evidence_scenarios=completeness["evidence_scenarios"])
             ensure(not completeness["errors"], "Release coverage blocked:\n" + "\n".join(completeness["errors"]))
         if action == "certify":
+            s["drift"] = drift.check(self)
             self.state["certify_ticket"] = key(self.verify_input(), self.report_hash("verify"), self.certification_basis())
         return dict(s, next_action=action)
 
@@ -1894,9 +1899,14 @@ class Workflow:
             ensure(self.state["certify_ticket"] == key(vi, self.report_hash("verify"), self.certification_basis()),
                    "Certification inputs changed during validation")
             revisions = self.committed_code_revisions()
+        drift_receipt = drift.certify(self, revisions) if verdict == "pass" else None
+        fingerprint = key(vi, self.report_hash("verify"), self.report_hash("certify"), self.certification_basis(), revisions)
+        if drift_receipt is not None:
+            fingerprint = key(fingerprint, drift_receipt)
         self.set_lifecycle("Реализовано" if verdict == "pass" else "Применено, не сертифицировано")
-        self.stamp("certify", key(vi, self.report_hash("verify"), self.report_hash("certify"), self.certification_basis(), revisions),
-                   verdict, layers=layers, code_revisions=revisions,
+        self.stamp("certify", fingerprint, verdict, layers=layers,
+                   drift=drift_receipt, code_revisions=revisions,
+                   coverage=completeness if verdict == "pass" else None,
                    passports={p: self.master_files[p] for p in self.passports})
         del self.state["certify_ticket"]
 
@@ -2073,8 +2083,11 @@ def main(argv=None):
             p.add_argument("event", choices=(*REPORT, "approve", "feature-pr", "red-tests"))
             p.add_argument("--verdict", choices=("pass", "fail", "partial", "na"), default="pass")
             p.add_argument("--basis", default="")
+    drift.add_parser(verbs)
     args = parser.parse_args(argv)
     try:
+        if args.verb == "drift":
+            return drift.run(args)
         flow = Workflow(args.root, args.change)
         if args.verb == "new":
             result = flow.new(args.route, args.code_root)
@@ -2125,6 +2138,8 @@ def main(argv=None):
                     result = flow.gate(args.action)
                 else:
                     result = flow.snapshot()
+                    if args.verb == "record" and args.event == "certify":
+                        result["drift"] = drift.cached(flow.root)
                     if green_result is not None:
                         result["green_result"] = green_result
                 if args.verb != "gate" or reserving or (args.action == "apply" and flow.needs_red()):
