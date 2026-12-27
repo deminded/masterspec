@@ -52,6 +52,28 @@ class UpgradeTests(unittest.TestCase):
         self.assertFalse(self.map.parent.exists())
         self.assertEqual(self.plan(approve=original["fingerprint"])["result"], "already-applied")
 
+    def test_owner_confirmed_alg_and_rule(self):
+        c = self.c
+        algorithm = c.specs / "02-specifications/03-algorithms/alg-pagination.md"
+        c.write(algorithm, "---\ntype: algorithm\nform: procedural\n---\n## Правила\n7. Лимит размера страницы — 100.\n")
+        c.write(c.specs / "04-decisions/adr-pages.md", "---\ntype: adr\nstatus: accepted\n---\n# Pages")
+        c.write(c.specs / "02-specifications/08-test-cases/tc-int-check.md", "-> alg-pagination#rule-7\n")
+        c.commit("pagination")
+        plan = self.plan("alg-review")
+        self.assertTrue(plan["algorithms"]["alg-pagination"]["used_by"])
+        self.assertTrue(plan["debt"])
+        decision = {"algorithms": {"alg-pagination": {"basis": "business", "basis_ref": "adr-pages"}}}
+        plan = self.plan("alg-review", decisions=decision)
+        self.assertFalse(plan["blockers"])
+        snapshot = upgrade.spec_slice(c.specs, review=True)
+        path = algorithm.relative_to(c.specs).as_posix()
+        updated = snapshot | {path: upgrade._header(snapshot[path], **decision["algorithms"]["alg-pagination"])}
+        self.assertEqual(check_algorithms(updated, snapshot), ([], []))
+        self.assertIn("basis", str(check_algorithms(snapshot, updated)[0]))
+        removed = updated | {path: updated[path].split(b"7.")[0]}
+        self.assertIn("alg-pagination#rule-7", str(check_algorithms(removed, updated)[0]))
+        self.assertTrue(algorithm.exists())
+
     def test_old_nonempty_map_certificate_hotfix_successor_and_first_sync(self):
         c = self.c
         workflow.release.feature(c.root, "send")

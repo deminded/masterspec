@@ -2,7 +2,7 @@
 from pathlib import Path
 import os
 
-from algorithm_basis import fields
+from algorithm_basis import check_algorithms, fields
 from change_projection import SCOPE, project_plan, spec_slice
 from scenario_coverage import affected_scenarios, check_completeness
 
@@ -68,6 +68,9 @@ def assessment(flow, before=None, after=None):
     else:
         package_affected.update(affected)
     errors, debt = check_completeness(live, affected, changed=changed)
+    alg_errors, alg_debt = check_algorithms(live, initial)
+    errors.extend(alg_errors)
+    debt.extend(alg_debt)
     for path in changed:
         if path in live and path.endswith(".md") and Path(path).name.startswith("api-"):
             old = fields(initial.get(path, b"")).get("legacy_code_enum", [])
