@@ -42,6 +42,7 @@ import change_test_plan
 import red_tests
 import spec_compatibility as compatibility
 import test_links
+import release_scope
 
 SCHEMA = scope.PROJECT_SCHEMA
 PLAN_FORMAT = 4
@@ -265,6 +266,23 @@ def git_output(root, *args):
     proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
     ensure(proc.returncode == 0, proc.stderr.decode(errors="replace").strip() or "git failed")
     return proc.stdout
+
+
+def sync_baseline(root, receipt, path, prefix):
+    sha = receipt["baseline_sha"]
+    ensure(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha), "Invalid sync baseline revision")
+    spec = f"{sha}:{prefix}openspec/specs/{path}"
+    expected = receipt["before"][path]
+    data = git_output(root, "cat-file", "--filters", spec)
+    if digest(data) == expected:
+        return data
+    # A different checkout may have normalized the original line endings.
+    blob = git_output(root, "cat-file", "blob", spec)
+    lf = blob.replace(b"\r\n", b"\n")
+    for candidate in (blob, lf, lf.replace(b"\n", b"\r\n")):
+        if digest(candidate) == expected:
+            return candidate
+    raise Blocked(f"Cannot reproduce sync baseline for {path}")
 
 
 def repo_root(path):
@@ -1258,26 +1276,10 @@ class Workflow:
         """Recover this package's own norms, retirements and cases, including omitted mappings."""
         sync = receipts[self.name]
         before, published = {}, {}
-        prefix = None
+        prefix = os.fsdecode(git_output(self.root, "rev-parse", "--show-prefix")).rstrip("\r\n")
 
         def baseline(receipt, path):
-            nonlocal prefix
-            sha = receipt["baseline_sha"]
-            ensure(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha), "Invalid sync baseline revision")
-            if prefix is None:
-                prefix = os.fsdecode(git_output(self.root, "rev-parse", "--show-prefix")).rstrip("\r\n")
-            spec = f"{sha}:{prefix}openspec/specs/{path}"
-            expected = receipt["before"][path]
-            data = git_output(self.root, "cat-file", "--filters", spec)
-            if digest(data) == expected:
-                return data
-            # A different checkout may have normalized the original line endings.
-            blob = git_output(self.root, "cat-file", "blob", spec)
-            lf = blob.replace(b"\r\n", b"\n")
-            for candidate in (blob, lf, lf.replace(b"\n", b"\r\n")):
-                if digest(candidate) == expected:
-                    return candidate
-            raise Blocked(f"Cannot reproduce sync baseline for {path}")
+            return sync_baseline(self.root, receipt, path, prefix)
 
         order = list(receipts)
         following = order[order.index(self.name) + 1:]
@@ -1744,8 +1746,9 @@ class Workflow:
                "Check change coverage before synchronization")
         _, _, before, after = checked_review_plan(self.change, self.specs, expected_change=self.change_text,
                                                   full_snapshot=True)
-        errors = self.route_run["errors"].copy()
-        warnings = []
+        completeness = release_scope.assessment(self, before, after)
+        errors = self.route_run["errors"].copy() + completeness["errors"]
+        warnings = completeness["debt"].copy()
         bindings = {}
         if not self.uses_test_plan:
             errors.extend(check_coverage(before, after, self.route_text))
@@ -1766,7 +1769,9 @@ class Workflow:
                                   and (p in self.plan_sources or before.get(p) != data)},
                     }
         assessed = self.uses_test_plan and include_test_plan
-        return dict(route_run=self.route_run, clauses=coverage_keys(before, after, legacy=not self.uses_test_plan),
+        return dict(route_run=self.route_run, affected_scenarios=completeness["affected"],
+                    evidence_scenarios=completeness["evidence_scenarios"],
+                    coverage_debt=completeness["debt"], clauses=coverage_keys(before, after, legacy=not self.uses_test_plan),
                     coverage=COVERAGE if assessed and not errors else None,
                     coverage_note=COVERAGE_NOTE if assessed else None, plan_bindings=bindings,
                     warnings=list(dict.fromkeys(warnings)), errors=list(dict.fromkeys(errors)))
@@ -1845,9 +1850,22 @@ class Workflow:
             self.state["sync_ticket"] = {"subject": self.sync_subject(), "files": self.master_files, "checks": s["checks"],
                                          "baseline_sha": baseline, "status": self.lifecycle,
                                          "allowed": sorted(allowed), "dirty": sorted(dirty)}
+        if action in ("verify", "certify"):
+            completeness = release_scope.assessment(self)
+            s.update(affected_scenarios=completeness["affected"], coverage_debt=completeness["debt"],
+                     evidence_scenarios=completeness["evidence_scenarios"])
+            ensure(not completeness["errors"], "Release coverage blocked:\n" + "\n".join(completeness["errors"]))
         if action == "certify":
             self.state["certify_ticket"] = key(self.verify_input(), self.report_hash("verify"), self.certification_basis())
         return dict(s, next_action=action)
+
+    def check_layer(self, layer, completeness):
+        args = [self.specs, "--layer", layer, "--affected", json.dumps(completeness["affected"])]
+        if layer == "code":
+            args.extend(["--evidence-affected", json.dumps(completeness["evidence_scenarios"])])
+            args.extend(["--project", self.root, "--verify-report", child(self.change, REPORT["verify"])])
+            args.extend("--code-root=" + root for root in self.code_roots)
+        self.validate("check-operational-envelope.py", args)
 
     def certify(self, verdict):
         ensure(verdict in ("pass", "partial"), "Certification verdict must be pass or partial")
@@ -1867,6 +1885,8 @@ class Workflow:
         if verdict == "pass":
             if self.needs_red():
                 self.require_committed_red()
+            completeness = release_scope.assessment(self)
+            ensure(not completeness["errors"], "Release coverage blocked:\n" + "\n".join(completeness["errors"]))
             for layer in layers:
                 self.validate("check-operational-envelope.py", [self.specs, "--layer", layer])
             self.inputs()
