@@ -34,8 +34,8 @@ def _read_file(path: Path, info) -> bytes:
         return stream.read()
 
 
-def read_snapshot(root: Path, layer: str = "spec") -> Snapshot:
-    """Read only normative Markdown and declared API contracts, never plans or code."""
+def read_snapshot(root: Path, layer: str = "spec", *, decisions=False) -> Snapshot:
+    """Read only normative Markdown and declared scenario/API sidecars, never plans or code."""
     root = safe_path(root)
     if not root.is_dir():
         raise ValueError(f"missing factory: {root}")
@@ -53,7 +53,7 @@ def read_snapshot(root: Path, layer: str = "spec") -> Snapshot:
             name = path.relative_to(root).as_posix()
             data = _read_file(path, info)
             snapshot[name] = data
-            if name.startswith("02-specifications/04-apis/"):
+            if name.startswith(("02-specifications/04-apis/", "02-specifications/02-scenarios/")):
                 machine = declared_review_sidecar(data)
                 if machine:
                     sidecar = path.with_name(machine)
@@ -63,7 +63,10 @@ def read_snapshot(root: Path, layer: str = "spec") -> Snapshot:
                         return  # check_target reports a missing operation contract at its use site
                     snapshot[sidecar.relative_to(root).as_posix()] = _read_file(sidecar, machine_info)
 
-    for directory in ("01-requirements", "02-specifications"):
+    directories = ["01-requirements", "02-specifications"]
+    if decisions:
+        directories.append("04-decisions")
+    for directory in directories:
         if safe_path(root / directory).exists():
             visit(root / directory)
         if layer == "req":

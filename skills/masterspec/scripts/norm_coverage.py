@@ -22,7 +22,7 @@ FAULT = rf"tc-flt-{SLUG}/FLT-[A-Z0-9]+(?:-[A-Z0-9]+)*"
 # All Unicode space separators, but never a newline or a structural break.
 ARROW = r"(?:->|→)[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]*`?"
 CLAUSE = (rf"(?:fn-{SLUG}#(?:AC-{IDENTIFIER}|A[0-9]+)|nfr-{SLUG}#NFR-{IDENTIFIER}|"
-          rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#branch-[0-9]+)")
+          rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#(?:branch-[0-9]+|transition-[A-Za-z0-9][A-Za-z0-9_-]*))")
 DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
 STEP = re.compile(rf"(tc-(?:acc|int)-{SLUG})#({STEP_ID})")
 ANCHOR = re.compile(r"<!--[ \t]*step:([a-z][a-z0-9-]*)[ \t]*-->")
@@ -31,7 +31,7 @@ ANCHOR = re.compile(r"<!--[ \t]*step:([a-z][a-z0-9-]*)[ \t]*-->")
 DELIMITER = r"\s*(?:[:|—]|–(?!\d)|[.-](?=\s|$))\s*"
 # Only sentence punctuation may follow an address before a token boundary.
 END = r"(?=[\x60*.,;:!?)…»\]}]*(?:\s|$|\|))"
-FAULT_SOURCE = re.compile(rf"{ARROW}((?:scn|alg|api)-{SLUG}(?:[#/][a-zA-Z0-9][a-zA-Z0-9_.-]*?)?){END}")
+FAULT_SOURCE = re.compile(rf"{ARROW}((?:scn|alg|api|nfr|rules)-{SLUG}(?:[#/][a-zA-Z0-9][a-zA-Z0-9_.-]*?)?){END}")
 EVIDENCE = re.compile(rf"{ARROW}({CLAUSE}|{FAULT}){END}")
 REFERENCE = re.compile(rf"{ARROW}([^\s|]+)")
 BDD = re.compile(r"^[-+*]\s+(?:Дано|Когда|Тогда|Если|И|Given|When|Then|And)\b\s*:?\s*", re.I)
@@ -275,6 +275,9 @@ def _citation(tail: str) -> bool:
 
 
 def definition_error(key: str, statement: str) -> str | None:
+    if key.startswith("scn-") and "#transition-" in key:
+        # This statement may be an XML element. The ID is resolved by the notation parser.
+        return None if statement else f"incomplete transition: {key}"
     # A placeholder on the first line cannot be rescued by a later note.
     kind = "acceptance criterion" if key.startswith("fn-") else "clause"
     message = f"incomplete {kind}: {key}"
@@ -425,6 +428,16 @@ def _norm_sections(slug: str, data: bytes):
     return sections, ids
 
 
+def transition_clauses(snapshot: Snapshot, path: str) -> dict[str, str]:
+    from scenario_notation import parse_scenario
+
+    slug = PurePosixPath(path).stem
+    if path not in snapshot or not re.search(rb"(?m)^notation:.*(workflow|sequence|bpmn|pull-rules)", snapshot[path]):
+        return {}
+    scenario = parse_scenario(snapshot, path)
+    return {f"{slug}#{key}": text for key, text in scenario.outcomes.items()}
+
+
 def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None = None,
                    *, legacy=False) -> dict[str, str]:
     """4.2 covers both revisions of each changed section. Whole-file deletions belong to §2.3."""
@@ -460,6 +473,20 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
                 changes[key] = "modified" if path in baseline else "added"
             else:
                 changes[key] = "removed" if key not in current else "modified" if key in prior else "added"
+    # Diagram content can change without a byte changing in its companion.
+    for path, data in after.items():
+        owner = PurePosixPath(path)
+        if not path.endswith(".md") or not owner.stem.startswith("scn-"):
+            continue
+        if data == baseline.get(path):
+            name = declared_review_sidecar(data)
+            if not name or baseline.get(str(owner.with_name(name))) == after.get(str(owner.with_name(name))):
+                continue
+        old = transition_clauses(baseline, path)
+        new = transition_clauses(after, path)
+        for key in old.keys() | new.keys():
+            if old.get(key) != new.get(key):
+                changes[key] = "removed" if key not in new else "modified" if key in old else "added"
     return changes
 
 
@@ -742,7 +769,7 @@ def fault_sources(after: Snapshot, ref: str, tc: str, *, plan=False) -> list[str
         raise ValueError(f"{ref}: missing observable fault outcome")
     sources = FAULT_SOURCE.findall(basis)
     if not sources or list(bad_references(basis)):
-        raise ValueError(f"{ref}: expected a fault outcome source in scn, alg or api")
+        raise ValueError(f"{ref}: expected a fault outcome source in scn, alg, api, nfr or rules")
     return sources
 
 
@@ -805,6 +832,8 @@ class SourceIndex:
                     self._clauses[slug] = dict.fromkeys(keys, "")
                 else:
                     self._clauses[slug] = clauses(slug, self.data[path], reject_duplicates=True)
+                if slug.startswith("scn-"):
+                    self._clauses[slug].update(transition_clauses(self.data, path))
         return self._clauses[slug]
 
     def active_source(self, ref: str, factory: str | None = None, *, kind: str = "source") -> dict:
@@ -843,7 +872,7 @@ class SourceIndex:
             if point not in self._operations[slug]:
                 raise ValueError(f"unresolved API operation: {target}")
         elif (slug.startswith(("nfr-", "rules-")) or (slug.startswith("alg-") and point.startswith("rule-"))
-              or (slug.startswith("scn-") and point.startswith("branch-"))
+              or (slug.startswith("scn-") and point.startswith(("branch-", "transition-")))
               or (slug.startswith("fn-") and re.match(r"AC-|A\d", point))):
             try:
                 self.check_clause(slug + "#" + point)
