@@ -121,6 +121,30 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(upgrade.stamp(c.root)["meta_model_version"], "4.0")
             self.assertEqual(c.cli("status")["next"], "release-complete")
 
+    def test_owner_grants_enum_exception_until_removed(self):
+        c = self.c
+        api = c.specs / "02-specifications/04-apis/external/api-demo.md"
+        c.write(api, "---\ntype: api\ncontract_origin: authored\nsidecar_format: openapi-3.1\n"
+                "sidecar: api-demo.openapi.yaml\n---\n## Business-reject codes\n- **Business-reject codes:** OLD\n")
+        schema = {"type": "object", "properties": {"code": {"type": "string", "enum": ["OLD"]}}}
+        machine = api.with_suffix(".openapi.yaml")
+        c.write(machine, json.dumps({"openapi": "3.1.0", "paths": {"/x": {"get": {
+            "operationId": "ask", "responses": {"400": {"content": {"application/json": {"schema": schema}}}}}}}}))
+        blocked = self.plan()
+        self.assertIn("ask", str(blocked["blockers"]))
+        choice = {"contracts": {"api-demo": {"keep_enum": ["ask"]}}}
+        plan, edits = upgrade.preview(c.root, "drop-codemap", choice)
+        self.assertFalse(plan["blockers"])
+        upgraded = edits[api.relative_to(c.specs).as_posix()]
+        self.assertIn("| ask | OLD | /paths/~1x", upgraded.decode())
+        self.assertEqual(fields(upgraded)["legacy_code_enum"], ["ask"])
+        self.assertNotIn(machine.relative_to(c.specs).as_posix(), edits)
+        block = dict(field="legacy_code_enum", before="[ask]", after="[]")
+        cleared = update_ownership(upgraded, block, [])
+        self.assertEqual(fields(cleared)["legacy_code_enum"], [])
+        with self.assertRaisesRegex(ValueError, "only be removed"):
+            update_ownership(cleared, dict(block, before="[]", after="[ask]"), [])
+
     def test_old_test_link_needs_matching_case_and_test_file(self):
         c = self.c
         trace = self.map.parent / "trace-demo.md"

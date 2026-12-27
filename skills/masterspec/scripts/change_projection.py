@@ -312,7 +312,8 @@ def update_ownership(data: bytes, block: dict, added: list) -> bytes:
     import yaml
 
     name = SCOPE.literal(block["field"])
-    require(name in {"contract_origin", "contract_source"}, f"unsupported set-frontmatter field: {name}")
+    require(name in {"contract_origin", "contract_source", "legacy_code_enum"},
+            f"unsupported set-frontmatter field: {name}")
     text = data.decode("utf-8-sig")
     match = re.match(r"\A---\r?\n(.*?)^---[ \t]*(?:\r?\n|$)", text, re.M | re.S)
     require(match is not None, "missing YAML header for set-frontmatter")
@@ -334,6 +335,11 @@ def update_ownership(data: bytes, block: dict, added: list) -> bytes:
         require(old == "imported" and new == "authored" and basis and basis[1] in decisions,
                 "adopting contract_origin requires imported -> authored and a declared DR in this change")
         value = "authored"
+    elif name == "legacy_code_enum":
+        require(metadata.get("type") == "api" and isinstance(new, list) and isinstance(old, list)
+                and all(isinstance(op, str) for op in old + new) and len(new) == len(set(new))
+                and set(new) < set(old), "legacy_code_enum exceptions can only be removed")
+        value = json.dumps(new, ensure_ascii=False)
     else:
         require(metadata.get("contract_origin") == "imported" and isinstance(new, dict) and
                 all(isinstance(new.get(k), str) and new[k].strip() for k in ("uri", "revision", "sha256")) and
