@@ -1,4 +1,4 @@
-"""Project-local state and revision gates for the MasterSpec 4 GigaCode skills."""
+"""Project-local state and revision gates for the MasterSpec 5 GigaCode skills."""
 
 from __future__ import annotations
 
@@ -324,7 +324,7 @@ def passport_stamp(content, *, legacy=False):
     mask = rb"(?m)^(?:updated|meta_model_version):[^\r\n]*(?:\r?\n|$)"
     semantic = digest(content[:header.start(2)] + re.sub(mask, b"", body) + content[header.end(2):])
     valid = (len(re.findall(rb"(?m)^updated:", body)) == len(re.findall(rb"(?m)^meta_model_version:", body)) == 1
-             and str(fields.get("meta_model_version")) == "3.0" and
+             and str(fields.get("meta_model_version")) in {"3.0", "4.0"} and
              re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(fields.get("updated"))) is not None)
     if valid:
         try:
@@ -470,6 +470,7 @@ class Workflow:
         return sorted(roots)
 
     def new(self, route, code_roots=None):
+        release.require_current(release.registry(self.root))
         branch = release.context(self.root, self.name, {})
         ensure(branch["role"] == "feature",
                f"Switch to the feature branch for {self.name}, or create it from its release branch with "
@@ -808,7 +809,13 @@ class Workflow:
         return item["verdict"]
 
     def report_hash(self, event):
-        return digest(optional(child(self.change, REPORT[event])))
+        raw = optional(child(self.change, REPORT[event]))
+        if event == "verify" and b"OE-RUN-SHA256:" in raw:
+            declared = re.findall(rb"(?m)^OE-RUN-SHA256:[ \t]*([a-f0-9]{64})[ \t]*\r?$", raw)
+            actual = digest(optional(child(self.change, "oe-runs.json")).replace(b"\r\n", b"\n"))
+            if declared != [actual.encode()]:
+                return key(digest(raw), "stale OE run", actual)
+        return digest(raw)
 
     def sync_evidence(self):
         return key(self.report_hash("sync"),
@@ -1249,15 +1256,23 @@ class Workflow:
                 return False
             if git_output(self.root, "diff", "--name-only", "HEAD", "--", path).strip():
                 return False
-        return not dirty_specs(self.root).intersection(receipt["before"])
+        # A release-wide stamp may follow a package that published the passport.
+        # Require the committed passport to have exactly the same normative body.
+        for path in dirty_specs(self.root).intersection(receipt["before"]):
+            semantic, stamped = self.passports.get(path, (None, False))
+            if not stamped:
+                return False
+            committed = git_output(self.root, "cat-file", "--filters", "HEAD:./openspec/specs/" + path)
+            if passport_stamp(committed)[0] != semantic:
+                return False
+        return True
 
     def verify_input(self, receipts=None, *, legacy=False):
         if receipts is None:
             receipts = self.release_progress()[0]
-        codemap = {p.relative_to(self.specs).as_posix(): file_hash(p)
-                   for p in files(child(self.specs, "03-codemap"))}
+        historical = getattr(self, "_historical_inputs", ())
         inputs = key(self.sync_subject(), {n: x["inputs"] for n, x in receipts.items()},
-                     self.checkboxes, codemap, self.code_fingerprint())
+                     self.checkboxes, *historical, self.code_fingerprint())
         if self.test_bases is not None:
             cases = {p: h for p, h in self.master_files.items() if Path(p).name.startswith("tc-")}
             inputs = key(inputs, self.test_bases, cases)
@@ -1394,7 +1409,7 @@ class Workflow:
         return "stale", "Certification inputs changed. Inspect the reports and normative files, then repeat certification."
 
     def may_skip_code(self):
-        if self.route != "spec-only" or any(files(child(self.specs, "03-codemap"))):
+        if self.route != "spec-only":
             return False
         source = repo_root(self.root)
         selected = [(self.root / r).resolve() for r in self.code_roots]
@@ -1425,17 +1440,30 @@ class Workflow:
                 return False
             if "project_gitlink" in row:
                 pin_path = row["project_gitlink"]
-                if (not selected[name].is_relative_to(local) or
+                from factory_upgrade import certificate_commit
+                rev = certificate_commit(self, cert)
+                pin = git_output(local, "--literal-pathspecs", "ls-tree", "-z", rev, "--", pin_path)
+                staged = git_output(local, "--literal-pathspecs", "diff", "--cached", "--name-only",
+                                    "--ignore-submodules=none", "HEAD", "--", pin_path)
+                if (not selected[name].is_relative_to(local) or staged or
                         selected[name].relative_to(local).as_posix() != pin_path or
-                        indexed_gitlink(local, pin_path) != row["commit"]):
+                        not pin.startswith(b"160000 commit " + row["commit"].encode() + b"\t")):
                     return False
             elif selected[name] != local and selected[name].is_relative_to(local):
                 # A pre-gitlink certificate did not bind this child to the owning release's pin.
                 if indexed_gitlink(local, selected[name].relative_to(local).as_posix()):
                     return False
-            revisions[name] = (code_revision(local, self.root, selected.values(), historical=True, with_modes=self.needs_red())
-                               if selected[name] == local else row["content_sha256"])
+            # The original certificate binds the root, Git SHA and checkout hash.
+            # A hotfix committed above that SHA belongs to the next release.
+            if selected[name] == local:
+                if release.git(local, "merge-base", "--is-ancestor", row["commit"], "HEAD",
+                               allow_failure=True).returncode:
+                    return False
+            revisions[name] = row["content_sha256"]
         self.code = key(sorted(revisions.items()))
+        if "formula" not in cert:
+            from factory_upgrade import historical_inputs
+            self._historical_inputs = historical_inputs(self, cert)
         return self.snapshot()["next"] == "release-complete"
 
     def rollover_ready(self):
@@ -1884,7 +1912,7 @@ class Workflow:
         layers = ["req"]
         if self.route == "implementation" or child(self.specs, "02-specifications").is_dir():
             layers.append("spec")
-        if self.route == "implementation" or any(files(child(self.specs, "03-codemap"))):
+        if self.route == "implementation":
             layers.append("code")
         revisions = []
         if verdict == "pass":
@@ -1893,7 +1921,7 @@ class Workflow:
             completeness = release_scope.assessment(self)
             ensure(not completeness["errors"], "Release coverage blocked:\n" + "\n".join(completeness["errors"]))
             for layer in layers:
-                self.validate("check-operational-envelope.py", [self.specs, "--layer", layer])
+                self.check_layer(layer, completeness)
             self.inputs()
             vi = self.verify_input()
             ensure(self.state["certify_ticket"] == key(vi, self.report_hash("verify"), self.certification_basis()),
@@ -1904,7 +1932,7 @@ class Workflow:
         if drift_receipt is not None:
             fingerprint = key(fingerprint, drift_receipt)
         self.set_lifecycle("Реализовано" if verdict == "pass" else "Применено, не сертифицировано")
-        self.stamp("certify", fingerprint, verdict, layers=layers,
+        self.stamp("certify", fingerprint, verdict, formula=5, layers=layers,
                    drift=drift_receipt, code_revisions=revisions,
                    coverage=completeness if verdict == "pass" else None,
                    passports={p: self.master_files[p] for p in self.passports})
@@ -1998,6 +2026,8 @@ class Workflow:
                 if self.uses_test_plan and verdict != "fail":
                     self.check_published_plan()
                 warnings = []
+                if verdict == "pass" and self.route == "implementation":
+                    self.check_layer("code", release_scope.assessment(self))
                 if verdict == "pass" and self.test_bases is not None:
                     errors = test_links.check(self.root, self.code_roots, self.test_bases, warnings=warnings)
                     ensure(not errors, "Test coverage blocked:\n" + "\n".join(errors))
@@ -2100,6 +2130,7 @@ def main(argv=None):
                 result = flow.summary_body(text)
             else:
                 ensure(flow.change.is_dir(), "Unknown change")
+                release.require_current(release.registry(flow.root))
                 with exclusive(flow.change):
                     flow.load()
                     ensure(flow.schema == SCHEMA, "Unknown change or incompatible schema")
@@ -2117,6 +2148,7 @@ def main(argv=None):
         else:
             ensure(flow.change.is_dir() and flow.read_meta().get("schema") == SCHEMA,
                    "Unknown change or incompatible schema; run status")
+            release.require_current(release.registry(flow.root))
             reserving = args.verb == "gate" and args.action in ("sync", "certify")
             guard = exclusive(flow.change.parent, ".mspx-sync.lock") if reserving else nullcontext()
             with guard, exclusive(flow.change):

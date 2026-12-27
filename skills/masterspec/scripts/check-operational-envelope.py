@@ -31,6 +31,8 @@ if yaml is not None:
     from case_model import classification, sections
     from evidence_markdown import Document
     from norm_coverage import actions, clauses, step_fields
+    from scenario_coverage import check_completeness, oe_references, steps_by_scenario
+    from algorithm_basis import check_algorithms
 
     _CONTRACT_SPEC = importlib.util.spec_from_file_location(
         "masterspec_contract_validation", Path(__file__).with_name("contract_validation.py")
@@ -87,11 +89,11 @@ CODE_ARTIFACT = re.compile(r"\.py\b|\b_[A-Za-z]\w*[A-Za-z0-9]\b|\b[A-Z][A-Z0-9]*
 BOUNDARY_FIELD = "Внешний инициатор/канал"
 INTERNAL_ONLY = "OE: N/A — internal-only"
 OE_REF = re.compile(r"->\s*(fn-[a-z0-9-]+)/(?P<oe>OE-[A-Z]+)\b")
-SCN_REF = re.compile(r"->\s*(scn-[a-z0-9-]+)\b")
-FN_REF = re.compile(r"->\s*(fn-[a-z0-9-]+)\b")
-API_REF = re.compile(r"->\s*(api-[a-z0-9-]+)\b")
-TC_INT_REF = re.compile(r"->\s*(tc-int-[a-z0-9-]+)\b")
-FAULT_REF = re.compile(r"->\s*(tc-flt-[a-z0-9-]+)/(?P<fault>FLT-[A-Z0-9-]+)\b")
+SCN_REF = re.compile(r"(?:->|→)\s*(scn-[a-z0-9-]+)\b")
+FN_REF = re.compile(r"(?:->|→)\s*(fn-[a-z0-9-]+)\b")
+API_REF = re.compile(r"(?:->|→)\s*(api-[a-z0-9-]+)\b")
+TC_INT_REF = re.compile(r"(?:->|→)\s*(tc-int-[a-z0-9-]+)\b")
+FAULT_REF = re.compile(r"(?:->|→)\s*(tc-flt-[a-z0-9-]+)/(?P<fault>FLT-[A-Z0-9-]+)\b")
 AC_ID = r"(?:AC-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*|A[0-9]+)"
 AC_REF = re.compile(rf"(?<![\w-]){AC_ID}(?![\w-])")
 COMMENT = re.compile(r"<!--.*?-->", re.S)
@@ -1045,9 +1047,15 @@ def validate_forms(root: Path) -> list[str]:
 
 
 def validate_fault_catalogs(
-    root: Path, catalogs: list[Path], tests: list[TestCase]
+    root: Path, catalogs: list[Path], tests: list[TestCase], *, affected=None, debt=None
 ) -> tuple[list[str], int, int]:
     errors: list[str] = []
+    if debt is None:
+        debt = []
+
+    def log(scenarios):
+        return errors if affected is None or not scenarios or affected.intersection(scenarios) else debt
+
     tc_by_slug = {test.slug: test for test in tests}
     catalog_by_scenario: dict[str, list[Path]] = {}
     scenario_paths = markdown_files(root, "02-specifications/02-scenarios")
@@ -1060,6 +1068,8 @@ def validate_fault_catalogs(
     for path in scenario_paths:
         text = path.read_text(encoding="utf-8")
         slug = frontmatter_value(text, "slug") or path.stem
+        if fm(text, "status") == "deprecated":
+            continue
         notation = fm(text, "notation")
         notation_by_scenario[slug] = notation
         # api-вызовы notation-aware из конструкции нотации (scenario_call_apis): yaml-graph — шаги,
@@ -1069,15 +1079,9 @@ def validate_fault_catalogs(
         referenced_apis = scenario_call_apis(text, notation)
         missing_apis = referenced_apis - set(api_paths)
         for api in sorted(missing_apis):
-            errors.append(f"{path}: scenario references missing api {api}")
-        external_apis = {
-            api
-            for api in referenced_apis
-            if api in api_paths
-            and frontmatter_value(api_paths[api].read_text(encoding="utf-8"), "scope") == "external"
-        }
-        if external_apis:
-            scenarios_with_api[slug] = (path, external_apis)
+            log({slug}).append(f"{path}: scenario references missing api {api}")
+        if known := referenced_apis & api_paths.keys():
+            scenarios_with_api[slug] = (path, known)
 
     total_feasible = 0
     covered_feasible = 0
@@ -1124,7 +1128,7 @@ def validate_fault_catalogs(
                     if mode not in modes:
                         errors_local.append(f"{path}: {api} has no mandatory mode {mode} (O_T1)")
                 api_path = api_paths.get(api)
-                if api_path:
+                if api_path and "**Business-reject codes:**" in api_path.read_text(encoding="utf-8"):
                     business_codes, registry_errors = business_reject_codes(
                         api_path.read_text(encoding="utf-8"), api_path
                     )
@@ -1134,13 +1138,13 @@ def validate_fault_catalogs(
                             errors_local.append(
                                 f"{path}: {api} has no business-reject:{code} row (O_T1)"
                             )
-                # Резолвинг fault→scn notation-aware. Точность «шаг N» применима ТОЛЬКО там, где у api
-                # есть нумерованные шаги («Последовательность шагов»). api, вызываемый лишь в «Ветвления»
-                # (нет номера шага) или в ненумерованных нотациях — достаточно, что строка инъектирует
-                # реально вызываемый api (уже проверено через api_rows/expected), номер шага не требуем.
+                # Legacy injector links predate operation/transition IDs. The new shape and all
+                # notation-specific addresses are verified by check_completeness on both snapshots.
                 valid_steps = steps_by_scenario.get(scenario, {}).get(api, set())
                 if notation_by_scenario.get(scenario) == "yaml-graph" and valid_steps:
                     for row in api_rows:
+                        if "шаг branch-" in row.injection:
+                            continue  # resolved against the branch by check_completeness
                         match = re.search(r"\bшаг\s+(\d+)\b", row.injection, re.I)
                         if not match or match.group(1) not in valid_steps:
                             errors_local.append(
@@ -1181,15 +1185,15 @@ def validate_fault_catalogs(
         catalog_date = dated(text, "updated")
         if source_dates and catalog_date and any(d and d > catalog_date for d in source_dates):
             errors_local.append(f"{path}: catalog is older than a derived scn/api source (O_T5)")
-        errors.extend(errors_local)
+        log(scenario_refs).extend(errors_local)
 
     for scenario in sorted(scenarios_with_api):
         count = len(catalog_by_scenario.get(scenario, []))
         if count != 1:
-            errors.append(f"scenario {scenario} with api calls has {count} fault catalogs (expected 1)")
+            log({scenario}).append(f"scenario {scenario} with api calls has {count} fault catalogs (expected 1)")
     for test in tests:
         for ref in sorted(test.fault_refs - known_fault_refs):
-            errors.append(f"{test.path}: unresolved fault reference {ref[0]}/{ref[1]}")
+            log(test.scenario_refs).append(f"{test.path}: unresolved fault reference {ref[0]}/{ref[1]}")
     return errors, covered_feasible, total_feasible
 
 
@@ -1205,27 +1209,43 @@ def percentage(part: int, total: int) -> str:
     return f"{part / total * 100:.2f}%" if total else "n/a"
 
 
-def scenario_oe_coverage(root: Path) -> tuple[set[tuple[str, str]], dict[str, set[tuple[str, str]]]]:
+def scenario_oe_coverage(root: Path, *, affected=None) -> tuple[set[tuple[str, str]], dict[str, set[tuple[str, str]]]]:
     by_scenario: dict[str, set[tuple[str, str]]] = {}
     for path in markdown_files(root, "02-specifications/02-scenarios"):
         text = path.read_text(encoding="utf-8")
         slug_match = re.search(r"(?m)^slug:\s*(scn-[a-z0-9-]+)\s*$", without_comments(text))
         slug = slug_match.group(1) if slug_match else path.stem
-        by_scenario[slug] = refs_in([path])
+        if fm(text, "status") != "deprecated":
+            if affected is not None and slug not in affected:
+                # The pre-5.0 gate counted visible links outside the OE table.
+                # check_completeness reports these as debt until the next edit.
+                by_scenario[slug] = refs_in([path])
+            else:
+                by_scenario[slug] = {tuple(ref.split("/")) for ref in oe_references(text)}
     union = set().union(*by_scenario.values()) if by_scenario else set()
     return union, by_scenario
 
 
-def run(root: Path, scope: str) -> int:
+def run(root: Path, scope: str, **kwargs) -> int:
     global _ANNOUNCED_LOCAL_DECISIONS
     _ANNOUNCED_LOCAL_DECISIONS = set()
     try:
-        return _run(root, scope)
+        return _run(root, scope, **kwargs)
+    except (ValueError, OSError) as exc:
+        print(f"BLOCKER: {exc}")
+        return 1
     finally:
         _ANNOUNCED_LOCAL_DECISIONS = None
 
 
-def _run(root: Path, scope: str) -> int:
+def _run(root: Path, scope: str, *, affected=None, evidence_affected=None,
+         project=None, code_roots=None, verify_report=None) -> int:
+    if affected is not None:
+        affected = set(affected)
+    if evidence_affected is None:
+        evidence_affected = affected
+    elif scope != "code" or affected is None or not set(evidence_affected) <= affected:
+        raise ValueError("--evidence-affected requires --layer code and a subset of --affected")
     if error := dependency_error(scope):
         print(f"BLOCKER: {error}")
         return 2
@@ -1291,12 +1311,19 @@ def _run(root: Path, scope: str) -> int:
     unrealized: set[tuple[str, str]] = set()
     uncovered_by_tc_int: set[tuple[str, str]] = set()
     untested_oe_scenarios: set[str] = set()
-    untraced: set[tuple[str, str]] = set()
+    debt: list[str] = []
+    snapshot = read_snapshot(root, scope, decisions=True)
+    index = CaseIndex(snapshot, plan=True)
+    evidence_errors = []
     tc_int_count = tc_int_total = tc_int_weight = tc_int_total_weight = 0
     fault_covered = fault_total = 0
     if scope in ("spec", "code"):
         errors.extend(validate_forms(root))
-        scn_refs, refs_by_scenario = scenario_oe_coverage(root)
+        direct = steps_by_scenario(snapshot, index=index)
+        for check in (check_algorithms(snapshot), check_completeness(snapshot, affected, index=index, direct=direct)):
+            errors.extend(check[0])
+            debt.extend(check[1])
+        scn_refs, refs_by_scenario = scenario_oe_coverage(root, affected=affected)
         unrealized = applicable - scn_refs
         for ref in sorted(unrealized):
             errors.append(f"unrealized in scn: {ref[0]}/{ref[1]}")
@@ -1336,14 +1363,14 @@ def _run(root: Path, scope: str) -> int:
             scenario for scenario, refs in refs_by_scenario.items() if refs
         } - tc_int_scenarios
         for scenario in sorted(untested_oe_scenarios):
-            errors.append(f"scn with OE mapping has no tc-int: {scenario}")
-        tested_oe = set().union(
-            *(refs_by_scenario.get(scenario, set()) for scenario in tc_int_scenarios)
-        ) if tc_int_scenarios else set()
-        tested_oe &= resolved_acceptance
+            target = errors if affected is None or scenario in affected else debt
+            target.append(f"scn with OE mapping has no tc-int: {scenario}")
+        tested_oe = {ref for scenario, refs in refs_by_scenario.items() for ref in refs
+                     if "/".join(ref) in direct.get(scenario, {})} & resolved_acceptance
         uncovered_by_tc_int = applicable - tested_oe
         for ref in sorted(uncovered_by_tc_int):
-            errors.append(f"uncovered by tc-int via scn: {ref[0]}/{ref[1]}")
+            current = affected is None or any(ref in refs_by_scenario.get(s, ()) for s in affected)
+            (errors if current else debt).append(f"uncovered by tc-int via scn: {ref[0]}/{ref[1]}")
         tc_int_count, tc_int_total, tc_int_weight, tc_int_total_weight = coverage(
             applicable, tested_oe, facets_by_ref
         )
@@ -1367,19 +1394,19 @@ def _run(root: Path, scope: str) -> int:
                         f"criticality {function_criticality}"
                     )
         fault_errors, fault_covered, fault_total = validate_fault_catalogs(
-            root, fault_catalogs, tc_int
+            root, fault_catalogs, tc_int, affected=affected, debt=debt
         )
         errors.extend(fault_errors)
 
     if scope == "code":
-        trace_refs = refs_in(markdown_files(root, "03-codemap/02-scenario-traces"))
-        untraced = applicable - trace_refs
-        for ref in sorted(untraced):
-            errors.append(f"untraced in code: {ref[0]}/{ref[1]}")
+        from oe_evidence import validate_evidence
+        required = {scenario: refs & applicable for scenario, refs in refs_by_scenario.items()
+                    if evidence_affected is None or scenario in evidence_affected}
+        evidence_errors = validate_evidence(root, required, project, code_roots, verify_report,
+                                            snapshot=snapshot, steps=direct)
+        errors.extend(evidence_errors)
 
-    # Keep legacy linkage metrics comparable and check the structure of classified cases.
     try:
-        index = CaseIndex(read_snapshot(root, scope), plan=True)
         legacy = 0
         for path in case_paths(index.data):
             case = index.case(path)
@@ -1388,7 +1415,9 @@ def _run(root: Path, scope: str) -> int:
             if case.legacy:
                 legacy += 1
             else:
-                errors.extend(f"{path}: {msg}" for msg in case.errors)
+                owners = {key for key in case.sources if key.startswith("scn-")}
+                target = errors if affected is None or not owners or affected & owners else debt
+                target.extend(f"{path}: {msg}" for msg in case.errors)
         print(f"Case inventory: legacy={legacy} (OE metrics count links only; see /mspx-cases for steps)")
     except (ValueError, OSError) as exc:
         errors.append(f"case inventory: {exc}")
@@ -1405,9 +1434,11 @@ def _run(root: Path, scope: str) -> int:
         f"tc_int_coverage={tc_int_count}/{tc_int_total}({percentage(tc_int_count, tc_int_total)}) "
         f"tc_int_weighted={tc_int_weight}/{tc_int_total_weight}({percentage(tc_int_weight, tc_int_total_weight)}) "
         f"fault_tc_coverage={fault_covered}/{fault_total}({percentage(fault_covered, fault_total)}) "
-        f"untested_oe_scenarios={len(untested_oe_scenarios)} untraced_in_code={len(untraced)}"
+        f"untested_oe_scenarios={len(untested_oe_scenarios)} code_evidence_errors={len(evidence_errors)}"
     )
-    for error in errors:
+    for message in dict.fromkeys(debt):
+        print(f"DEBT: {message}")
+    for error in dict.fromkeys(errors):
         print(f"BLOCKER: {error}")
     return 1 if errors else 0
 
@@ -1416,8 +1447,20 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path, help="masterspec factory root")
     parser.add_argument("--layer", choices=("req", "spec", "code"), default="req")
+    parser.add_argument("--affected", type=json.loads, help="release scenario slugs as a JSON list (default: all)")
+    parser.add_argument("--evidence-affected", type=json.loads,
+                        help="scenarios requiring code evidence from this package (default: all affected)")
+    parser.add_argument("--project", type=Path)
+    parser.add_argument("--code-root", dest="code_roots", action="append")
+    parser.add_argument("--verify-report", type=Path)
     args = parser.parse_args()
-    return run(args.root, args.layer)
+    for name, slugs in (("--affected", args.affected), ("--evidence-affected", args.evidence_affected)):
+        if slugs is not None and (not isinstance(slugs, list) or not all(
+                isinstance(s, str) and re.fullmatch(r"scn-[a-z0-9-]+", s) for s in slugs)):
+            parser.error(f"{name} expects a JSON list of scenario slugs")
+    return run(args.root, args.layer, affected=args.affected, evidence_affected=args.evidence_affected,
+               project=args.project,
+               code_roots=args.code_roots, verify_report=args.verify_report)
 
 
 if __name__ == "__main__":

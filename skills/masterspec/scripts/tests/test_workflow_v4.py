@@ -475,8 +475,7 @@ def down(run_id): pass
         self.git("add", "../service.py")
         self.commit("unreviewed local change")
         self.assertEqual(self.cli("status")["next"], "green-tests")
-        with self.assertRaisesRegex(ValueError, "certif"):
-            flow.release.start(self.root, "two")
+        self.assertEqual(len(flow.release.start(self.root, "two")["archived"]), 1)
 
     def test_two_merged_features_share_target_and_archive_together_in_successor(self):
         self.staged()
@@ -618,6 +617,8 @@ def down(run_id): pass
         self.commit("update factory stamp")
         self.assertEqual(self.cli("status")["next"], "release-complete")
         self.write(target, stamped.replace("3.0", "4.0"))
+        self.assertEqual(self.cli("status")["next"], "release-complete")
+        self.write(target, stamped.replace("3.0", "5.0"))
         self.assertEqual(self.cli("status")["next"], "inspect-sync")
         self.write(target, stamped.replace("Sent", "Revised"))
         self.assertEqual(self.cli("status")["next"], "inspect-sync")

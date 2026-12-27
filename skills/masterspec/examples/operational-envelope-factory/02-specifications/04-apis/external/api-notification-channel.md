@@ -14,9 +14,6 @@ contract_origin: authored
 <!-- schema-first: структура контракта (каналы, операции, payload) живёт в сайдкаре.
      Здесь — только то, чего в AsyncAPI нет. -->
 
-## Тип API
-external-async
-
 ## Назначение
 Доставка уведомлений абоненту через внешний канал и приём подтверждений доставки.
 
@@ -27,7 +24,10 @@ external-async
 | consumeDeliveryReceipt | consume | принять подтверждение и снять конечный статус доставки |
 
 ## Business-reject codes
-- **Business-reject codes:** N/A — контракт канала не содержит синхронных бизнес-отказов
+| operationId | Коды | Поле enum |
+|---|---|---|
+| publishNotification | N/A | — |
+| consumeDeliveryReceipt | N/A | — |
 
 ## Подтверждения
 Transport ack означает только принятие; конечный статус означает доставку. Основание:

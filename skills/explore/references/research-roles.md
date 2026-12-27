@@ -18,8 +18,7 @@
 - **Дисциплина слоёв мета-модели**:
   - `requirements-scope` возвращает только логические сущности (без имён классов/таблиц/технологий).
   - `components-scope` / `scenarios-scope` возвращают компоненты и сценарии без кода и путей файлов.
-  - `data-scope` возвращает логические API и схемы; реальные пути/таблицы — только в `key_files` и `codemap-scope`.
-  - `codemap-scope` — единственная роль, которая возвращает `file:line`/`file:symbol` и имена таблиц.
+  - `data-scope` возвращает логические API и схемы; реальные пути/таблицы — только в `key_files`.
 
 ---
 
@@ -91,7 +90,7 @@ gaps: [<вопросы к аналитику>]
 ### `components-scope` — кандидаты на компоненты и их возможности
 
 ```
-Ты — read-only разведчик слоя спецификаций для мета-модели masterspec. Задача — выделить КАНДИДАТОВ на компоненты (cmp-*) с их возможностями (cap-*), БЕЗ упоминания классов/файлов в ответе (эти детали уйдут в codemap-scope).
+Ты — read-only разведчик слоя спецификаций для мета-модели masterspec. Задача — выделить КАНДИДАТОВ на компоненты (cmp-*) с их возможностями (cap-*), БЕЗ упоминания классов/файлов в ответе.
 
 ## Цель
 1. Определить модули/сервисы/bounded-контексты как кандидатов в cmp-*.
@@ -144,7 +143,7 @@ gaps: [<вопросы к аналитику>]
 - интеграционные тесты (<integration/**>, <e2e/**>) — они ложатся лучше всего на scn-*;
 - алгоритмические классы (scoring, routing, decisions).
 
-Игнорируй: имена файлов/классов в итоговом выводе (они уйдут в codemap-scope); детали API/схем данных — это data-scope.
+Игнорируй: имена файлов/классов в итоговом выводе; детали API/схем данных — это data-scope.
 
 ## Формат вывода — YAML
 summary: <≤200 слов>
@@ -176,7 +175,7 @@ gaps: [<вопросы к аналитику>]
 ### `data-scope` — кандидаты на логические данные и API
 
 ```
-Ты — read-only разведчик слоя спецификаций (данные и API) для мета-модели masterspec. Задача — извлечь КАНДИДАТОВ на api-* (внутренние и внешние) и data-* (логические схемы), БЕЗ упоминания конкретных таблиц и технологий в теле ответа (реальные пути/таблицы уйдут в codemap-scope).
+Ты — read-only разведчик слоя спецификаций (данные и API) для мета-модели masterspec. Задача — извлечь КАНДИДАТОВ на api-* (внутренние и внешние) и data-* (логические схемы), БЕЗ упоминания конкретных таблиц и технологий в теле ответа.
 
 ## Цель
 1. Описать все внешние API (REST/gRPC/SSE/WebSocket/GraphQL) как логические контракты (кандидаты на api-*, layer=external).
@@ -227,66 +226,11 @@ avsc_files: [{path, subject}]
 gaps: [<вопросы к аналитику>]
 ```
 
-### `codemap-scope` — маппинг на реальный код
-
-```
-Ты — read-only разведчик слоя кодовой базы для мета-модели masterspec. Задача — построить маппинг «компонент из спецификаций → файлы/символы в коде» (кандидаты на cmap-*), «сценарий → цепочка file:line вызовов» (кандидаты на trace-*), «доменная сущность → реальные таблицы/коллекции» (кандидаты на dmap-*).
-
-## Цель
-1. Дать `repo-map` — стек, корневые пути, модули.
-2. Для каждого кандидата в cmp-* (если передан контекст из components-scope) — указать файлы/классы/функции через file:line или file:symbol (cmap-*).
-3. Для каждого кандидата в scn-* (если передан контекст) — восстановить цепочку вызовов через file:line (trace-*).
-4. Для каждой доменной сущности (cdm-*) — указать реальные таблицы/коллекции/индексы (dmap-*).
-
-## Границы
-Читай:
-- структуру репозитория (build-манифесты: pom.xml, build.gradle, package.json, go.mod, Cargo.toml, pyproject.toml);
-- весь исходный код в зоне (<src/**>, <app/**>, <internal/**>);
-- миграции/DDL (<migration/**>, <db/**>, *.sql).
-
-## Формат вывода — YAML
-summary: <≤200 слов>
-key_files: [{path, purpose}]   # ≤15
-
-repo_entries:                    # для repo-map
-  - root_path: <.|services/orders>
-    stack: <Java/Spring|Go|Python/FastAPI|...>
-    modules: [<module-name>]
-    entry_points: [<main/bootstrap>]
-
-component_maps:                  # кандидаты на cmap-*
-  - component_slug: <cmp-name — если передан, иначе логическое имя модуля>
-    files:                       # file:line/file:symbol, не текст кода
-      - path: <file>
-        symbol: <class/function/method>
-        role: entry|service|adapter|port|utility
-
-scenario_traces:                 # кандидаты на trace-*
-  - scenario_slug: <scn-name — если передан, иначе логическое имя>
-    steps:
-      - seq: 1
-        file: <path>
-        symbol: <func/method>
-        line: <int или интервал>
-        note: <что тут происходит>
-
-data_maps:                       # кандидаты на dmap-*
-  - entity_slug: <cdm-name — если передан>
-    storage_kind: sql|document|kv|graph|search
-    tables: [<реальное имя таблицы/коллекции>]
-    indexes: [<имя индекса и поля>]
-    migrations: [<файл миграции>]
-
-gaps: [<вопросы к аналитику>]
-```
-
----
-
 ## Роли для source=docs
 
 Исследование СЫРЬЯ (`00-source-data/` и внешние документы). Ось декомпозиции здесь иная, чем у кода: код режется по путям, а документ — нет (одна страница Confluence несёт требования, контракт и тест-кейсы вперемешку). **Сырьё режется по МАТЕРИАЛУ, слои извлекаются из каждого материала.**
 
-Отсюда три фазы: A — опись и разметка массива; B1 — извлечение кандидатов по слоям; B2 — стыковка тест-кейсов с тем, что нашла B1. `codemap-scope` не применяется (кода нет).
+Отсюда три фазы: A — опись и разметка массива; B1 — извлечение кандидатов по слоям; B2 — стыковка тест-кейсов с тем, что нашла B1.
 
 **Инвариант границ здесь другой** (`research-orchestration.md § 5`): пересекается ЧТЕНИЕ (один материал читают несколько ролей — иначе данные потеряются), не пересекается ВЛАДЕНИЕ: каждая коллекция агрегата имеет ровно одну роль-владельца.
 
@@ -439,7 +383,7 @@ test_cases:
     declared: true
 
 fault_observations:                      # негативные проверки из материала — подсказка для каталога tc-flt
-  - {scenario_hint: <к какому сценарию>, call_point: <точка вызова>, mode: unavailable|tech-error|business-reject, observed: <что должно происходить>, source: <path>#<якорь>}
+  - {scenario_hint: <к какому сценарию>, call_point: <шаг и операция>, mode: unavailable|tech-error|business-reject|unknown-code|unknown-outcome|duplicate|restart, observed: <что должно происходить>, source: <path>#<якорь>}
 
 gaps:
   - <ТК с confidence: none — поимённо: их нельзя завести молча>
@@ -484,13 +428,12 @@ apis_in_scope: [<api в zone>]
 migration_hints: [<что нужно будет мигрировать>]
 ```
 
-`codemap-scope` для change запускается редко — только когда change явно затрагивает уже имеющиеся cmap/trace/dmap в `openspec/specs/03-codemap/`.
 
 ---
 
 ## Обнаружение схем и DDL
 
-Роли `data-scope` и `codemap-scope` обязаны искать и регистрировать файлы спецификаций / схем / DDL:
+Роль `data-scope` сверяет схемы и DDL в их исходных репозиториях. Адреса остаются в материалах разведки.
 
 | Категория | Расширения / маркеры | Куда регистрировать |
 |-----------|----------------------|---------------------|
@@ -498,7 +441,7 @@ migration_hints: [<что нужно будет мигрировать>]
 | gRPC / Protobuf | `*.proto` | `data-scope.proto_files[]` |
 | Avro | `*.avsc`, `*.avdl` | `data-scope.avsc_files[]` |
 | GraphQL | `*.graphql`, `*.gql`, `schema.graphql` | `data-scope.data_schemas[]` (source_ref) |
-| SQL DDL | `*.sql` в `migration/`, `liquibase/`, `flyway/`, `db/`, `schema/` | `codemap-scope.data_maps[].migrations[]` |
-| Liquibase XML/YAML | `changelog*.xml`, `changelog*.yaml` | `codemap-scope.data_maps[].migrations[]` |
+| SQL DDL | `*.sql` в `migration/`, `liquibase/`, `flyway/`, `db/`, `schema/` | `key_files` в рабочих материалах |
+| Liquibase XML/YAML | `changelog*.xml`, `changelog*.yaml` | `key_files` в рабочих материалах |
 
 Для генерируемых артефактов (`build/generated/`, `target/generated-sources/`) — игнорировать.

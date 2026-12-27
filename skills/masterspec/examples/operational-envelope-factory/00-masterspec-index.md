@@ -45,14 +45,12 @@ updated: 2026-12-17
  - `02-specifications/08-test-cases/tc-flt-send-notification.md` # Каталог отказов
  - `02-specifications/08-test-cases/tc-int-channel-error.md` # Техническая ошибка доступного канала
  - `02-specifications/08-test-cases/tc-int-channel-unavailable.md` # Недоступность публикации
+ - `02-specifications/08-test-cases/tc-int-channel-unknown-outcome.md` # Потеря ответа после публикации
+ - `02-specifications/08-test-cases/tc-int-channel-duplicate.md` # Повтор одного задания
+ - `02-specifications/08-test-cases/tc-int-channel-restart.md` # Восстановление после перезапуска
  - `02-specifications/08-test-cases/tc-int-notification-contract.md` # Контракт конечного подтверждения
  - `02-specifications/08-test-cases/tc-int-notification-load.md` # Разбор очереди после простоя
  - `02-specifications/08-test-cases/tc-int-send-notification.md` # Принятие и подтверждение доставки
-
-## 5. Слой кодовой базы (LLD)
-
-### 5.3. Scenario Traces
- - `03-codemap/02-scenario-traces/trace-send-notification.md` # Отправка уведомления
 
 ## 7. Белые пятна и открытые вопросы
 Пример демонстрирует один путь доставки и внутреннюю функцию. Средства запуска,

@@ -15,7 +15,7 @@ variants:
     mode: automated
     applicability: applicable
     fidelity: stub
-    revision: 0d4fc1f80a34f7787656cf91504362716fa52ad85fc374f69ef3c97fa69b6936
+    revision: ec6b3f2063e0a93432848104f0d92ab3ff875fe45d92accd6985cca6e5ddf608
     confirmed_steps: [submit, status]
     owner: notification-qa
   - case: tc-int-channel-unavailable
@@ -57,7 +57,7 @@ variants:
     mode: assisted
     applicability: applicable
     fidelity: production-like
-    revision: e846200f844bc074f6e84f77621b045d88dd84234abb0b473c6f18ae644b6ae3
+    revision: 30a0145ff83d4b11815a06153e9934b9af0796de580d579b5fa58d5a43c13324
     confirmed_steps: [backlog, peak, drain]
     owner: performance-team
   - case: tc-int-channel-error

@@ -100,6 +100,7 @@ def archive_change(project: Path, name: str) -> dict:
                     and registry.get("previous_release") and name in registry["inherited"],
                     "Cannot archive: only inherited packages on their successor release branch can be archived")
     origin = {key: registry[key] for key in ("previous_release", "release", "base_commit")}
+    origin["base_commit"] = registry.get("archive_base", origin["base_commit"])
     archive = workflow.child(flow.change.parent, "archive")
     if not archive.is_dir():
         workflow.ensure(flow.change.is_dir(), f"Unknown change: {name}")
@@ -124,6 +125,10 @@ def archive_change(project: Path, name: str) -> dict:
                     old = read_receipt(dest, name)
                     if old.get("previous_release") != origin["previous_release"]:
                         dest = workflow.child(archive, f"{date}-{name}--{origin['previous_release']}")
+                elif dest.is_dir() and [p.name for p in dest.iterdir()] == [".mspx.lock"]:
+                    # Switching back to a predecessor may leave the untracked lock
+                    # from a different successor. Preserve it and use the normal suffix.
+                    dest = workflow.child(archive, f"{date}-{name}--{origin['previous_release']}")
                 workflow.ensure(not dest.exists(), f"Archive destination exists: {dest}")
                 before = workflow.child(flow.change, "change.md").read_bytes()
                 receipt = dict(name=name, archive=dest.name, before=workflow.digest(before),

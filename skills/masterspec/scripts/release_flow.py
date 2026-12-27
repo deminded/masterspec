@@ -129,6 +129,12 @@ def registry(root):
     return value
 
 
+def require_current(data):
+    require(not data or data.get("extension") == 5,
+            "Finish the current release with its original MasterSpec version. "
+            "Use MasterSpec 5 to start the next release.")
+
+
 def changes(root):
     work = kernel()
     directory = work.project_directory(root, "changes")
@@ -200,7 +206,7 @@ def check_rollover(root, data):
             continue
         info = json.loads(receipt.read_bytes())
         if (info.get("previous_release"), info.get("release"), info.get("base_commit")) != (
-                data["previous_release"], data["release"], data["base_commit"]):
+                data["previous_release"], data["release"], data.get("archive_base", data["base_commit"])):
             continue
         name = info["name"]
         require(name in required and name not in found, "Unexpected or duplicate inherited archive")
@@ -329,6 +335,7 @@ def start(root, release, source=None, branch=None):
         intent.unlink()
         current = dest
     if data and data["release"] == release:
+        require_current(data)
         dest = data["branch"]
         require(current == dest and (branch is None or branch == dest),
                 branch_mismatch(current, data) or f"Resume this release on its registered branch {dest}")
@@ -356,6 +363,8 @@ def start(root, release, source=None, branch=None):
                 require(package.ready_for_rollover(),
                         f"Complete verification/certification of {name} before rollover; inspect /mspx-status {name}")
                 folder = f"openspec/changes/{name}/"
+                if b"OE-RUN-SHA256:" in work.optional(work.child(package.change, work.REPORT["verify"])):
+                    require_tracked(root, folder + "oe-runs.json")
                 if package.uses_test_plan:
                     require_tracked(root, folder + "test-plan.md")
                 require_tracked(root, *(folder + doc for doc in (
@@ -370,7 +379,7 @@ def start(root, release, source=None, branch=None):
         occupied = sorted(ref for ref, name in refs.items() if name in options)
         require(current == dest or not occupied, f"Release branch already exists: {', '.join(occupied)}. "
                 "For a first release, check out the intended branch before starting it.")
-        data = dict(version=1, release=release, branch=dest, previous_release=data["release"] if data else None,
+        data = dict(version=1, extension=5, release=release, branch=dest, previous_release=data["release"] if data else None,
                     base_commit=head, inherited=previous, plan=None)
         work.write_json(intent, dict(root=str(root), source=current, data=data))
         if current != dest:
@@ -403,6 +412,7 @@ def feature(root, name):
     flow = work.Workflow(root, name)
     data = registry(root)
     require(data, "Start a release first")
+    require_current(data)
     dest = f"feature/{data['release']}/{name}"
     current = branch_name(root)
     if current != dest:
@@ -431,6 +441,7 @@ def plan_release(root, order, dependencies, resolutions):
     work = kernel()
     data = registry(root)
     require(data, "Build the sync plan on the release branch")
+    require_current(data)
     current = branch_name(root)
     require(current == data["branch"], branch_mismatch(current, data) or
             f"Build the sync plan on the release branch {data['branch']} (current: {current})")
@@ -529,6 +540,11 @@ def main(argv=None):
     p.add_argument("--depends", action="append", default=[])
     p.add_argument("--resolve", action="append", default=[])
     commands.add_parser("status")
+    commands.add_parser("stamp")
+    for mode in ("drop-codemap", "alg-review"):
+        upgrade = commands.add_parser(mode)
+        upgrade.add_argument("--decisions", type=Path, help="reviewed JSON owner decisions")
+        upgrade.add_argument("--apply", metavar="FINGERPRINT", help="commit only the approved migration in the new release")
     commands.add_parser("preflight")
     migrate_cmd = commands.add_parser("migrate-sidecar")
     migrate_cmd.add_argument("companion", help="path relative to openspec/specs")
@@ -542,7 +558,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         root = kernel().scope.safe_path(args.root) if args.command == "migrate-cases" else args.root.resolve(strict=True)
-        if args.command == "migrate-cases":
+        if args.command in ("drop-codemap", "alg-review", "stamp"):
+            work = kernel()
+            import factory_upgrade
+            decisions = json.loads(args.decisions.read_bytes()) if getattr(args, "decisions", None) else {}
+            require(isinstance(decisions, dict), "Expected a JSON object with migration decisions")
+            if args.command != "stamp" and args.apply is None:
+                result = factory_upgrade.migrate(root, args.command, decisions)
+            else:
+                git_dir = Path(os.fsdecode(git(root, "rev-parse", "--absolute-git-dir").stdout).strip())
+                with work.exclusive(git_dir, "mspx-release.lock"):
+                    result = (factory_upgrade.stamp(root) if args.command == "stamp" else
+                              factory_upgrade.migrate(root, args.command, decisions, args.apply))
+        elif args.command == "migrate-cases":
             work = kernel()
             from case_migration import MigrationError, change_section, migrate_cases
             require(not (args.apply is not None and args.format == "change"), "--format change is preview only")

@@ -30,6 +30,156 @@ OLD = "scn-old"
 RULES = "01-requirements/04-rules/rules-send.md"
 
 
+class ScenarioCoverage(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.example = read_snapshot(FACTORY)
+
+    def setUp(self):
+        self.data = self.example.copy()
+
+    def edit(self, path, old, new):
+        text = self.data[path].decode()
+        self.assertIn(old, text)
+        self.data[path] = text.replace(old, new).encode()
+
+    def problems(self):
+        errors, debt = check_completeness(self.data)
+        self.assertFalse(debt)
+        return "\n".join(errors)
+
+    def add_rows(self, point, modes):
+        header, summary = self.data[FAULT].decode().split("## Сводка")
+        for mode in modes:
+            n = header.count("| FLT-")
+            header += (f"| FLT-{n:03} | шаг {point} | {mode} | healthy | История не меняется | "
+                       f"-> {SCENARIO} | infeasible — канал атомарно отвергает повторы | — |\n")
+        self.data[FAULT] = (header + "\n## Сводка" + summary).encode()
+
+    def test_second_call_has_its_own_matrix_and_non_mutating_calls_need_no_write_modes(self):
+        self.edit(SCN, "3. Зафиксировать", f"3. Доставить копию. -> {TARGET} [write]\n4. Зафиксировать")
+        self.add_rows("3 → -> " + TARGET, ["unavailable", "tech-error", "restart", "duplicate"])
+        self.assertIn("шаг 3 → " + TARGET + " has no mandatory mode unknown-outcome", self.problems())
+        self.add_rows("3 → -> " + TARGET, ["unknown-outcome"])
+        self.assertFalse(self.problems())
+        self.edit(API, "publishNotification | N/A", "publishNotification | DENIED")
+        self.add_rows("2 → -> " + TARGET, ["business-reject:DENIED", "unknown-code"])
+        errors = self.problems()
+        self.assertIn("шаг 3 → " + TARGET + " has no mandatory mode business-reject:DENIED", errors)
+        self.assertNotIn("consumeDeliveryReceipt", errors)
+        self.add_rows("3 → -> " + TARGET, ["business-reject:DENIED", "unknown-code"])
+        self.assertFalse(self.problems())
+
+    def test_internal_read_and_reasons(self):
+        self.edit(SCN, "3. Зафиксировать", "3. Получить историю. [internal:history] [read]\n4. Зафиксировать")
+        self.add_rows("3 → internal:history", ["unavailable", "tech-error"])
+        self.assertFalse(self.problems())
+        self.edit(SCN, "[read]", "[read] [codes:CLOSED]")
+        self.add_rows("3 → internal:history", ["business-reject:CLOSED"])
+        self.assertIn("шаг 3 → internal:history has no mandatory mode unknown-code", self.problems())
+        self.add_rows("3 → internal:history", ["unknown-code"])
+        self.assertFalse(self.problems())
+        self.edit(FAULT, "infeasible — канал атомарно отвергает повторы", "infeasible — ")
+        self.assertIn("reason", self.problems())
+
+    def test_direct_oe_step_and_unrelated_legacy_debt(self):
+        facet = FUNCTION + "/OE-DELIVERY"
+        self.edit(HAPPY, " -> " + facet, "")
+        self.data[HAPPY] += ("\n## Связи\n-> " + facet + "\n").encode()
+        self.assertIn(facet, self.problems())
+        errors, debt = check_completeness(self.data, {OLD})
+        self.assertFalse(errors)
+        self.assertIn(facet, "\n".join(debt))
+        self.assertNotIn(facet, steps_by_scenario(self.data)[SCENARIO])
+
+    def test_control_and_fault_outcome_source(self):
+        probe = "-> scn-send-notification | feasible | -> tc-int-channel-error"
+        self.edit(FAULT, probe, "-> nfr-notification#NFR-OBS-01 | feasible | -> tc-int-channel-error")
+        self.assertFalse(self.problems())
+        self.edit(FAULT, "nfr-notification#NFR-OBS-01", "nfr-notification#NFR-GONE")
+        self.assertIn("NFR-GONE", self.problems())
+        self.edit(FAULT, "FLT-000", "FLT-777")
+        self.assertIn("FLT-000", self.problems())
+
+    def test_affected_uses_both_graphs_and_sidecars(self):
+        other = SCN.replace(SCENARIO, OLD)
+        self.data[other] = b"-> rules-send"
+        self.data[RULES] = b"A"
+        after = {**self.data, RULES: b"B"}
+        self.assertEqual(affected_scenarios(self.data, after), {OLD})
+        del after[RULES]
+        self.assertEqual(affected_scenarios(self.data, after), {OLD})
+        self.assertEqual(affected_scenarios(self.data, self.data, [RULES]), {OLD})
+        self.assertEqual(affected_scenarios(self.data, {**self.data, HAPPY: b""}), {SCENARIO})
+        machine = API[:-2] + "asyncapi.yaml"
+        self.assertEqual(affected_scenarios(self.data, {**self.data, machine: b"replaced"}), {SCENARIO})
+
+    def test_numbered_outcomes_need_their_own_steps_and_rule_sources_resolve(self):
+        self.edit(SCN, "## Ошибки и таймауты", "## Ветвления\n1. Доставлено.\n2. Ожидает сверки.\n\n## Ошибки и таймауты")
+        self.edit(HAPPY, "-> " + FUNCTION + "#AC-02", "-> " + SCENARIO + "#branch-1")
+        self.assertIn(SCENARIO + "#branch-2", self.problems())
+        unknown = CASES + "tc-int-channel-unknown-outcome.md"
+        self.edit(unknown, "-> tc-flt-send-notification/FLT-003",
+                  "-> tc-flt-send-notification/FLT-003 -> " + SCENARIO + "#branch-2")
+        self.assertFalse(self.problems())
+        self.data[RULES] = ("---\ntype: rules\nslug: rules-send\nstatus: actual\nfactory: oe-example\n---\n"
+                            "R-3: Ожидать сверки.\n").encode()
+        self.edit(FAULT, "-> scn-send-notification | feasible | -> tc-int-channel-unknown-outcome",
+                  "-> rules-send#R-3 | feasible | -> tc-int-channel-unknown-outcome")
+        self.assertFalse(self.problems())
+        self.assertEqual(affected_scenarios(self.data, {**self.data, RULES: b"changed"}), {SCENARIO})
+
+    def test_workflow_transition_disappears_or_loses_last_step(self):
+        self.edit(SCN, "notation: yaml-graph", "notation: workflow")
+        self.edit(SCN, "## Последовательность шагов", """## Участники
+Канал -> api-notification-channel
+
+```mermaid
+flowchart TD
+A -->|[call:2] -> api-notification-channel/publishNotification [write]| B
+B -->|[outcome:delivered] Есть ответ| C
+```
+## Внешний цикл""")
+        address = SCENARIO + "#transition-delivered"
+        self.assertIn(address, self.problems())
+        self.edit(HAPPY, "-> " + FUNCTION + "#AC-02", "-> " + address)
+        self.assertFalse(self.problems())
+        good = self.data.copy()
+        self.edit(SCN, "B -->|[outcome:delivered] Есть ответ| C", "")
+        self.assertIn(address, self.problems())
+        self.assertEqual(clause_changes(good, self.data)[address], "removed")
+        self.assertIn(address, str(CaseIndex(self.data, plan=True).case(HAPPY).errors))
+
+    def test_bpmn_ids_and_sidecar_changes(self):
+        self.edit(SCN, "notation: yaml-graph", "notation: bpmn\nsidecar: scn-send-notification.bpmn\nsidecar_format: bpmn-2.0")
+        self.edit(SCN, "## Последовательность шагов", "## Участники\nКанал -> api-notification-channel\n## Пример")
+        self.data[BPMN] = (f'<process><serviceTask id="2"><documentation>-> {TARGET} [write]</documentation>'
+                           '</serviceTask><sequenceFlow id="accepted" sourceRef="x" targetRef="y" name="ack"/>'
+                           '</process>').encode()
+        address = SCENARIO + "#transition-accepted"
+        self.assertIn(address, self.problems())
+        self.edit(HAPPY, "-> " + FUNCTION + "#AC-02", "-> " + address)
+        self.assertFalse(self.problems())
+        good = self.data.copy()
+        self.edit(BPMN, 'id="accepted"', 'id="lost"')
+        self.assertIn(address, self.problems())
+        self.assertEqual(clause_changes(good, self.data)[address], "removed")
+        self.assertEqual(affected_scenarios(good, self.data), {SCENARIO})
+
+    def test_pull_and_sequence_have_explicit_ids(self):
+        for notation, declaration, outcome, step in (
+            ("sequence", "## Участники\n-> api-notification-channel\n```mermaid\nsequenceDiagram\n"
+                         f"A->>B: [call:send] -> {TARGET} [write]\nalt [outcome:done] ok\nend\n```", "done", "send"),
+            ("pull-rules", f"## Правила реакции\n| pr-01 | -> {TARGET} [read] |", "pr-01-no", "pr-01"),
+        ):
+            with self.subTest(notation=notation):
+                data = f"---\nnotation: {notation}\n---\n{declaration}\n".encode()
+                result = parse_scenario({SCN: data}, SCN)
+                self.assertFalse(result.errors)
+                self.assertIn("transition-" + outcome, result.outcomes)
+                self.assertEqual(result.calls[0].step, step)
+
+
 class ReleaseScopeTest(unittest.TestCase):
     def test_published_packages_have_separate_evidence_even_with_removed_shared_links(self):
         import release_scope
@@ -129,6 +279,18 @@ class CodeRegistryTest(unittest.TestCase):
         errors = read_codes(md.replace("A, B", "B"), changed).errors
         self.assertIn("code: A missing", str(errors))
         self.assertIn("without enum", str(read_codes(md.replace("imported", "authored"), changed).errors))
+
+    def test_missing_is_different_from_none_and_legacy_requires_owner_mapping(self):
+        api = FACTORY / API
+        machine = api.with_suffix(".asyncapi.yaml").read_bytes()
+        md = api.read_text(encoding="utf-8")
+        self.assertFalse(read_codes(md, machine).errors)
+        missing = md.replace("| consumeDeliveryReceipt | N/A | — |", "")
+        self.assertIn("consumeDeliveryReceipt: missing", str(read_codes(missing, machine).errors))
+        legacy = md.split("## Business-reject codes")[0] + "- **Business-reject codes:** `DENIED`\n"
+        registry = read_codes(legacy, machine)
+        self.assertEqual(registry.legacy, {"DENIED"})
+        self.assertIn("owner must assign", str(registry.errors))
 
 
 if __name__ == "__main__":

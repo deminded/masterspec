@@ -111,9 +111,9 @@ class CaseCatalogTests(unittest.TestCase):
     def test_inventory_starts_at_the_basis_and_resolves_points(self):
         report = self.query(plan=None)
         self.assertFalse(report["issues"])
-        self.assertEqual((report["matched"], report["active"]), (10, 10))
+        self.assertEqual((report["matched"], report["active"]), (13, 13))
         inventory = report["inventory"]
-        self.assertEqual(len(inventory["by_source"]), 10)
+        self.assertEqual(len(inventory["by_source"]), 13)
         self.assertFalse(inventory["without_step"])
         self.assertFalse(inventory["without_acceptance"])
         self.assertEqual(inventory["by_source"]["tc-flt-send-notification/FLT-001"], [MANUAL + "#pending"])
@@ -483,8 +483,8 @@ class CaseCatalogTests(unittest.TestCase):
         self.assertIn("tc-flt-send-notification/FLT-001", report["inventory"]["without_step"])
         self.assertTrue(all(v["readiness"] != "ready" for v in report["cases"][0]["variants"]))
         retired = self.edited(ACCEPTANCE, "status: draft", "status: deprecated")
-        self.assertEqual(self.query(data=retired, plan=None)["matched"], 9)
-        self.assertEqual(self.query(data=retired, plan=None, include_deprecated=True)["matched"], 10)
+        self.assertEqual(self.query(data=retired, plan=None)["matched"], 12)
+        self.assertEqual(self.query(data=retired, plan=None, include_deprecated=True)["matched"], 13)
         with self.assertRaises(ValueError):
             self.query(data=retired)
 
@@ -659,9 +659,9 @@ class CaseCatalogTests(unittest.TestCase):
 
     def test_markdown_explains_blockers_and_separates_the_inventory_from_the_selection(self):
         output = markdown(self.query("регресс", "ИФТ", "ручной"))
-        for text in ("Отобрано 1.", "Активных в фабрике 10.", "Недоступность публикации",
+        for text in ("Отобрано 1.", "Активных в фабрике 13.", "Недоступность публикации",
                      "не подтверждены шаги release", "нет допуска", "нет подтверждения (channel-owner)",
-                     "Оснований без шага — 0 из 10.", "Критериев без приёмочного шага — 0."):
+                     "Оснований без шага — 0 из 13.", "Критериев без приёмочного шага — 0."):
             self.assertIn(text, output)
 
     def test_cli_handles_layer_boundaries_status_and_empty_inputs(self):

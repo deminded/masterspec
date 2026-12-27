@@ -59,7 +59,7 @@ class RoutingTableParseTest(unittest.TestCase):
         )
         self.assertTrue(aliases["function"].block_field)
         self.assertTrue(aliases["decision-record"].skip)
-        self.assertEqual(aliases["repo-map"].fixed_file, "03-codemap/00-repo-map.md")
+        self.assertFalse({"repo-map", "component-map", "scenario-trace", "data-map"} & aliases.keys())
         self.assertEqual(aliases["masterspec-index"].fixed_file, "00-masterspec-index.md")
 
 
@@ -134,11 +134,11 @@ class LayoutCheckerTest(unittest.TestCase):
             aliases = self._aliases()
             misplaced, checked = CHECKER.assess_factory(root, aliases)
 
-            self.assertEqual(checked, 10)  # 5 misplaced + 5 correctly-placed; dr/index excluded
+            self.assertEqual(checked, 8)  # 4 misplaced + 4 correctly-placed; dr/index excluded
             misplaced_names = {item.path.name for item in misplaced}
             self.assertEqual(
                 misplaced_names,
-                {"cmp-foo.md", "cmap-bar.md", "api-baz.md", "api-ext.md", "fn-wrong.md"},
+                {"cmp-foo.md", "api-baz.md", "api-ext.md", "fn-wrong.md"},
             )
             correct_names = {"cmp-good.md", "cmap-good.md", "api-good.md", "fn-plain.md", "fn-blocked.md"}
             self.assertFalse(misplaced_names & correct_names)
@@ -147,9 +147,7 @@ class LayoutCheckerTest(unittest.TestCase):
             self.assertEqual(
                 by_name["cmp-foo.md"].placement.expected_dir, "02-specifications/01-components"
             )
-            self.assertEqual(
-                by_name["cmap-bar.md"].placement.expected_dir, "03-codemap/01-component-maps"
-            )
+            self.assertNotIn("cmap-bar.md", by_name)
             self.assertEqual(
                 by_name["api-baz.md"].placement.expected_dir, "02-specifications/04-apis/internal"
             )
@@ -167,10 +165,10 @@ class LayoutCheckerTest(unittest.TestCase):
                 exit_code = CHECKER.run(root, fix=False, apply=False)
             self.assertEqual(exit_code, 1)
             printed = output.getvalue()
-            self.assertIn("checked: 10, misplaced: 5", printed)
-            yaml_block, _, _ = printed.rpartition("checked: 10, misplaced: 5")
+            self.assertIn("checked: 8, misplaced: 4", printed)
+            yaml_block, _, _ = printed.rpartition("checked: 8, misplaced: 4")
             violations = CHECKER.yaml.safe_load(yaml_block)
-            self.assertEqual(len(violations), 5)
+            self.assertEqual(len(violations), 4)
             self.assertEqual(set(violations[0]), {"file", "type", "actual_dir", "expected_dir"})
 
     # ---- (2) fix dry-run ничего не двигает ----
@@ -185,7 +183,7 @@ class LayoutCheckerTest(unittest.TestCase):
             self.assertEqual(before, after)
             self.assertEqual(exit_code, 1)
             self.assertIn("mv ", output.getvalue())
-            self.assertIn("planned: 6", output.getvalue())  # 5 misplaced + 1 sidecar
+            self.assertIn("planned: 5", output.getvalue())  # 4 misplaced + 1 sidecar
 
     # ---- (3) fix --apply раскладывает всё в канон; сайдкар едет с компаньоном ----
     def test_fix_apply_lays_out_canonically(self) -> None:
@@ -195,11 +193,11 @@ class LayoutCheckerTest(unittest.TestCase):
             with redirect_stdout(output):
                 exit_code = CHECKER.run(root, fix=True, apply=True)
             self.assertEqual(exit_code, 0)
-            self.assertIn("moved: 6", output.getvalue())
+            self.assertIn("moved: 5", output.getvalue())
 
             expect_present = [
                 "02-specifications/01-components/cmp-foo.md",
-                "03-codemap/01-component-maps/cmap-bar.md",
+                "03-codemap/cmap-bar.md",
                 "02-specifications/04-apis/internal/api-baz.md",
                 "02-specifications/04-apis/external/api-ext.md",
                 "02-specifications/04-apis/external/api-ext.openapi.yaml",  # sidecar traveled with companion
@@ -210,7 +208,7 @@ class LayoutCheckerTest(unittest.TestCase):
 
             expect_gone = [
                 "02-specifications/cmp-foo.md",
-                "03-codemap/cmap-bar.md",
+                "03-codemap/01-component-maps/cmap-bar.md",
                 "02-specifications/04-apis/api-baz.md",
                 "02-specifications/04-apis/api-ext.md",
                 "02-specifications/04-apis/api-ext.openapi.yaml",
@@ -222,7 +220,7 @@ class LayoutCheckerTest(unittest.TestCase):
             aliases = self._aliases()
             misplaced, checked = CHECKER.assess_factory(root, aliases)
             self.assertEqual(misplaced, [])
-            self.assertEqual(checked, 10)
+            self.assertEqual(checked, 8)
 
     # ---- (4) повторный apply — ноль перемещений ----
     def test_fix_apply_is_idempotent(self) -> None:
