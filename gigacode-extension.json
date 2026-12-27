@@ -1,7 +1,7 @@
 {
   "name": "mspx",
-  "version": "4.3.0",
-  "description": "Требования, спецификации и изменения по метамодели MasterSpec 3.0",
+  "version": "5.0.0",
+  "description": "Требования, спецификации и изменения по метамодели MasterSpec 4.0",
   "contextFileName": "GIGACODE.md",
   "skills": "skills",
   "commands": "commands"

@@ -1,6 +1,6 @@
 # Онтологическая диаграмма мета-модели
 
-Ниже показаны связи между элементами. Состав каждого слоя и типы артефактов собраны на отдельной карте. [Карта метамодели (PNG)](examples/factory-metamodel.png) · [Масштабируемая версия (SVG)](examples/factory-metamodel.svg).
+Связи артефактов метамодели 4.0. [Назначение и формат документов](meta_model.md).
 
 ## Mermaid
 
@@ -8,7 +8,6 @@
 graph TB
     classDef req fill:#dbeafe,stroke:#3b82f6,color:#1e3a5f
     classDef spec fill:#dcfce7,stroke:#22c55e,color:#14532d
-    classDef code fill:#ffedd5,stroke:#f97316,color:#7c2d12
     classDef cross fill:#f3e8ff,stroke:#a855f7,color:#581c87
     classDef layer fill:none,stroke:#94a3b8,stroke-width:2px,stroke-dasharray:5 5,color:#475569
 
@@ -42,12 +41,6 @@ graph TB
         TC_FLT["Каталог<br/>отказов<br/><i>tc-flt-*</i>"]
     end
 
-    subgraph CODE["Слой кодовой базы (LLD)"]
-        REPO["Карта<br/>репозиториев<br/><i>00-repo-map</i>"]
-        CMAP["Component Map<br/>(маппинг cap-*)<br/><i>cmap-*</i>"]
-        TRACE["Scenario Trace<br/><i>trace-*</i>"]
-        DMAP["Data Map<br/><i>dmap-*</i>"]
-    end
 
     %% Связи внутри требований
     AS -->|"имеет функции"| FN
@@ -81,13 +74,6 @@ graph TB
     TC_FLT -->|"систематизирует<br/>отказы"| SCN
     TC_FLT -->|"порождает строки"| TC_INT
 
-    %% Связи спецификации → кодовая база
-    REPO -.->|"содержит"| CMAP
-    CMP ==>|"маппится (по cap)"| CMAP
-    SCN ==>|"маппится,<br/>включая OE"| TRACE
-    DATA ==>|"маппится"| DMAP
-    CDM ==>|"маппится"| DMAP
-
     %% Сквозные связи
     ADR -.-|"обосновывает"| CMP
     ADR -.-|"обосновывает"| ALG
@@ -95,10 +81,9 @@ graph TB
 
     %% Стили
     class AS,FN,NFR,RULES,CTX,FD,CDM,DICT,TC_ACC req
-    class CMP,SCN,ALG,CD,API_INT,API_EXT,DATA,LP,TC_INT spec
-    class REPO,CMAP,TRACE,DMAP code
+    class CMP,SCN,ALG,CD,API_INT,API_EXT,DATA,LP,TC_INT,TC_FLT spec
     class GLOSS,ADR cross
-    class REQ,SPEC,CODE,CROSS layer
+    class REQ,SPEC,CROSS layer
 ```
 
 ## PlantUML
@@ -145,13 +130,6 @@ package "Слой спецификаций" as SPEC #dcfce7 {
     class "Каталог отказов\n<size:9>tc-flt-*</size>" as TC_FLT #bbf7d0
 }
 
-' ─── Слой кодовой базы ───
-package "Слой кодовой базы (LLD)" as CODE #ffedd5 {
-    class "Карта репозиториев\n<size:9>00-repo-map</size>" as REPO #fed7aa
-    class "Component Map\n(маппинг cap-*)\n<size:9>cmap-*</size>" as CMAP #fed7aa
-    class "Scenario Trace\n<size:9>trace-*</size>" as TRACE #fed7aa
-    class "Data Map\n<size:9>dmap-*</size>" as DMAP #fed7aa
-}
 
 ' ─── Связи внутри требований ───
 AS "1" --> "*" FN : имеет функции
@@ -183,13 +161,6 @@ NFR "1" ==> "*" LP : верифицируется
 TC_INT "*" --> "1" SCN : проверяет
 TC_FLT "1" --> "1" SCN : систематизирует отказы
 TC_FLT "1" --> "*" TC_INT : связывает FLT-строки
-
-' ─── Связи спецификации → код ───
-CMP "1" ==> "1" CMAP : маппится (по cap)
-SCN "1" ==> "1" TRACE : маппится, включая OE
-DATA "*" ==> "1" DMAP : маппится
-CDM "*" ==> "1" DMAP : маппится
-REPO "1" --> "*" CMAP : содержит
 
 ' ─── Сквозные ───
 ADR ..> CMP : обосновывает

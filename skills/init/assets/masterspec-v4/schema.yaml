@@ -1,6 +1,6 @@
 name: masterspec-v4
 version: 1
-description: Подготовка изменения MasterSpec 4.3 для метамодели 3.0.
+description: Подготовка изменения MasterSpec 5.0 для метамодели 4.0.
 artifacts:
   - id: proposal
     description: Цель и границы изменения, затем проекция канонического change
@@ -24,13 +24,13 @@ artifacts:
     description: Совместная вычитка изменения и его тест-плана
     generates: verify-report.md
     template: review.md
-    instruction: Вызови /mspx-review layer=change и сверь вердикт по текущей редакции через /mspx-status. Рецензент пишет только отчёт. Открытые вопросы из него переносит в summary.md автор пакета.
+    instruction: Вызови /mspx-review layer=change и проверь полноту затронутых сценариев по точкам вызова и исходам. Сверь вердикт через /mspx-status. Рецензент пишет только отчёт. Открытые вопросы из него переносит в summary.md автор пакета.
     requires: [change, test-plan]
   - id: design
     description: Проектирование реализации согласованного изменения
     generates: design.md
     template: design.md
-    instruction: Вызови /mspx-continue. Для implementation уточни параметры развёртывания в summary.md по design.md. Для spec-only после согласования переходи к задачам.
+    instruction: Вызови /mspx-continue. Для implementation начни разведку по code_roots и сохрани адреса в design.md. Проверь ревизию DDL в пакете. Уточни параметры развёртывания в summary.md. Для spec-only после согласования переходи к задачам.
     requires: [test-plan, review]
   - id: tasks
     description: Задачи реализации изменения
@@ -44,5 +44,6 @@ apply:
   instruction: >-
     Прочитай /mspx-status. Для implementation с тест-планом зарегистрируй открытый PR через /mspx-continue,
     выполни /mspx-red-tests и затем /mspx-apply в ветке фичи, не ожидая слияния. Для spec-only пропусти эти
-    проверки кода. После слияния следуй плану релиза, выполни /mspx-sync для всех пакетов и переходи к
-    /mspx-verify и сертификации в релизной ветке. При раннем слиянии выполни оставшиеся шаги по статусу.
+    проверки кода. После слияния следуй плану релиза, выполни /mspx-sync для всех пакетов и повтори GREEN
+    для implementation на общей версии. Перед сертификацией выполни /mspx-verify в релизной ветке и разбери
+    долг drift в составе релиза. При раннем слиянии выполни оставшиеся шаги по статусу.
