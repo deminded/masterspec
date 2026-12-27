@@ -133,6 +133,7 @@ class LabelEvidence(unittest.TestCase):
         report, rows = launch(c.root, checked)
         c.write_verification(checked, "PASS", "An unsupported claim is not sufficient")
         self.assertIn("fn-label/OE-INPUT", c.cli("record", "verify", ok=False)["error"])
+        self.assertIn("fn-label/OE-INPUT", c.cli("gate", "certify", ok=False)["error"])
         save_evidence(c, report, rows)
         self.assertEqual(c.cli("record", "verify")["next"], "certify")
         c.commit("Keep test run and evidence on top of the measured revision")
@@ -168,6 +169,11 @@ class LabelEvidence(unittest.TestCase):
         # A manual verification needs no fabricated run, marker or test ID.
         second = dict(rows[1], manual=dict(reviewer="Иван", input="Чай + мёд", expected="9", observed="9"))
         del second["test"], second["run_id"]
+        for observed, valid in (("9 символов", True), ("8,5 символов", True), ("10 символов", False),
+                                ("9 байт", False), ("≤ 9 символов", False)):
+            threshold = dict(second, manual=dict(second["manual"], expected="≤ 9 символов", observed=observed))
+            result = verify(report, [manual, threshold])
+            self.assertEqual(result == "", valid, result)
         report_path = save_evidence(c, report, [manual, second])
         (c.change / "oe-runs.json").unlink()
         c.write(report_path, "\n".join(line for line in report_path.read_text(encoding="utf-8").splitlines()

@@ -90,7 +90,12 @@ class UpgradeTests(unittest.TestCase):
         engine.load()
         del engine.state["certify"]["formula"]
         workflow.write_json(engine.state_file, engine.state)
+        registry = workflow.release.registry(c.root)
+        del registry["extension"]
+        workflow.write_json(c.root / "openspec/.mspx-release.json", registry)
         saved = c.commit("previous certificate")
+        self.assertEqual(c.cli("status")["next"], "release-complete")
+        c.write(self.index, self.index.read_text() + "\nNew owner contact\n")
         c.write(c.root / "fix.py", "value = 2\n")
         c.commit("emergency fix")
         workflow.release.start(c.root, "two")
@@ -173,6 +178,8 @@ class UpgradeTests(unittest.TestCase):
         c.write(trace, "---\ntype: scenario-trace\n---\n| tc-int-payment#retry | tests/test_pay.py |\n")
         with patch.object(upgrade.test_links, "inventory", return_value={"tc-int-payment#other": ["tests/test_pay.py:5"]}):
             self.assertIn("tc-int-payment#retry", str(self.plan()["blockers"]))
+        with patch.object(upgrade.test_links, "inventory", return_value={"tc-int-payment#retry": ["old/tests/test_pay.py:5"]}):
+            self.assertIn("tc-int-payment#retry", str(self.plan()["blockers"]))
         with patch.object(upgrade.test_links, "inventory", return_value={"tc-int-payment#retry": ["tests/test_pay.py:5"]}):
             self.assertFalse(self.plan()["blockers"])
 
@@ -231,3 +238,114 @@ class UpgradeTests(unittest.TestCase):
         receipt["before"][path] = "0" * 64
         with self.assertRaisesRegex(ValueError, "Cannot reproduce sync baseline"):
             workflow.sync_baseline(c.root, receipt, path, "")
+
+    def test_map_references_in_contract_and_approved_repair(self):
+        c = self.c
+        api = c.specs / "02-specifications/04-apis/external/api-demo.md"
+        c.write(api, "---\ntype: api\nsidecar_format: OpenAPI-3.1\nsidecar: api-demo.openapi.yaml\n---\n# API\n")
+        machine = api.with_suffix(".openapi.yaml")
+        c.write(machine, "openapi: 3.1.0\npaths: {}\nexternalDocs:\n  url: ../../../03-codemap/00-repo-map.md\n")
+        c.commit("legacy machine link")
+        workflow.release.start(c.root, "two")
+        c.commit("successor")
+        blocked = self.plan()
+        with self.assertRaisesRegex(ValueError, "drop-codemap"):
+            workflow.release.feature(c.root, "premature")
+        self.assertIn("api-demo.openapi.yaml:4", str(blocked["blockers"]))
+        with self.assertRaisesRegex(ValueError, "api-demo.openapi.yaml"):
+            self.plan(approve=blocked["fingerprint"])
+        c.write(machine, "openapi: 3.1.0\npaths: {}\nexternalDocs:\n  url: https://example.org/demo.git\n")
+        repair = c.commit("resolve machine reference in successor")
+        plan = self.plan()
+        self.assertFalse(plan["blockers"])
+        self.assertEqual(plan["preparation"]["head"], repair)
+        c.commit("unreviewed commit")
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.plan(approve=plan["fingerprint"])
+        self.assertEqual(self.plan(approve=self.plan()["fingerprint"])["result"], "applied")
+
+    def test_trace_test_column_cannot_disappear_without_a_marker(self):
+        c = self.c
+        trace = self.map.parent / "trace-demo.md"
+        c.write(c.root / "src/orders.spec.ts", "it('orders', () => expect(1).toBe(1))")
+        for label, value in (("Автотест", "`src/orders.spec.ts`"), ("Автотест", "`src/orders.ts`"),
+                             ("**Автотест**", "src/orders.ts"), ("Тест", "test"), ("Автотест", "unknown test")):
+            with self.subTest(value=value):
+                c.write(trace, "---\ntype: scenario-trace\n---\n-> scn-orders\n"
+                        f"| Грань | {label} |\n|---|---|\n| -> fn-orders/OE-LOAD | " + value + " |\n")
+                c.commit("legacy links")
+                plan = self.plan()
+                self.assertIn("trace-demo.md:7", str(plan["blockers"]))
+                with self.assertRaisesRegex(ValueError, "trace-demo.md:7"):
+                    self.plan(approve=plan["fingerprint"])
+                self.assertTrue(trace.exists())
+
+    def test_exact_repository_url_header_name_and_permissions(self):
+        c = self.c
+        c.write(self.passport, self.passport.read_text() + "\n- https://example.org/demo.gitops\nHeader `trace-id`\n")
+        c.write(self.passport, self.passport.read_text() + "\n~~~md\n## Репозитории\n- https://example.org/demo.git\n~~~\n")
+        c.commit("similar address")
+        workflow.release.start(c.root, "two")
+        c.commit("new branch")
+        self.passport.chmod(0o664)
+        mode = self.passport.stat().st_mode
+        plan = self.plan()
+        self.assertFalse(plan["blockers"])
+        self.plan(approve=plan["fingerprint"])
+        text = self.passport.read_text()
+        self.assertEqual(text.count("## Репозитории\n- https://example.org/demo.git\n"), 2)
+        self.assertIn("- https://example.org/demo.gitops\n", text)
+        self.assertEqual(mode, self.passport.stat().st_mode)
+
+    def test_legacy_schema_and_literal_example_survive_contract_migration(self):
+        c = self.c
+        api = c.specs / "02-specifications/04-apis/external/api-demo.md"
+        sample = "## Sample\n```md\n- **Business-reject codes:** ARCHIVE_ONLY\n```\n"
+        c.write(api, "---\ntype: api\ncontract_origin: authored\n"
+                "schema: {format: openapi-3.1, file: api-demo.openapi.yaml}\n---\n"
+                "## Business-reject codes\n- **Business-reject codes:** OLD\n\n" + sample)
+        schema = {"type": "object", "properties": {"code": {"type": "string", "enum": ["OLD"]}}}
+        c.write(api.with_suffix(".openapi.yaml"), json.dumps({"openapi": "3.1.0", "paths": {"/x": {"get": {
+            "operationId": "ask", "responses": {"400": {"content": {"application/json": {"schema": schema}}}}}}}}))
+        self.assertIn("ask", str(self.plan()["blockers"]))
+        decision = {"contracts": {"api-demo": {"keep_enum": ["ask"]}}}
+        plan, edits = upgrade.preview(c.root, "drop-codemap", decision)
+        self.assertFalse(plan["blockers"])
+        body = edits[api.relative_to(c.specs).as_posix()].decode().replace("\r\n", "\n")
+        self.assertEqual(body.count("| ask | OLD |"), 1)
+        self.assertTrue(body.endswith(sample))
+
+    def test_recover_discrepancies_and_stamp_require_actual_migration(self):
+        c = self.c
+        workflow.release.feature(c.root, "send")
+        c.staged()
+        c.planned()
+        c.integrate()
+        c.publish()
+        c.verified("pass")
+        file = c.specs / "recover/_reconciliation.yaml"
+        c.write(file, "spec-drift:\n  - {owner: fn-send, docs: 5, code: 30, status: open}\n")
+        c.commit("unresolved")
+        self.assertIn("fn-send", c.cli("gate", "certify", ok=False)["error"])
+        c.write(file, "spec-drift:\n  - {owner: fn-other, status: open}\n")
+        c.commit("unrelated")
+        self.assertIn("fn-other", str(c.cli("gate", "certify")["reconciliation_debt"]))
+        c.write(c.change / "certification-report.md", "EVIDENCE: reviewed\ncertification: full\n")
+        c.write(file, "spec-drift:\n  - {owner: fn-send, status: open}\n")
+        c.commit("reopened")
+        self.assertIn("fn-send", c.cli("record", "certify", ok=False)["error"])
+        c.write(file, "spec-drift:\n  - {owner: fn-send, status: resolved, resolution: owner approved 30}\n")
+        c.commit("resolve")
+        self.assertEqual(c.certified()["next"], "release-complete")
+        with self.assertRaisesRegex(ValueError, "drop-codemap"):
+            upgrade.stamp(c.root)
+        self.assertNotIn("meta_model_version", self.passport.read_text())
+        for row in ("owner: fn-send, status: open", "owner: [fn-send], status: open",
+                    "owner: fn-send, status: resolved, resolution: true"):
+            with self.subTest(row=row):
+                c.write(file, "spec-drift:\n  - {" + row + "}\n")
+                c.commit("Reopen discrepancy")
+                state = c.cli("status")
+                self.assertEqual(state["checks"]["certify"], "stale")
+                self.assertEqual(state["next"], "certify")
+                self.assertIn("_reconciliation.yaml", state["reason"])

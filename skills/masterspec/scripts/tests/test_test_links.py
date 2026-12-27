@@ -58,6 +58,17 @@ class TestLinks(unittest.TestCase):
         bases = self.bases if bases is None else bases
         return "\n".join(test_links.check(self.project, list(bases), bases, **options))
 
+    def test_typescript_template_and_python_source_encoding(self):
+        (self.repo / "sample.test.ts").write_text(
+            "const sample = `\n" + LINK + "`;\n/*\n" + LINK + "*/\n" + LINK + "it('real', () => {});\n")
+        (self.repo / "test_size.py").write_bytes(
+            ("# coding: cp1251\n# mspx:tc tc-int-validation#invalid-size\n"
+             "def test_size():\n    assert 'лимит'\n").encode("cp1251"))
+        base = self.commit(self.repo)
+        markers = {}
+        self.assertEqual(self.check({"..": base}, tests_by_step=markers), "")
+        self.assertEqual(set(markers["tc-int-validation#invalid-size"]), {"../sample.test.ts:7", "../test_size.py:2"})
+
     def test_only_changed_tests_and_subtests_including_later_commits(self):
         self.source.write_text(LEGACY + TEST)
         self.assertIn("commit test changes", self.check())

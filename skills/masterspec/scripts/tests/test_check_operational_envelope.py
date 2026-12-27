@@ -513,11 +513,12 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             catalog.write_text("\n".join(row for row in lines if not row.startswith("| FLT-005 |")),
                                encoding="utf-8")
             for affected, status in (({"scn-unrelated"}, 0), ({"scn-send-notification"}, 1)):
-                with self.subTest(affected=affected), redirect_stdout(io.StringIO()) as out:
-                    self.assertEqual(CHECKER.run(root, "code", affected=affected), status, out.getvalue())
-                    label = "BLOCKER" if status else "DEBT"
-                    self.assertIn(f"{label}: scn-send-notification: tc-flt-send-notification: шаг 2", out.getvalue())
-                    self.assertIn("mandatory mode restart", out.getvalue())
+                for layer in ("spec", "code"):
+                    with self.subTest(affected=affected, layer=layer), redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(CHECKER.run(root, layer, affected=affected), status, out.getvalue())
+                        label = "BLOCKER" if status else "DEBT"
+                        self.assertIn(f"{label}: scn-send-notification: tc-flt-send-notification: шаг 2", out.getvalue())
+                        self.assertIn("mandatory mode restart", out.getvalue())
 
     def test_unrelated_legacy_oe_link_is_debt_until_its_scenario_changes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -533,6 +534,77 @@ class OperationalEnvelopeCheckerTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(CHECKER.run(root, "spec", affected=["scn-send-notification"]), 1, out.getvalue())
             self.assertIn("unrealized in scn: fn-send-notification/OE-INPUT", out.getvalue())
+
+    def test_only_the_facet_cell_of_an_oe_mapping_row_assigns_an_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "factory"
+            shutil.copytree(self.EXAMPLE, root)
+            path = root / "02-specifications/02-scenarios/scn-send-notification.md"
+            body = path.read_text(encoding="utf-8")
+            facet = "fn-send-notification/OE-INPUT"
+            body = body.replace(f"| -> {facet} | этот сценарий |\n", "")
+            for note in (f"Формат `key|value`, см. -> {facet}.", f"| Справка | -> {facet} |",
+                         f"| -> {facet} | |", f"\n| Пример | Владелец |\n|---|---|\n| -> {facet} | шаг 1 |"):
+                with self.subTest(note=note):
+                    path.write_text(body.replace("\n## Проверка", note + "\n\n## Проверка"), encoding="utf-8")
+                    with redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(CHECKER.run(root, "spec"), 1, out.getvalue())
+                    self.assertIn(f"unrealized in scn: {facet}", out.getvalue())
+
+    def test_dmn_only_rule_resolves_and_a_markdown_copy_cannot_survive_deletion(self):
+        from algorithm_basis import check_algorithms
+        from case_index import CaseIndex, read_snapshot
+        from norm_coverage import clause_changes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "factory"
+            shutil.copytree(self.EXAMPLE, root)
+            alg = root / "02-specifications/03-algorithms/alg-retry.md"
+            alg.parent.mkdir(exist_ok=True)
+            alg.write_text("---\ntype: algorithm\nslug: alg-retry\nfactory: oe-example\nstatus: actual\n"
+                           "basis: business\nbasis_ref: adr-retry\nform: decision-table\n"
+                           "sidecar: alg-retry.dmn\nsidecar_format: dmn-1.x\n---\n"
+                           "## Правила\nОграничение повторов задано в таблице Retry.\n", encoding="utf-8")
+            decision = root / "04-decisions/adr-retry.md"
+            decision.parent.mkdir(exist_ok=True)
+            decision.write_text("---\ntype: adr\nslug: adr-retry\nstatus: accepted\n---\n# Retry\n", encoding="utf-8")
+            machine = alg.with_suffix(".dmn")
+            row = ('<rule id="rule-7"><inputEntry><text>&gt;3</text></inputEntry>'
+                   '<outputEntry><text>"LIMIT"</text></outputEntry></rule>')
+            xml = ('<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" namespace="urn:retry">'
+                   '<decision id="Retry"><decisionTable id="limits" hitPolicy="UNIQUE">'
+                   '<input><inputExpression><text>attempt</text></inputExpression></input>'
+                   '<output name="result"/>' + row + '</decisionTable></decision></definitions>')
+            machine.write_text(xml, encoding="utf-8")
+            key = "alg-retry#rule-7"
+            case = root / "02-specifications/08-test-cases/tc-int-send-notification.md"
+            case.write_text(case.read_text(encoding="utf-8").replace(
+                "-> fn-send-notification#AC-02", f"-> {key} -> fn-send-notification#AC-02"), encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(CHECKER.run(root, "spec"), 0, out.getvalue())
+            original = read_snapshot(root, decisions=True)
+            sid = machine.relative_to(root).as_posix()
+            changed = original | {sid: original[sid].replace(b"&gt;3", b"&gt;4")}
+            for plan in (False, True):
+                CaseIndex(original, plan=plan).check_clause(key)
+                self.assertEqual(clause_changes(original, changed, legacy=not plan), {key: "modified"})
+            with alg.open("a", encoding="utf-8") as file:
+                file.write("7. После трёх ошибок действует ограничение.\n")
+            before = read_snapshot(root, decisions=True)
+            machine.write_text(xml.replace(row, ""), encoding="utf-8")
+            after = read_snapshot(root, decisions=True)
+            for plan in (False, True):
+                self.assertEqual(clause_changes(before, after, legacy=not plan), {key: "removed"})
+                with self.assertRaisesRegex(ValueError, "unresolved clause"):
+                    CaseIndex(after, plan=plan).check_clause(key)
+            self.assertIn(key, str(check_algorithms(after, before)[0]))
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(CHECKER.run(root, "spec"), 1, out.getvalue())
+            self.assertIn(f"unresolved {key}", out.getvalue())
+            self.assertIn(f"unresolved clause: {key}", out.getvalue())
+            for broken, reason in ((xml.replace(row, row * 2), "duplicate DMN"), ("<broken", "invalid DMN")):
+                errors, _ = check_algorithms(before | {sid: broken.encode()})
+                self.assertIn(reason, str(errors))
 
     def test_code_evidence_scope_never_narrows_release_spec_checks(self):
         with tempfile.TemporaryDirectory() as directory:

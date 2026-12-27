@@ -33,6 +33,7 @@ if yaml is not None:
     from norm_coverage import actions, clauses, step_fields
     from scenario_coverage import check_completeness, oe_references, steps_by_scenario
     from algorithm_basis import check_algorithms
+    from scenario_notation import pull_rules
 
     _CONTRACT_SPEC = importlib.util.spec_from_file_location(
         "masterspec_contract_validation", Path(__file__).with_name("contract_validation.py")
@@ -429,8 +430,7 @@ def scenario_call_apis(text: str, notation: str) -> set[str]:
     if notation == "pull-rules":
         return {
             api
-            for line in scenario_behavioral_lines(text)
-            if line.lstrip().startswith("|")
+            for _, line in pull_rules(Document(text))
             for api in API_REF.findall(line)
         }
     apis: set[str] = set()

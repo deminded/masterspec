@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import stat
+from urllib.parse import unquote
 
 from algorithm_basis import check_algorithms, fields, references
-from change_projection import spec_slice
+from change_projection import spec_slice, visible_lines
 from operation_codes import read_codes
 import test_links
 import workflow as work
@@ -15,7 +17,6 @@ import workflow as work
 
 INDEX = "00-masterspec-index.md"
 OLD = "03-codemap"
-LINK = re.compile(r"(?:\b03-codemap/|(?<![\w-])(?:00-repo-map|(?:trace|cmap|dmap)-[a-z0-9][a-z0-9-]*))")
 URL = re.compile(r"(?:https?://|ssh://|git://|git@)[^\s<>|\x60\]]+")
 RELEASE = work.release
 
@@ -41,6 +42,25 @@ def historical_inputs(flow, cert):
     return (values,)
 
 
+def restore_spec(flow, cert, target):
+    """Materialize only normative inputs, at the commit that first stored this receipt."""
+    rev = certificate_commit(flow, cert)
+    prefix = os.fsdecode(work.git_output(flow.root, "rev-parse", "--show-prefix")).rstrip("\r\n")
+    layers = ("00-masterspec-index.md", "00-glossary.md", "01-requirements", "02-specifications", "04-decisions")
+    entries = work.git_output(flow.root, "ls-tree", "-r", "-z", rev, "--",
+                              *("openspec/specs/" + folder for folder in layers))
+    for entry in entries.split(b"\0")[:-1]:
+        info, raw = entry.split(b"\t", 1)
+        name = os.fsdecode(raw)
+        work.ensure(info.startswith(b"100") and name.startswith("openspec/specs/"),
+                    f"Invalid historical specification file: {name}")
+        path = work.child(target, *Path(name.removeprefix("openspec/specs/")).parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as file:
+            file.write(work.git_output(flow.root, "cat-file", "--filters", f"{rev}:{prefix}{name}"))
+    return rev
+
+
 def _header(data, **updates):
     match = re.match(rb"^(?:\xef\xbb\xbf)?---\r?\n(.*?)^---(?:\r?\n|$)", data, re.M | re.S)
     work.ensure(match, "Missing YAML header")
@@ -61,16 +81,25 @@ def _header(data, **updates):
 def _extend(raw, heading, entries):
     newline = "\r\n" if b"\r\n" in raw else "\n"
     text = raw.decode()
-    lines = ["- " + value for value in entries if value not in text]
+    source = text.splitlines(keepends=True)
+    visible = visible_lines(text)[1]
+    matches = [i for i, line in enumerate(visible)
+               if re.fullmatch(r"##\s+" + re.escape(heading) + r"(?:\s+.*)?", line)]
+    work.ensure(len(matches) <= 1, f"Ambiguous migration section: {heading}")
+    offset = matches[0] + 1 if matches else len(visible)
+    end = next((i for i in range(offset, len(visible)) if re.match(r"^#{1,2}\s", visible[i])), len(visible))
+    section = "\n".join(visible[offset:end])
+    known = {value.rstrip(".,)") for value in URL.findall(section)}
+    items = {line.strip().removeprefix("- ") for line in section.splitlines()}
+    lines = ["- " + value for value in entries if value not in (known if URL.fullmatch(value) else items)]
     if not lines:
         return raw
-    match = re.search(r"(?m)^## " + re.escape(heading) + r"[^\n]*(?:\n|$)", text)
-    if not match:
-        text = text.rstrip() + newline * 2 + "## " + heading + newline
-        pos = len(text)
-    else:
-        pos = match.end()
-    return (text[:pos] + newline.join(lines) + newline + text[pos:]).encode()
+    prefix = "".join(source[:offset])
+    if not matches:
+        prefix = prefix.rstrip() + newline * 2 + "## " + heading + newline
+    elif not prefix.endswith("\n"):
+        prefix += newline
+    return (prefix + newline.join(lines) + newline + "".join(source[offset:])).encode()
 
 
 def _contracts(snapshot, decisions, report, edits):
@@ -82,10 +111,13 @@ def _contracts(snapshot, decisions, report, edits):
         machine = meta.get("sidecar") or (meta.get("schema") or {}).get("file")
         if not machine:
             continue
-        raw = snapshot.get(Path(path).with_name(machine).as_posix())
+        address = Path(path).with_name(machine).as_posix()
+        raw = snapshot.get(address)
         if not raw:
+            report["blockers"].append(f"{slug}: missing contract {address}")
             continue
-        registry = read_codes(data.decode("utf-8-sig"), raw)
+        registry = read_codes(data.decode("utf-8-sig"), raw, path=address, snapshot=snapshot)
+        report["blockers"].extend(f"{slug}: {error}" for error in registry.contract_errors)
         enums = {op: {key: sorted(values) for key, values in pointers.items()}
                  for op, pointers in registry.enums.items() if pointers}
         authored = meta.get("contract_origin", "authored") == "authored"
@@ -98,11 +130,11 @@ def _contracts(snapshot, decisions, report, edits):
         if not operations:
             report["debt"].append(f"{slug}: assign operation IDs when touched")
             continue
-        if enums and authored and not set(enums) <= set(meta.get("legacy_code_enum", [])):
+        retain = enums and authored and not set(enums) <= set(meta.get("legacy_code_enum", []))
+        if retain:
             if sorted(choice.get("keep_enum", [])) != sorted(enums):
                 report["blockers"].append(f"{slug}: owner must explicitly retain or remove enums {sorted(enums)}")
                 continue
-            data = _header(data, legacy_code_enum=sorted(enums))
         if registry.legacy is not None:
             codes = choice.get("codes")
             if codes is None and len(operations) == 1:
@@ -122,14 +154,77 @@ def _contracts(snapshot, decisions, report, edits):
                 rows.append(f"| {op} | {', '.join(codes[op]) or 'N/A'} | {field} |")
             newline = "\r\n" if b"\r\n" in data else "\n"
             replacement = newline.join(rows)
-            if not re.search(rb"(?im)^## Business-reject codes[ \t]*\r?$", data):
+            visible = visible_lines(data.decode("utf-8-sig"))[1]
+            if not any(re.fullmatch(r"## Business-reject codes[ \t]*", line, re.I) for line in visible):
                 replacement = "## Business-reject codes" + newline + replacement
-            data = re.sub(r"(?im)^[ \t]*-[ \t]*\*\*Business-reject codes:\*\*[^\r\n]*",
-                          lambda _: replacement, data.decode()).encode()
-        issues = read_codes(data.decode("utf-8-sig"), raw).errors
+            lines = data.decode().splitlines(keepends=True)
+            index = registry.legacy_line - 1
+            line = lines[index]
+            work.ensure(re.match(r"(?i)^[ \t]*-[ \t]*\*\*Business-reject codes:\*\*", line),
+                        f"{slug}: ambiguous legacy registry line")
+            lines[index] = replacement + line[len(line.rstrip("\r\n")):]
+            data = "".join(lines).encode()
+        if retain:
+            data = _header(data, legacy_code_enum=sorted(enums))
+        issues = read_codes(data.decode("utf-8-sig"), raw, path=address, snapshot=snapshot).errors
         report["blockers"].extend(f"{slug}: {error}" for error in issues)
         if data != snapshot[path]:
             edits[path] = data
+
+
+def _index_without_map(data):
+    lines = data.splitlines(keepends=True)
+    visible = visible_lines(data.decode("utf-8-sig"))[1]
+    result = []
+    skipping = False
+    for i, line in enumerate(lines):
+        if re.match(r"^ {0,3}#{1,2}\s", visible[i]):
+            skipping = bool(re.match(r"^ {0,3}##\s+5(?:\.|\s|$)", visible[i]))
+        if not skipping:
+            result.append(line)
+    return b"".join(result)
+
+
+def _references(name, data, removed):
+    # Slugs must be real map objects, not arbitrary HTTP headers like trace-id.
+    slugs = {Path(p).stem for p in removed}
+    if not slugs:
+        return
+    slug = re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, sorted(slugs))) + r")(?![\w-])")
+    text = data.decode("utf-8-sig")
+    lines = visible_lines(text)[1] if name.endswith(".md") else text.splitlines()
+    for number, line in enumerate(lines, 1):
+        normalized = unquote(line).replace("\\", "/")
+        if "03-codemap/" in normalized or slug.search(normalized):
+            yield f"{name}:{number}: {line.strip()}"
+
+
+def _trace_rows(name, text, report):
+    test_columns = set()
+    lines = text.splitlines()
+    for number, line in enumerate(lines, 1):
+        cells = [part.strip() for part in line.strip().strip("|").split("|")]
+        if "|" not in line:
+            test_columns.clear()
+        elif number < len(lines) and "|" in lines[number] and all(
+                re.fullmatch(r":?-+:?", part.strip()) for part in lines[number].strip().strip("|").split("|")):
+            test_columns = {i for i, c in enumerate(cells)
+                            if re.fullmatch(r"(?:авто)?тест(?:ы)?|auto(?:mated)? tests?|tests?",
+                                            c.strip("*_` "), re.I)}
+            continue
+        if all(re.fullmatch(r":?-+:?", c) for c in cells):
+            continue
+        cases = set(re.findall(r"tc-(?:acc|int)-[a-z0-9-]+(?:#[A-Za-z0-9_.-]+)?", line))
+        files = set(re.findall(r"[\w./-]*(?:tests?/|test[_-]|[_-]test\.|Test(?:s)?\.|\.(?:spec|test)\.)[\w./-]*", line))
+        for i in test_columns:
+            if i >= len(cells) or cells[i] in ("", "—", "-", "N/A"):
+                continue
+            paths = re.findall(r"[\w./-]+\.[A-Za-z0-9]+(?=[:#\x60\s,;)\]]|$)", cells[i])
+            if not paths and not re.fullmatch(r"(?:->\s*)?\x60?tc-(?:acc|int)-[a-z0-9-]+(?:#[\w.-]+)?\x60?", cells[i]):
+                report["blockers"].append(f"{name}:{number}: unresolved test link {cells[i]}")
+            files.update(paths)
+        if cases or files:
+            yield f"{name}:{number}", cases, sorted(files), set(re.findall(r"fn-[a-z0-9-]+/OE-[A-Z]+", line))
 
 
 def _map(root, specs, snapshot, decisions, report, edits):
@@ -150,13 +245,8 @@ def _map(root, specs, snapshot, decisions, report, edits):
                     report["blockers"].append(f"{name}: unresolved repository address {line}")
         if path.stem.startswith("trace-") or fields(raw).get("type") == "scenario-trace":
             scenarios = set(re.findall(r"(?:->|→)\s*(scn-[a-z0-9-]+)", text))
-            for number, line in enumerate(text.splitlines(), 1):
-                cases = set(re.findall(r"tc-(?:acc|int)-[a-z0-9-]+(?:#[A-Za-z0-9_.-]+)?", line))
-                paths = re.findall(r"[\w./-]*(?:tests?/|test[_-]|[_-]test\.|Test(?:s)?\.)[\w./-]*", line)
-                if not paths and not cases:
-                    continue
-                facets = set(re.findall(r"fn-[a-z0-9-]+/OE-[A-Z]+", line))
-                traces[f"{name}:{number}"] = (cases, paths, facets, scenarios)
+            for address, cases, paths, facets in _trace_rows(name, text, report):
+                traces[address] = (cases, paths, facets, scenarios)
         edits[name] = None
     passports = [p for p in snapshot if work.passport_location(p) and work.passport_stamp(snapshot[p])[0]]
     target = decisions.get("passport", passports[0] if len(passports) == 1 else None)
@@ -167,7 +257,7 @@ def _map(root, specs, snapshot, decisions, report, edits):
         else:
             edits[target] = _extend(snapshot[target], "Репозитории", sorted(links))
     index = snapshot.get(INDEX, b"")
-    cleaned = re.sub(rb"(?ms)^##[ \t]+5\.(?:[ \t]+[^\n]*)?\r?\n.*?(?=^##[ \t]|\Z)", b"", index)
+    cleaned = _index_without_map(index)
     report["drop_index_section_5"] = index != cleaned
     gaps = decisions.get("unavailable", [])
     work.ensure(isinstance(gaps, list) and set(gaps) <= links, "unavailable must name mapped repository URLs")
@@ -177,17 +267,19 @@ def _map(root, specs, snapshot, decisions, report, edits):
     if index != cleaned:
         edits[INDEX] = cleaned
     for name, data in snapshot.items():
-        if not name.endswith(".md"):
-            continue
-        for number, line in enumerate(edits.get(name, data).decode().splitlines(), 1):
-            if LINK.search(line):
-                report["blockers"].append(f"{name}:{number}: {line.strip()}")
+        report["blockers"].extend(_references(name, edits.get(name, data), report["remove"]))
     if traces:
         roots = decisions.get("code_roots") or [os.path.relpath(work.repo_root(root), root)]
         markers = test_links.inventory(root, roots, warnings=report["debt"])
         report["test_links"] = {}
         from scenario_coverage import steps_by_scenario
         direct = steps_by_scenario(snapshot)
+
+        def location_matches(location, path):
+            filename = re.sub(r"(?:::[^:]*|:\d+)$", "", location.replace("\\", "/"))
+            target = Path(path).as_posix()
+            return filename == target or any(filename == (Path(name) / target).as_posix() for name in roots)
+
         for address, (cases, paths, facets, scenarios) in traces.items():
             chosen = decisions.get("trace_steps", {}).get(address)
             candidates = {chosen} if chosen else set(markers)
@@ -199,12 +291,12 @@ def _map(root, specs, snapshot, decisions, report, edits):
                 if linked or not chosen:
                     candidates &= linked
             found = {step: [loc for loc in markers.get(step, []) if not paths or any(
-                         loc.replace("\\", "/").split(":")[0].endswith(p) for p in paths)]
+                         location_matches(loc, p) for p in paths)]
                      for step in sorted(candidates)
                      if not cases or step in cases or step.partition("#")[0] in cases}
             found = {step: locations for step, locations in found.items() if locations}
             report["test_links"][address] = dict(cases=sorted(cases), facets=sorted(facets), files=paths, found=found)
-            if (not found or any(not any(p in loc for group in found.values() for loc in group) for p in paths)
+            if (not found or any(not any(location_matches(loc, p) for group in found.values() for loc in group) for p in paths)
                     or any(not any(key == case or key.partition("#")[0] == case for key in found) for case in cases)):
                 report["blockers"].append(f"Missing mspx:tc marker for {address} {sorted(cases | facets)} {paths}")
 
@@ -234,6 +326,33 @@ def _algorithms(root, snapshot, decisions, report, edits):
     report["debt"].extend(debt)
 
 
+def _preparation(root, snapshot, report):
+    data = RELEASE.registry(root)
+    if not data or data.get("extension") != 5 or RELEASE.baseline_intact(root, data):
+        return
+    base = data["base_commit"]
+    head = work.git_output(root, "rev-parse", "HEAD").decode().strip()
+    if RELEASE.git(root, "merge-base", "--is-ancestor", base, head, allow_failure=True).returncode:
+        report["blockers"].append("Restore the release baseline before migration")
+        return
+    diff = work.git_output(root, "diff", "--relative", "--no-renames", "--name-only", "-z",
+                           base, head, "--", "openspec/specs")
+    prepared = {}
+    for raw in diff.split(b"\0")[:-1]:
+        path = os.fsdecode(raw)
+        name = path.removeprefix("openspec/specs/")
+        if name not in snapshot:
+            report["blockers"].append(f"Unexpected preparation change: {path}")
+            continue
+        old = RELEASE.git(root, "cat-file", "--filters", f"{base}:./{path}", allow_failure=True)
+        links = [] if old.returncode else list(_references(name, old.stdout, report["remove"]))
+        if not links:
+            report["blockers"].append(f"Unrelated preparation change: {path}")
+        else:
+            prepared[name] = dict(before=work.digest(old.stdout), after=work.digest(snapshot[name]), links=links)
+    report["preparation"] = dict(base=base, head=head, files=prepared)
+
+
 def preview(root, command, decisions):
     specs = work.project_directory(root, "specs")
     snapshot = spec_slice(specs, review=True)
@@ -241,6 +360,7 @@ def preview(root, command, decisions):
     edits = {}
     if command == "drop-codemap":
         _map(root, specs, snapshot, decisions, report, edits)
+        _preparation(root, snapshot, report)
         _contracts(snapshot, decisions.get("contracts", {}), report, edits)
     else:
         _algorithms(root, snapshot, decisions.get("algorithms", {}), report, edits)
@@ -250,13 +370,17 @@ def preview(root, command, decisions):
     return report, edits
 
 
-def _replace(path, raw):
+def _replace(path, raw, *, mode=None):
     if raw is None:
         path.unlink()
         return
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp.write(raw)
     try:
+        if mode is None and path.exists():
+            mode = stat.S_IMODE(path.stat().st_mode)
+        if mode is not None:
+            os.chmod(tmp.name, mode)
         os.replace(tmp.name, path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
@@ -303,7 +427,7 @@ def _rollback(root, pending):
         work.ensure(work.digest(raw) == pending["before"][name], f"Restore original bytes: {name}")
         restores[path] = raw
     for path, raw in restores.items():
-        _replace(path, raw)
+        _replace(path, raw, mode=pending.get("modes", {}).get(path.relative_to(specs).as_posix()))
 
 
 def migrate(root, command, decisions, approval=None):
@@ -335,7 +459,9 @@ def migrate(root, command, decisions, approval=None):
                 "Apply on the newly opened release branch before creating any packages")
     RELEASE.check_rollover(root, data)
     RELEASE.require_clean(root, "openspec")
-    work.ensure(RELEASE.baseline_intact(root, data), "Restore the release baseline")
+    work.ensure(RELEASE.baseline_intact(root, data) or (command == "drop-codemap" and
+                report.get("preparation", {}).get("head") == work.git_output(root, "rev-parse", "HEAD").decode().strip()),
+                "Restore the release baseline")
     if not edits:
         return dict(report, result="unchanged")
     specs = work.project_directory(root, "specs")
@@ -345,6 +471,7 @@ def migrate(root, command, decisions, approval=None):
     work.ensure(preview(root, command, decisions)[0] == report, "Migration inputs changed")
     pending = dict(request=work.key(str(root), command, decisions, approval), registry=data,
                    head=work.git_output(root, "rev-parse", "HEAD").decode().strip(), report=report,
+                   modes={p: stat.S_IMODE(path.stat().st_mode) for p, path in paths.items()},
                    before={p: work.digest(raw) for p, raw in original.items()},
                    after={p: work.digest(raw) if raw is not None else None for p, raw in edits.items()})
     work.write_json(intent, pending)
@@ -362,7 +489,7 @@ def migrate(root, command, decisions, approval=None):
             raise
         for name in reversed(written):
             if (paths[name].read_bytes() if paths[name].exists() else None) == edits[name]:
-                _replace(paths[name], original[name])
+                _replace(paths[name], original[name], mode=pending["modes"][name])
         intent.unlink()
         raise
     if command == "drop-codemap":
@@ -376,18 +503,28 @@ def migrate(root, command, decisions, approval=None):
     return _finish(root, data, intent, pending)
 
 
+def require_migrated(root):
+    specs = work.project_directory(root, "specs")
+    index = work.optional(work.child(specs, INDEX))
+    tracked = work.git_output(root, "ls-tree", "-z", "HEAD", "--", "openspec/specs/" + OLD)
+    work.ensure(not tracked and _index_without_map(index) == index,
+                "Legacy 03-codemap or index §5 remains. Complete drop-codemap before the first feature.")
+
+
 def stamp(root):
     data = RELEASE.registry(root)
     order = ((data or {}).get("plan") or {}).get("order")
     work.ensure(order and RELEASE.branch_name(root) == data["branch"] and set(order) == set(RELEASE.changes(root)),
                 "Stamp only a complete release plan on its owning branch")
     RELEASE.require_clean(root, "openspec/specs")
+    require_migrated(root)
     passports = {}
     for name in order:
         flow = work.Workflow(root, name)
         work.ensure(flow.status()["next"] == "release-complete" and flow.state["certify"].get("formula") == 5,
                     f"Complete full certification for {name} before the 4.0 stamp")
         work.drift.check(flow)
+        work.release_scope.reconcile(flow, work.release_scope.assessment(flow))
         passports.update(flow.passports)
     work.ensure(passports, "Missing system passport")
     originals = {}

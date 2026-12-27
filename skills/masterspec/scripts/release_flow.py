@@ -413,6 +413,9 @@ def feature(root, name):
     data = registry(root)
     require(data, "Start a release first")
     require_current(data)
+    if data.get("previous_release"):
+        from factory_upgrade import require_migrated
+        require_migrated(root)
     dest = f"feature/{data['release']}/{name}"
     current = branch_name(root)
     if current != dest:

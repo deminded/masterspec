@@ -11,7 +11,9 @@ from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 
 import case_yaml
 import change_test_plan
@@ -40,12 +42,21 @@ def git(path, *args):
     return kernel().git_output(path, *args).decode("utf-8", "surrogateescape")
 
 
-def settings(root):
+def read_settings(root):
     path = kernel().child(root, "openspec", CONFIG)
     if not path.exists():
         return {}
     cfg = case_yaml.mapping(path.read_text(encoding="utf-8-sig"), contract=True)
     require(cfg.get("ci", "off") in MODES, f"{CONFIG}: expected ci off, warn or block")
+    require(cfg, f"{CONFIG}: empty drift configuration")
+    return cfg
+
+
+def settings(root, cfg=None):
+    if cfg is None:
+        cfg = read_settings(root)
+    if not cfg:
+        return {}
     roots = cfg.get("roots")
     require(isinstance(roots, dict) and roots, f"{CONFIG}: expected roots")
     locations = set()
@@ -92,9 +103,10 @@ def baseline(root, cfg):
     target = kernel().child(path.parent, ".mspx-baseline.json")
     current = red_tests.read_json(target) if target.exists() else {}
     edits = dict(current)
+    points = latest(root, cfg, project_revision(root, cfg))
     for repo, item in cfg["roots"].items():
         if not item.get("start") and repo not in edits:
-            _, edits[repo] = checkout(root, item)
+            edits[repo] = points[repo]["head"] if repo in points else checkout(root, item)[1]
     if current != edits:
         kernel().write_json(target, edits)
     return {repo: item.get("start") or edits[repo] for repo, item in cfg["roots"].items()}
@@ -118,33 +130,64 @@ def cache_file(root):
 
 def cached(root):
     """No Git, source tree traversal or dependency on available code checkouts."""
-    if not kernel().child(root, "openspec", CONFIG).exists():
-        return {"status": "not-configured"}
+    configured = kernel().child(root, "openspec", CONFIG).exists()
     path = cache_file(root)
     if not path.exists():
-        return {"status": "not-scanned"}
+        return {"status": "not-scanned" if configured else "not-configured"}
     try:
         report = red_tests.read_json(path)
-        report["status"] = "cached"
+        report["status"] = "cached" if configured else "missing-settings"
         return report
     except (ValueError, OSError):
         return {"status": "invalid-cache"}
 
 
-def latest(root):
-    """Find per-repository checkpoints in committed packages, including the archive."""
+def project_revision(root, cfg):
+    """Pin the integration revision once, even when running from a feature checkout."""
+    project = kernel().repo_root(root)
+    for item in cfg["roots"].values():
+        if (root / item["path"]).resolve() == project:
+            try:
+                return checkout(root, item)[1]
+            except (ValueError, OSError):
+                # The per-root scan reports this branch as unchecked. Keep
+                # inspecting the other checkouts against the release ledger.
+                break
+    branch = (kernel().release.registry(root) or {}).get("branch")
+    return resolve(root, "refs/heads/" + branch if branch else "HEAD")
+
+
+def latest(root, cfg, project):
+    """Find per-repository checkpoints in committed packages, including archived 4.x journals."""
     points = {}
-    paths = git(root, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "openspec/changes")
+    locations = {(root / item["path"]).resolve(): name for name, item in cfg["roots"].items()}
+    paths = git(root, "ls-tree", "-r", "--name-only", "-z", project, "--", "openspec/changes")
     for path in paths.split("\0"):
         if not re.fullmatch(r"openspec/changes/(?:archive/)?[^/]+/\.mspx-state\.json", path):
             continue
-        cert = json.loads(git(root, "cat-file", "blob", f"HEAD:./{path}")).get("certify") or {}
-        if cert.get("verdict") != "pass" or not cert.get("drift"):
+        cert = json.loads(git(root, "cat-file", "blob", f"{project}:./{path}")).get("certify") or {}
+        if cert.get("verdict") != "pass" or not cert.get("code_revisions"):
             continue
         at = kernel().trail_time(cert["at"])
-        for repo, point in cert["drift"]["roots"].items():
-            require(any(row["commit"] == point["head"] and row["root"] == point["path"]
-                        for row in cert["code_revisions"]), f"Invalid drift checkpoint: {repo} in {path}")
+        tracked = (cert.get("drift") or {}).get("roots", {})
+        per_root = {}
+        for row in cert["code_revisions"]:
+            repo = locations.get((root / row["root"]).resolve())
+            if not repo:
+                continue
+            require(SHA.fullmatch(row["commit"]), f"Invalid certificate revision: {repo} in {path}")
+            if repo in per_root and row["commit"] != per_root[repo]["head"]:
+                require(cfg["roots"][repo].get("start"), f"{repo}: ambiguous certificate in {path}. Specify start SHA")
+                per_root[repo] = dict(head=cfg["roots"][repo]["start"])
+                continue
+            # Before 5.0 there was no named drift cursor. The exact checkout
+            # path still identifies the verified root, including external DDL.
+            point = tracked.get(repo) or dict(head=row["commit"])
+            if repo in tracked:
+                require((point["head"], point["path"]) == (row["commit"], row["root"]),
+                        f"Invalid drift checkpoint: {repo} in {path}")
+            per_root[repo] = point
+        for repo, point in per_root.items():
             if repo not in points or points[repo][0] < at:
                 points[repo] = at, point
     return {key: value for key, (_, value) in points.items()}
@@ -241,9 +284,13 @@ def decide(root, cfg, args):
     item = cfg["roots"][args.repo]
     path = decision_path(root, args.repo, args.sha)
     repo, head = checkout(root, item)
-    require(args.sha in commits(repo, item["start"], head), f"{args.sha}: outside integration history")
+    point = latest(root, cfg, project_revision(root, cfg)).get(args.repo, {})
+    pending = point.get("open", [])
+    # A previous installer may have chosen a baseline *after* a 4.x
+    # certificate. Every hotfix discovered from that certificate is actionable.
+    require(args.sha in pending or args.sha in commits(repo, item["start"], head) or
+            point and args.sha in commits(repo, point["head"], head), f"{args.sha}: outside integration history")
     files = changed(repo, args.sha + "^1", args.sha)
-    pending = latest(root).get(args.repo, {}).get("open", [])
     require(working_files(root, repo, item, files) or args.sha in pending, "No working code at that revision")
     data = {"repo": args.repo, "sha": args.sha, "decision": args.decision}
     for key in ("reason", "due", "issue", "change", "areas"):
@@ -329,11 +376,42 @@ def packages(root):
     return result
 
 
-def association(root, repo, name, sha, diff, message, members):
+def published(root, project):
+    """Replay the ordinary receipt and plan validators against the integration tree only."""
+    registry = kernel().release.REGISTRY
+    if not git(root, "ls-tree", project, "--", registry):
+        return {}
+    data = json.loads(git(root, "cat-file", "blob", f"{project}:./{registry}"))
+    if not data.get("plan"):
+        return {}
+    if kernel().release.branch_name(root) == data["branch"] and project == resolve(root, "HEAD"):
+        return packages(root)
+    # Do not switch the user's branch, move refs or run checkout hooks. A local
+    # temporary clone borrows objects and materializes just the planning files
+    # needed by the existing release validators, excluding the retired layer.
+    source = kernel().repo_root(root)
+    prefix = root.relative_to(source)
+    with tempfile.TemporaryDirectory(prefix="mspx-drift-") as tmp:
+        target = Path(tmp) / "snapshot"
+        git(source, "clone", "--no-checkout", "--shared", "--single-branch", "--branch", data["branch"],
+            "--", str(source), str(target))
+        require(resolve(target, "HEAD") == project, "Integration branch moved during drift. Retry the scan")
+        git(target, "read-tree", project)
+        paths = [":(top,literal)" + (prefix / "openspec" / p).as_posix()
+                 for p in (".mspx-release.json", "changes", "specs")]
+        exclusions = [":(top,exclude,literal)" + (prefix / "openspec" / p).as_posix()
+                      for p in ("changes/archive", "specs/03-codemap", "specs/.work")]
+        names = kernel().git_output(target, "ls-files", "-z", "--", *paths, *exclusions)
+        run = subprocess.run(["git", "-C", str(target), "checkout-index", "-z", "--stdin"],
+                             input=names, capture_output=True)
+        require(not run.returncode, run.stderr.decode("utf-8", "replace"))
+        return packages(target / prefix)
+
+
+def association(root, repo, name, sha, diff, members):
     """Carry the integration SHA, including a squash whose original commits disappeared."""
     names = {key for key, package in members.items()
              if sha in package["meta"].get("mspx_commits", {}).get(name, [])}
-    names.update(re.findall(r"^Spec-Package:[ \t]*([a-z0-9._-]+/[a-z][a-z0-9-]*)[ \t]*$", message, re.M))
     if root.is_relative_to(repo):
         prefix = (root.relative_to(repo) / "openspec/changes").as_posix()
         for filename in diff:
@@ -351,7 +429,30 @@ def association(root, repo, name, sha, diff, message, members):
     return next(iter(names), None)
 
 
-def inspect_commit(root, repo, name, item, sha, members, *, carried=False):
+def decision_files(root, name, project, checkpoint):
+    """The planning repository and an external code root have independent histories."""
+    folder = f"openspec/drift/{name}/"
+    records = {}
+    for row in git(root, "ls-tree", "-r", "-z", project, "--", folder).split("\0")[:-1]:
+        mode, kind, blob = row.split("\t", 1)[0].split()
+        path = row.split("\t", 1)[1]
+        sha = path.removeprefix(folder).removesuffix(".json")
+        require(kind == "blob" and mode in ("100644", "100755") and SHA.fullmatch(sha) and
+                path == folder + sha + ".json", f"Invalid decision path: {path}")
+        records[sha] = blob
+    base = checkpoint.get("decision_base")
+    if base:
+        require(SHA.fullmatch(base), f"Invalid decision checkpoint: {name}")
+        changes = git(root, "diff", "--relative", "--name-only", "--no-renames", "-z", base, project, "--", folder)
+        updated = {Path(p).stem for p in changes.split("\0")[:-1] if SHA.fullmatch(Path(p).stem)}
+    else:
+        # Older certificates predate the ledger cursor. Read the committed
+        # decisions again on the first scan instead of dropping a correction.
+        updated = set(records) if checkpoint else set()
+    return records, updated
+
+
+def inspect_commit(root, repo, name, item, sha, members, decisions, *, carried=False):
     diff = changed(repo, sha + "^1", sha)
     files = working_files(root, repo, item, diff)
     if not files and not carried:
@@ -361,15 +462,13 @@ def inspect_commit(root, repo, name, item, sha, members, *, carried=False):
     record = dict(repo=name, sha=sha, areas=areas(item, files) or ["?"], decision="unclaimed", open=True)
     choice = decision_path(root, name, sha)
     decision = declaration(message)
-    if choice.exists():
-        relative = choice.relative_to(root).as_posix()
-        if git(root, "ls-tree", "-z", "HEAD", "--", relative) and not git(root, "diff", "--name-only", "HEAD", "--", relative):
-            decision = red_tests.read_json(choice)
-            require((decision.get("repo"), decision.get("sha")) == (name, sha), f"Invalid decision: {relative}")
-            validate_decision(decision)
-            require(set(decision.get("areas", [])) <= item.get("areas", {}).keys(), f"Unknown area: {relative}")
-        else:
-            record["warning"] = f"Commit {relative} before it can settle debt"
+    if sha in decisions:
+        decision = case_yaml.mapping(git(root, "cat-file", "blob", decisions[sha]))
+        require((decision.get("repo"), decision.get("sha")) == (name, sha), f"Invalid decision: {choice}")
+        validate_decision(decision)
+        require(set(decision.get("areas", [])) <= item.get("areas", {}).keys(), f"Unknown area: {choice}")
+    elif choice.exists():
+        record["warning"] = f"Commit {choice.relative_to(root).as_posix()} before it can settle debt"
     record.update(decision)
     kind = record["decision"]
     if kind == "deferred":
@@ -378,7 +477,7 @@ def inspect_commit(root, repo, name, item, sha, members, *, carried=False):
         record["open"] = False
     else:
         key = (f"{record['release']}/{record['change']}" if kind == "intended" else
-               association(root, repo, name, sha, diff, message, members))
+               association(root, repo, name, sha, diff, members))
         if key:
             package = members.get(key, {})
             record.update(package=key, decision="intended", open=not package.get("accepted", False))
@@ -387,8 +486,11 @@ def inspect_commit(root, repo, name, item, sha, members, *, carried=False):
     return record
 
 
-def scan(root, cfg, members):
-    previous = latest(root)
+def scan(root, cfg, members=None):
+    project = project_revision(root, cfg)
+    previous = latest(root, cfg, project)
+    if members is None:
+        members = published(root, project)
     report = dict(status="scanned", at=datetime.now(timezone.utc).isoformat(),
                   roots={}, debt=[], unassigned=[], closed=[], unchecked=[])
     for name, item in cfg["roots"].items():
@@ -396,10 +498,17 @@ def scan(root, cfg, members):
         start = checkpoint.get("head", item["start"])
         try:
             repo, head = checkout(root, item)
-            pending = checkpoint.get("open", [])
-            revisions = pending + commits(repo, start, head)
-            rows = [inspect_commit(root, repo, name, item, sha, members, carried=sha in pending) for sha in revisions]
-            report["roots"][name] = dict(start=start, head=head)
+            decisions, updated = decision_files(root, name, project, checkpoint)
+            pending = set(checkpoint.get("open", []))
+            fresh = commits(repo, start, head)
+            earlier = sorted((pending | updated) - set(fresh))
+            for sha in earlier:
+                require(SHA.fullmatch(sha), f"Invalid pending SHA: {sha}")
+                if sha not in pending:
+                    commits(repo, sha, start)
+            rows = [inspect_commit(root, repo, name, item, sha, members, decisions, carried=True) for sha in earlier]
+            rows.extend(inspect_commit(root, repo, name, item, sha, members, decisions) for sha in fresh)
+            report["roots"][name] = dict(start=start, head=head, decision_base=project)
         except (ValueError, OSError) as exc:
             report["unchecked"].append(dict(repo=name, start=start, error=str(exc), pending=checkpoint.get("open", [])))
             continue
@@ -416,16 +525,25 @@ def scan(root, cfg, members):
 def check(flow, revisions=None):
     """Inspect all members as one release. Scope restricts blocking, never discovery."""
     root = flow.root
+    dirty = kernel().release.dirty(root, "openspec/" + CONFIG, "openspec/.mspx-baseline.json", "openspec/drift")
+    require(not dirty, "Commit drift settings, baseline and decisions before certification: " + ", ".join(dirty))
+    meta = flow.read_meta()
+    declared = meta.get("mspx_commits", {})
+    pins = meta.get("mspx_ddl", {})
+    require(isinstance(pins, dict), "Expected mspx_ddl mapping")
+    require(isinstance(declared, dict), "Expected mspx_commits mapping")
     cfg = load(root)
     if not cfg:
+        require(not (declared or pins or git(root, "ls-tree", "HEAD", "--", "openspec/" + CONFIG)),
+                f"Restore openspec/{CONFIG} before certification")
         return None
     members = packages(root)
     report = scan(root, cfg, members)
     fields = {a for package in members.values() for a in package["areas"]} or {"*"}
     available = {a for item in cfg["roots"].values() for a in item.get("areas", {})}
     errors = []
-    if kernel().release.dirty(root, "openspec/" + CONFIG, "openspec/.mspx-baseline.json", "openspec/drift"):
-        errors.append("Commit drift settings, baseline and decisions before certification")
+    if missing := declared.keys() - cfg["roots"].keys():
+        errors.append(f"Unknown mspx_commits roots: {sorted(missing)}")
     if unknown := fields - available - {"*"}:
         errors.append(f"Unconfigured mspx_areas: {sorted(unknown)}")
     for row in report["debt"] + report["unassigned"]:
@@ -434,16 +552,13 @@ def check(flow, revisions=None):
             errors.append(f"{row['repo']} {row['sha']}: {row['decision']}, areas {row['areas']}")
     by_path = {(root / code).resolve(): code for code in flow.code_roots}
     verified = {row["root"]: row["commit"] for row in revisions or []}
-    meta = flow.read_meta()
-    pins = meta.get("mspx_ddl", {})
-    require(isinstance(pins, dict), "Expected mspx_ddl mapping")
     selected = set()
     owner = f"{meta.get('mspx_release')}/{flow.name}"
     for repo, item in cfg["roots"].items():
         path = (root / item["path"]).resolve()
         source = by_path.get(path)
         if source is None:
-            if any(row.get("package") == owner and row["repo"] == repo for row in report["closed"]):
+            if repo in declared or any(row.get("package") == owner and row["repo"] == repo for row in report["closed"]):
                 errors.append(f"{repo}: add the implementation checkout with --code-root")
             continue
         selected.add(repo)
@@ -455,6 +570,9 @@ def check(flow, revisions=None):
             errors.append(f"{repo}: verified checkout {actual} differs from integration tip {head}")
         if item.get("kind") == "ddl" and pins.get(repo) != actual:
             errors.append(f"{repo}: package mspx_ddl {pins.get(repo)} differs from verified DDL {actual}")
+        for sha in declared.get(repo, []):
+            require(SHA.fullmatch(sha), f"{repo}: mspx_commits requires full SHAs")
+            commits(path, sha, head)  # Reject unrelated commits even if they declare Spec-Impact: none.
     for repo in pins:
         if repo not in selected or cfg["roots"][repo].get("kind") != "ddl":
             errors.append(f"{repo}: add the DDL checkout with --code-root")
@@ -479,7 +597,7 @@ def certify(flow, revisions):
     for repo, result in report["roots"].items():
         path = (flow.root / cfg["roots"][repo]["path"]).resolve()
         if path in by_path:
-            roots[repo] = dict(path=by_path[path], head=result["head"],
+            roots[repo] = dict(path=by_path[path], head=result["head"], decision_base=result["decision_base"],
                                open=[row["sha"] for row in report["debt"] + report["unassigned"] if row["repo"] == repo])
     return dict(roots=roots, closed=[row for row in report["closed"] if row["repo"] in roots])
 
@@ -520,6 +638,14 @@ def ci_package(root, repo, args, base, head, diff):
     status = flow.snapshot()
     require(status["next"] == "wait-merge" and status["checks"].get("green_tests") == "pass",
             f"Missing or stale GREEN for {head}: next={status['next']}")
+    # GREEN fingerprints the checked-out bytes. Prove that the index, product
+    # and tests still belong to the commits under review in every selected root.
+    try:
+        verified = flow.committed_code_revisions()
+    except ValueError as exc:
+        raise ValueError(f"Cannot bind GREEN to the PR head {head}. {exc}") from exc
+    require(any((root / row["root"]).resolve() == repo and row["commit"] == head for row in verified),
+            f"GREEN checkout changed during validation of {head}")
     flow.require_committed_red()
     _, _, before, after = work.checked_review_plan(flow.change, flow.specs, expected_change=flow.change_text,
                                                   full_snapshot=True)
@@ -528,12 +654,22 @@ def ci_package(root, repo, args, base, head, diff):
     return dict(change=flow.name, pr=args.pr, links=links, green=flow.state["green-tests"]["run_id"])
 
 
-def ci(root, cfg, args):
-    mode = args.mode or cfg.get("ci", "off")
-    result = dict(mode=mode, repo=args.repo, errors=[])
-    if mode == "off":
+def ci(root, args):
+    result = dict(mode=args.mode or "block", repo=args.repo, errors=[])
+    if args.mode == "off":
         return result
     try:
+        cfg = read_settings(root)
+        mode = args.mode or cfg.get("ci", "off")
+        if mode != "off":
+            result["mode"] = mode
+            settings(root, cfg)
+        config = f"openspec/{CONFIG}"
+        kernel().release.require_clean(root, config)
+        if cfg:
+            kernel().release.require_tracked(root, config)
+        if mode == "off":
+            return dict(result, mode=mode)
         require(args.repo in cfg.get("roots", {}), "Unknown CI repository")
         item = cfg["roots"][args.repo]
         repo = (root / item["path"]).resolve()
@@ -542,6 +678,18 @@ def ci(root, cfg, args):
         base = git(repo, "merge-base", resolve(repo, args.base), head).strip()
         diff = changed(repo, base, head)
         files = working_files(root, repo, item, diff)
+        if root.is_relative_to(repo):
+            require(resolve(repo, "HEAD") == head, "Check out the PR head to validate CI settings")
+            # A change in the PR's filters must not hide edits to paths that
+            # were protected before the PR. Newly protected files count too.
+            path = (root.relative_to(repo) / config).as_posix()
+            if git(repo, "ls-tree", "-z", "--name-only", base, "--", path):
+                text = git(repo, "show", f"{base}:{path}").removeprefix("﻿")
+                previous = settings(root, case_yaml.mapping(text, contract=True))
+                old = previous.get("roots", {}).get(args.repo)
+                if old:
+                    require((root / old["path"]).resolve() == repo, "CI repository changed in the PR")
+                    files = sorted(set(files) | set(working_files(root, repo, old, diff)))
         result.update(base=base, head=head, files=files)
         if files:
             message = git(repo, "log", "-1", "--format=%B", head)
@@ -582,7 +730,7 @@ def add_parser(verbs):
 def run(args):
     root = args.root.resolve(strict=True)
     if args.action == "ci":
-        result = ci(root, {} if args.mode == "off" else settings(root), args)
+        result = ci(root, args)
         if result["mode"] == "block" and result["errors"]:
             print(json.dumps(result, ensure_ascii=True, indent=2), file=sys.stderr)
             return 1
@@ -596,7 +744,7 @@ def run(args):
             require(args.repo in cfg.get("roots", {}), "Unknown drift repository")
             result = (recover if args.action == "recover" else decide)(root, cfg, args)
         elif cfg:
-            result = scan(root, cfg, packages(root))
+            result = scan(root, cfg)
         else:
             result = cached(root)
     print(json.dumps(result, ensure_ascii=True, indent=2))

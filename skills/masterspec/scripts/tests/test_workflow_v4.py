@@ -302,7 +302,8 @@ def down(run_id): pass
             path = Path(name)
             lines.append(f"| {number} | {kind} | {path.stem} | {name} | Added |")
             self.write(self.change / "new" / path.name, content)
-        self.write(self.change / "new" / Path(sidecar).name, "openapi: 3.1.0\n")
+        contract = "openapi: 3.1.0\ninfo: {title: News, version: '1.0'}\npaths: {}\n"
+        self.write(self.change / "new" / Path(sidecar).name, contract)
         lines.extend(["### 2.3. REMOVED", "| # | Тип | Slug | Путь | Описание |",
                       "|---|---|---|---|---|", f"| 1 | fn | fn-send | {TARGET} | Removed |",
                       "## 4. MODIFIED", "Нет изменений.", "## 5. ADDED"])
@@ -340,7 +341,7 @@ def down(run_id): pass
             return self.cli("record", "sync", ok=ok)
 
         self.assertIn("Missing published sidecar", record(doc)["error"])
-        self.write(self.specs / sidecar, "openapi: 3.1.0\n")
+        self.write(self.specs / sidecar, contract)
         for wrong, culprit in [
                 (doc.replace(fn_row, f"See `{fn}`").replace(api_row, api_row + " mentions `" + fn + "`"), fn),
                 (doc.replace(fn_row, fn_row + f"\n - `{decision}`"), decision),

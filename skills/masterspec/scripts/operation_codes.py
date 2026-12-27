@@ -7,6 +7,7 @@ import re
 
 from case_yaml import mapping
 from change_projection import header_text
+from contract_validation import SnapshotContract
 from evidence_markdown import Document
 from norm_coverage import rows
 
@@ -16,6 +17,8 @@ class CodeRegistry:
     operations: set[str] = field(default_factory=set)
     codes: dict[str, set[str]] = field(default_factory=dict)
     legacy: set[str] | None = None
+    legacy_line: int | None = None
+    contract_errors: list[str] = field(default_factory=list)
     enums: dict[str, dict[str, set[str]]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
@@ -25,80 +28,78 @@ class CodeRegistry:
         return self.codes.get(operation, set())
 
 
-def _pointer(path):
-    return "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in path)
-
-
-def _operation_nodes(doc):
-    if "openapi" in doc:
-        sections = ("paths", "webhooks")
-        verbs = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
-    elif str(doc.get("asyncapi", "")).startswith("2."):
-        sections = ("channels",)
-        verbs = {"publish", "subscribe"}
-    else:
-        items = doc.get("operations")
-        if isinstance(items, dict):
-            for name, node in items.items():
-                yield name, ("operations", name), node
-        return
-    for section in sections:
-        if not isinstance(doc.get(section), dict):
-            continue
-        for address, item in doc[section].items():
-            if isinstance(item, dict):
-                for key, node in item.items():
-                    if key in verbs and isinstance(node, dict):
-                        yield node.get("operationId"), (section, address, key), node
-
-
-def _local_target(doc, ref):
-    if not isinstance(ref, str) or not ref.startswith("#/"):
-        return None
-    parts = tuple(item.replace("~1", "/").replace("~0", "~") for item in ref[2:].split("/"))
-    target = doc
+def contract_dependencies(path: str, snapshot: dict[str, bytes]) -> set[str]:
+    """All local files referenced by this API, including indirect schema references."""
     try:
-        for part in parts:
-            target = target[int(part)] if isinstance(target, list) else target[part]
-    except (KeyError, ValueError, TypeError, IndexError):
-        return None  # contract_validation supplies the unresolved-reference error
-    return parts, target
+        doc = mapping(snapshot[path].decode("utf-8-sig"), contract=True)
+        if "openapi" in doc or "asyncapi" in doc:
+            return SnapshotContract(doc, path, snapshot).dependencies
+    except (ValueError, KeyError, RecursionError):
+        pass  # read_codes reports malformed contracts in the appropriate release scope.
+    return set()
 
 
-def _field_schema(doc, schema):
-    """Preserve the field's address even if the enum itself lives behind a reference."""
-    visited = set()
-    merged = {}
-    while isinstance(schema, dict) and id(schema) not in visited:
-        visited.add(id(schema))
-        for key in ("enum", "type"):
-            if key in schema:
-                merged.setdefault(key, schema[key])
-        target = _local_target(doc, schema.get("$ref"))
-        if target is None:
-            break
-        schema = target[1]
-    return merged
-
-
-def _reachable_fields(doc, path, node):
-    """Walk only this operation and its local references. Keep physical JSON pointers."""
-    pending = [(path, node)]
-    visited = set()
-    while pending:
-        path, node = pending.pop()
-        if not isinstance(node, (dict, list)) or id(node) in visited:
+def _constraints(schema):
+    """Combine the field's type and literal enum lists across resolved schema branches."""
+    if not isinstance(schema, dict):
+        return False, None
+    string = schema.get("type") == "string"
+    limits = []
+    if "enum" in schema:
+        values = schema["enum"]
+        if not isinstance(values, list) or not values or not all(isinstance(v, str) for v in values):
+            raise ValueError("invalid enum")
+        limits.append(set(values))
+    for mode in ("allOf", "oneOf", "anyOf"):
+        branches = schema.get(mode)
+        if not isinstance(branches, list) or not branches:
             continue
-        visited.add(id(node))
-        if isinstance(node, list):
-            pending.extend((path + (number,), value) for number, value in enumerate(node))
-            continue
-        if target := _local_target(doc, node.get("$ref")):
-            pending.append(target)
-        if len(path) >= 2 and path[-2] == "properties":
-            yield _pointer(path), _field_schema(doc, node)
-        pending.extend((path + (key,), value) for key, value in node.items()
-                       if key not in {"example", "examples", "default", "enum", "description"})
+        types, enums = zip(*(_constraints(item) for item in branches))
+        if mode == "allOf":
+            string |= any(types)
+            limits.extend(values for values in enums if values is not None)
+        else:
+            string |= all(types)
+            if any(values is not None for values in enums):
+                limits.append(set().union(*(values for values in enums if values is not None)))
+    return string, set.intersection(*limits) if limits else None
+
+
+def _contract(meta, machine, path, snapshot):
+    declaration = meta.get("schema")
+    if declaration is not None:
+        if not isinstance(declaration, dict) or not declaration.get("format") or not declaration.get("file"):
+            raise ValueError("invalid legacy schema declaration: expected format and file")
+        if "sidecar_format" in meta or "sidecar" in meta:
+            raise ValueError("both legacy schema and canonical sidecar fields declared")
+        fmt = declaration["format"]
+    else:
+        fmt = meta.get("sidecar_format", "")
+    fmt = str(fmt).strip().lower()
+    family = next((name for name in ("openapi", "asyncapi") if fmt.startswith(name)), None)
+    if not family and fmt not in ("yaml", "json", "yml", ""):
+        return None  # The extension owning this transport supplies its operation reader.
+    doc = mapping(machine.decode("utf-8-sig"), contract=True)
+    if family and family not in doc:
+        raise ValueError(f"missing {family} version in contract")
+    if family and not str(doc[family]).startswith(("3.",) if family == "openapi" else ("2.", "3.")):
+        raise ValueError(f"unsupported {family} version: {doc[family]!r}")
+    # A valid API can expose no operations. Reject unreadable operation maps
+    # without treating an empty map as a failed migration.
+    if "openapi" in doc:
+        sections = ("paths", "webhooks", "components")
+        required = ("paths",) if str(doc["openapi"]).startswith("3.0.") else sections
+    elif "asyncapi" in doc:
+        sections = ("channels", "operations")
+        required = ("channels",) if str(doc["asyncapi"]).startswith("2.") else ()
+    else:
+        sections = required = ()
+    if required and not any(section in doc for section in required):
+        raise ValueError(f"missing API section: expected one of {', '.join(required)}")
+    for section in sections:
+        if section in doc and not isinstance(doc[section], dict):
+            raise ValueError(f"{section}: expected a mapping")
+    return SnapshotContract(doc, path, snapshot)
 
 
 def _code_list(value: str) -> set[str]:
@@ -109,7 +110,8 @@ def _code_list(value: str) -> set[str]:
     return set(codes)
 
 
-def read_codes(md: str, machine: bytes) -> CodeRegistry:
+def read_codes(md: str, machine: bytes, *, path: str = "api.yaml",
+               snapshot: dict[str, bytes] | None = None) -> CodeRegistry:
     registry = CodeRegistry()
     errors = registry.errors
     try:
@@ -122,11 +124,16 @@ def read_codes(md: str, machine: bytes) -> CodeRegistry:
         if not isinstance(exceptions, list) or not all(isinstance(item, str) for item in exceptions):
             errors.append("legacy_code_enum must name individual operation IDs")
             exceptions = []
-        visible = "\n".join(Document(md).lines)
-        legacy = re.findall(r"(?im)^[ \t]*-[ \t]*\*\*Business-reject codes:\*\*[ \t]*([^\n]*)", visible)
+        legacy = []
+        for number, line in enumerate(Document(md).lines, 1):
+            match = re.match(r"[ \t]*-[ \t]*\*\*Business-reject codes:\*\*[ \t]*(.*)", line, re.I)
+            if match:
+                legacy.append(match[1])
+                registry.legacy_line = number
         if legacy:
             if len(legacy) != 1:
-                errors.append("ambiguous legacy Business-reject codes registry")
+                registry.legacy_line = None
+                raise ValueError("ambiguous legacy Business-reject codes registry")
             registry.legacy = (set() if re.fullmatch(r"N/A\s*[—-]\s*\S.*", legacy[0], re.I)
                                else _code_list(legacy[0]))
         selectors = {}
@@ -142,35 +149,37 @@ def read_codes(md: str, machine: bytes) -> CodeRegistry:
             registry.codes[operation] = set() if value == "N/A" else _code_list(value)
             if pointer not in {"—", "-"}:
                 selectors[operation] = pointer.removeprefix("#")
-        fmt = str(meta.get("sidecar_format", ""))
-        if not fmt.startswith(("openapi", "asyncapi")) and fmt not in ("yaml", "json", "yml"):
-            # Extension-defined transports have no operation reader. Their own
-            # checker owns operation resolution, IDs remain explicit in Markdown.
+        contract = _contract(meta, machine, path, snapshot)
+        if contract is None:
             registry.operations.update(registry.codes)
             return registry
-        doc = mapping(machine.decode("utf-8-sig"), contract=True)
-        for operation, path, node in _operation_nodes(doc):
+        registry.contract_errors.extend(contract.errors)
+        for operation, node in contract.operations():
             if not isinstance(operation, str) or not operation:
-                errors.append(f"{_pointer(path)}: missing operationId")
+                errors.append(f"{contract.location(node)}: missing operationId")
                 continue
             if operation in registry.operations:
-                errors.append(f"{operation}: duplicate operationId")
+                registry.contract_errors.append(f"{operation}: duplicate operationId")
             registry.operations.add(operation)
             pointer = selectors.get(operation)
             fields = {}
             registry.enums[operation] = fields
-            for name, schema in _reachable_fields(doc, path, node):
-                if name != pointer and not name.endswith("/properties/code"):
-                    continue
-                enum = schema.get("enum")
-                if enum is not None:
-                    if not isinstance(enum, list) or not all(isinstance(v, str) for v in enum):
-                        errors.append(f"{operation} {name}: invalid enum")
+            for name, schema in contract.fields(node):
+                if name != pointer:
+                    if pointer and (imported or operation in exceptions):
+                        continue  # The named field alone carries business codes.
+                    if not name.endswith("/properties/code"):
                         continue
-                    fields[name] = set(enum)
+                try:
+                    string, enum = _constraints(schema)
+                except ValueError as exc:
+                    registry.contract_errors.append(f"{operation} {name}: {exc}")
+                    continue
+                if enum is not None:
+                    fields[name] = enum
                     if not imported and operation not in exceptions:
                         errors.append(f"{operation} {name}: authored business code must be a string without enum")
-                elif not imported and schema.get("type") != "string":
+                elif not imported and not string:
                     errors.append(f"{operation} {name}: business code must be a string")
             if fields and (pointer not in fields or any(name.endswith("/properties/code") and name != pointer
                                                         for name in fields)):
@@ -193,5 +202,6 @@ def read_codes(md: str, machine: bytes) -> CodeRegistry:
         for operation in sorted((set(registry.codes) | set(exceptions)) - registry.operations):
             errors.append(f"{operation}: unknown operationId")
     except (ValueError, RecursionError) as exc:
-        errors.append(str(exc))
+        registry.contract_errors.append(str(exc))
+    errors.extend(registry.contract_errors)
     return registry

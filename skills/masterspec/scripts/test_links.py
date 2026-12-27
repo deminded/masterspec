@@ -113,6 +113,17 @@ def _markers(path, source):
         except (tokenize.TokenError, IndentationError) as exc:
             raise ValueError(f"{path}: cannot parse test links: {exc}") from exc
         return
+    if path.suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
+        # Keep newlines and offsets. Quoted examples, template strings and
+        # block comments cannot declare a line-comment marker.
+        tokens = re.compile(r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`(?:\\[\s\S]|[^`\\])*(?:`|\Z)|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'""")
+        for token in tokens.finditer(source):
+            start = token.start()
+            if token[0].startswith("//") and not source[source.rfind("\n", 0, start) + 1:start].strip():
+                if match := MARKER.fullmatch(token[0].rstrip()):
+                    if match[1] == "tc":
+                        yield f"{path.as_posix()}:{source.count(chr(10), 0, start) + 1}", match[2].strip()
+        return
     for number, line in enumerate(source.splitlines(), 1):
         if match := COMMENT.fullmatch(line):
             yield f"{path.as_posix()}:{number}", match[1].strip()
@@ -131,7 +142,12 @@ def _blobs(root, candidates):
             require(len(header) == 3 and header[:2] == [oid, b"blob"], f"{path}: missing Git blob")
             source = stream.read(int(header[2]))
             require(stream.read(1) == b"\n", f"{path}: truncated Git blob")
-            yield path, source.decode("utf-8-sig")
+            try:
+                encoding = (tokenize.detect_encoding(io.BytesIO(source).readline)[0]
+                            if path.suffix == ".py" else "utf-8-sig")
+                yield path, source.decode(encoding)
+            except (SyntaxError, UnicodeError, LookupError) as exc:
+                raise ValueError(f"{path}: cannot decode test source: {exc}") from exc
 
 
 def inventory(project, code_roots, *, warnings=None):

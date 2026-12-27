@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from norm_coverage import clauses
+from norm_coverage import clauses, dmn_path, dmn_rules
 
 
 def fields(raw):
@@ -59,7 +59,17 @@ def check_algorithms(snapshot, before=None):
                 valid = basis == "external" and uri.scheme in ("https", "http") and bool(uri.hostname)
             if not valid:
                 errors.append(f"{slug}: unresolved basis_ref {ref!r} (rule, decision or external URL)")
-        rules = clauses(slug, snapshot[path])
+        try:
+            rules = dmn_rules(snapshot, path)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        if rules is None:
+            rules = clauses(slug, snapshot[path])
+        machine = dmn_path(snapshot, path)
+        changed_algorithm = before is not None and (
+            before.get(path) != snapshot[path] or machine and before.get(machine) != snapshot[machine]
+        )
         for owner, line, address in consumers.get(slug, []):
             if "#" in address and not rules.get(address):
                 message = f"{owner}:{line}: unresolved {address}"
@@ -67,7 +77,7 @@ def check_algorithms(snapshot, before=None):
                 # steps by the plan validator, including deliberate retirements.
                 direct = PurePosixPath(owner).stem.startswith(("tc-acc-", "tc-int-"))
                 changed = before is not None and (before.get(owner) != snapshot[owner] or
-                                                   direct and before.get(path) != snapshot[path])
+                                                   direct and changed_algorithm)
                 (errors if basis or ref or changed else debt).append(message)
     for slug in consumers.keys() - docs.keys():
         if before is not None and any(PurePosixPath(path).stem == slug for path in before):

@@ -33,8 +33,10 @@ contract_origin: authored   # authored / imported
 
 ## Business-reject codes
 <!-- По строке на operationId. Коды через запятую, N/A при отсутствии.
-     Свой code — string без enum. Для импортированного enum укажи JSON Pointer на поле
-     в самой операции или достижимой схеме. Подробности в ../references/scenario-coverage.md. -->
+     Свой code — string без enum, включая ссылки и составные схемы.
+     Для импортированного enum укажи JSON Pointer на поле в операции или достижимой схеме.
+     Для другого файла добавь относительный путь перед #, например ../../05-data/data-reject.json#/properties/code.
+     Подробности в ../references/scenario-coverage.md. -->
 | operationId | Коды | Поле enum |
 |---|---|---|
 | <id> | <LIMIT, CLOSED или N/A> | <— либо /components/schemas/Reject/properties/code> |

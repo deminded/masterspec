@@ -5,12 +5,13 @@ from collections import defaultdict
 from pathlib import PurePosixPath
 import re
 
+from algorithm_basis import fields
 from case_index import CaseIndex, case_paths
 from change_projection import declared_review_sidecar
-from evidence_markdown import Document
+from evidence_markdown import Document, inline_text
 from norm_coverage import ARROW, END, EVIDENCE, SLUG, Snapshot, actions, rows, step_fields, substantive
-from operation_codes import read_codes
-from scenario_notation import ID, parse_scenario
+from operation_codes import contract_dependencies, read_codes
+from scenario_notation import ID, parse_scenario, scenario_rows
 
 LINK = re.compile(rf"{ARROW}((?:api|rules|alg|scn|tc-(?:acc|int|flt)|fn|nfr|cmp|data)-{SLUG})(?![\w-])")
 OE = re.compile(rf"{ARROW}(fn-{SLUG}/OE-[A-Z]+){END}")
@@ -29,11 +30,15 @@ def affected_scenarios(before: Snapshot, after: Snapshot, changed=None, *, inclu
     if include_diff:
         touched.update(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
     touched.update(str(name).replace("\\", "/").removeprefix("openspec/specs/") for name in changed or ())
+    if not touched:
+        return set()
+    machine_changes = {path for path in touched if not path.endswith(".md")}
     seeds = set()
     users = defaultdict(set)
-    for tree in (before, after):
+    for revision, tree in enumerate((before, after)):
         for path, data in tree.items():
-            if not path.endswith(".md") or not path.startswith(("01-requirements/", "02-specifications/")):
+            if not path.endswith(".md") or not path.startswith(
+                    ("01-requirements/", "02-specifications/", "04-decisions/")):
                 continue
             slug = PurePosixPath(path).stem
             sidecar = _machine(path, data)
@@ -41,10 +46,26 @@ def affected_scenarios(before: Snapshot, after: Snapshot, changed=None, *, inclu
                 seeds.add(slug)
             if not slug.startswith(("scn-", "tc-", "api-", "alg-", "rules-", "cmp-", "fn-", "nfr-", "data-")):
                 continue
-            body = data.decode("utf-8-sig")
-            if sidecar in tree and slug.startswith("scn-"):
-                body += "\n" + tree[sidecar].decode("utf-8-sig")
-            for ref in LINK.findall(re.sub(r"<!--.*?-->", "", body, flags=re.S)):
+            if machine_changes and slug.startswith("api-") and sidecar in tree:
+                if machine_changes & contract_dependencies(sidecar, tree):
+                    seeds.add(slug)
+            if revision and before.get(path) == data and (not sidecar or before.get(sidecar) == tree.get(sidecar)):
+                continue
+            if slug.startswith("alg-") and b"basis_ref" in data:
+                target = str(fields(data).get("basis_ref") or "").strip().partition("#")[0]
+                if target.startswith(("rules-", "adr-", "dr-")):
+                    users[target].add(slug)
+            text = data.decode("utf-8-sig")
+            diagram = slug.startswith("scn-") and re.search(r"(?m)^notation:.*(workflow|sequence|bpmn)", text)
+            if not diagram and not LINK.search(text):
+                continue
+            document = Document(text)
+            body = "\n".join(document.lines)
+            if diagram:
+                # Fenced examples are not dependencies. Extract only the real
+                # messages, tasks and transitions from the notation carrier.
+                body += "\n" + "\n".join(parse_scenario(tree, path, document=document).labels)
+            for ref in LINK.findall(body):
                 users[ref].add(slug)
                 if ref.startswith("scn-") and slug.startswith(("tc-", "api-", "rules-", "alg-")):
                     users[slug].add(ref)
@@ -98,13 +119,17 @@ def steps_by_scenario(snapshot: Snapshot, *, index=None):
 
 def oe_references(text: str) -> set[str]:
     """An incidental link under Связи is not an operational mapping."""
-    document = Document(text)
-    section = ""
     result = set()
-    for pos, line in enumerate(document.lines):
-        section = document.sections.get(pos, section)
-        if section.startswith("Реализация контракта живой эксплуатации") and "|" in line:
-            result.update(OE.findall(line))
+    for section, headers, cells, _ in scenario_rows(Document(text)):
+        if section != "Реализация контракта живой эксплуатации" or len(headers) != len(cells):
+            continue
+        owners = [cell for header, cell in zip(headers, cells)
+                  if header.startswith(("Шаг", "Владелец"))]
+        if not owners or not all(any(ch.isalnum() for ch in inline_text(owner)) for owner in owners):
+            continue
+        for header, cell in zip(headers, cells):
+            if header in ("Грань", "Грань требования") and (match := OE.fullmatch(inline_text(cell).strip())):
+                result.add(match[1])
     return result
 
 
@@ -166,7 +191,7 @@ def _api_registry(index, slug):
     machine = _machine(path, md)
     if machine not in index.data:
         raise ValueError(f"{slug}: missing declared operation contract")
-    return read_codes(md.decode("utf-8-sig"), index.data[machine])
+    return read_codes(md.decode("utf-8-sig"), index.data[machine], path=machine, snapshot=index.data)
 
 
 def check_completeness(snapshot: Snapshot, affected=None, *, changed=None,

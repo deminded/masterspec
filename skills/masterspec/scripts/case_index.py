@@ -35,11 +35,13 @@ def _read_file(path: Path, info) -> bytes:
 
 
 def read_snapshot(root: Path, layer: str = "spec", *, decisions=False) -> Snapshot:
-    """Read only normative Markdown and declared scenario/API sidecars, never plans or code."""
+    """Read normative Markdown, declared sidecars and local schema dependencies."""
     root = safe_path(root)
     if not root.is_dir():
         raise ValueError(f"missing factory: {root}")
     snapshot = {}
+
+    contracts = ("02-specifications/04-apis/", "02-specifications/05-data/")
 
     def visit(path: Path):
         # Walk a checked parent once. Resolving every ancestor for every individual
@@ -49,11 +51,15 @@ def read_snapshot(root: Path, layer: str = "spec", *, decisions=False) -> Snapsh
             for child in sorted(path.iterdir()):
                 if child.name.casefold() not in {".git", ".work", ".research", "changes", "03-codemap"}:
                     visit(child)
+        elif path.suffix.lower() in {".json", ".yaml", ".yml"}:
+            name = path.relative_to(root).as_posix()
+            if name.startswith(contracts) and name not in snapshot:
+                snapshot[name] = _read_file(path, info)
         elif path.suffix == ".md":
             name = path.relative_to(root).as_posix()
             data = _read_file(path, info)
             snapshot[name] = data
-            if name.startswith(("02-specifications/04-apis/", "02-specifications/02-scenarios/")):
+            if name.startswith(contracts + ("02-specifications/02-scenarios/", "02-specifications/03-algorithms/")):
                 machine = declared_review_sidecar(data)
                 if machine:
                     sidecar = path.with_name(machine)
@@ -61,7 +67,9 @@ def read_snapshot(root: Path, layer: str = "spec", *, decisions=False) -> Snapsh
                         machine_info = _entry(sidecar)
                     except FileNotFoundError:
                         return  # check_target reports a missing operation contract at its use site
-                    snapshot[sidecar.relative_to(root).as_posix()] = _read_file(sidecar, machine_info)
+                    key = sidecar.relative_to(root).as_posix()
+                    if key not in snapshot:
+                        snapshot[key] = _read_file(sidecar, machine_info)
 
     directories = ["01-requirements", "02-specifications"]
     if decisions:

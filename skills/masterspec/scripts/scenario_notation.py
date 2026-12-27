@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 from case_yaml import mapping
 from change_projection import declared_review_sidecar, header_text
 from evidence_markdown import Document, parser
-from norm_coverage import ARROW, SLUG, clauses, table_cells
+from norm_coverage import ARROW, SLUG, clauses, scenario_step, table_cells
 
 ID = r"[A-Za-z0-9][A-Za-z0-9_-]*"
 API = re.compile(rf"{ARROW}(api-{SLUG})(?:/([A-Za-z0-9][A-Za-z0-9_.-]*))?(?![\w/-])")
@@ -31,6 +31,7 @@ class Call:
 class Scenario:
     calls: list[Call] = field(default_factory=list)
     outcomes: dict[str, str] = field(default_factory=dict)
+    labels: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
     def call(self, step: str, line: str) -> None:
@@ -82,34 +83,67 @@ def _bpmn(raw: str, result: Scenario) -> None:
             flows.append(node)
         elif kind.casefold().endswith("task") or kind in ("callActivity", "sendEvent"):
             docs = [child.text or "" for child in node if child.tag.rsplit("}", 1)[-1] == "documentation"]
-            result.call(node.get("id", ""), " ".join([node.get("name", ""), *docs]))
+            label = " ".join([node.get("name", ""), *docs])
+            result.labels.append(label)
+            result.call(node.get("id", ""), label)
     sources = Counter(flow.get("sourceRef") for flow in flows)
     for flow in flows:
         if sources[flow.get("sourceRef")] > 1 or flow.get("name") or len(flow):
+            result.labels.append(flow.get("name", ""))
             result.outcome(flow.get("id", ""), ElementTree.tostring(flow, encoding="unicode"))
 
 
+# The two diagram grammars attach labels differently. Anchor the edge at
+# its endpoints so an arrow *inside* quoted text or a node cannot be an edge.
+_QUOTED = r'"(?:[^"\\]|\\.)*"'
+_SHAPE = rf'(?:[\[({{]+(?:{_QUOTED}|[^"\[\](){{}}])*[\])}}]+)'
+_NODE = rf'[\w.][\w.-]*?(?:\s*{_SHAPE})?'
+_WORKFLOW = re.compile(
+    rf'^{_NODE}\s*(?:(?:<?[-=.]+>+|<-+|o--o)\s*(?:\|(?P<label>[^|]*)\|)?'
+    rf'|--\s+(?P<text>.+?)\s+-->)\s*{_NODE}\s*;?$'
+)
+_PARTICIPANT = r'(?:"[^"]+"|[\w.][\w.-]*?)'
+_MESSAGE = re.compile(
+    rf'^{_PARTICIPANT}\s*(?:<?[-=.]+[>x)]+|<+[-=.]+|--?)\s*[+-]?{_PARTICIPANT}\s*:\s*(.*)$'
+)
+_DECISION = re.compile(r"^(?:alt|else|opt|break)\b(.*)$", re.I)
+
+
 def _diagram(kind: str, raw: str, result: Scenario) -> None:
-    # IDs belong to the transition label. A label in a comment cannot
-    # keep a transition alive after its arrow has been deleted.
     if not raw.strip():
         result.errors.append(f"{kind}: missing diagram")
     raw = re.sub(r"/'.*?'/", "", raw, flags=re.S)  # PlantUML block comments
+    note = False
     for line in raw.splitlines():
-        if line.strip().startswith(("'", "%%", "//")):
-            continue
         line = line.partition("%%")[0].strip()
-        decision = re.match(r"^(?:alt|else|opt|break)\b", line, re.I)
-        arrow = re.search(r"(?:[-=.]+>+|<-+|\bo--o\b)", line)
-        if not (decision or arrow):
+        if note:
+            note = not re.fullmatch(r"end\s*note", line, re.I)
+            continue
+        if kind == "sequence" and re.match(r"^note\s+(?:left|right|over)\b", line, re.I):
+            note = ":" not in line
+            continue
+        if line.startswith(("'", "//")):
+            continue
+        decision = kind == "sequence" and _DECISION.match(line)
+        if decision:
+            label = decision[1]
+        elif kind == "sequence" and (message := _MESSAGE.match(line)):
+            label = message[1]
+        elif kind == "workflow" and (edge := _WORKFLOW.match(line)):
+            label = edge["label"] or edge["text"] or ""
+        else:
             if STEP.search(line) or OUTCOME.search(line):
                 result.errors.append(f"{line}: detached transition ID")
             continue
-        calls = STEP.findall(line)
+        label = label.strip().strip('"')
+        if STEP.findall(line) != STEP.findall(label) or OUTCOME.findall(line) != OUTCOME.findall(label):
+            result.errors.append(f"{line}: detached transition ID")
+        result.labels.append(label)
+        calls = STEP.findall(label)
         if len(calls) > 1:
             result.errors.append(f"{line}: one call per transition")
-        result.call(calls[0] if calls else "", line)
-        ids = OUTCOME.findall(line)
+        result.call(calls[0] if calls else "", label)
+        ids = OUTCOME.findall(label)
         if decision or (kind == "workflow" and not calls):
             if len(ids) != 1:
                 result.errors.append(f"{line}: expected one [outcome:ID] per transition")
@@ -117,14 +151,34 @@ def _diagram(kind: str, raw: str, result: Scenario) -> None:
             result.outcome(identity, line)
 
 
-def parse_scenario(snapshot, path: str) -> Scenario:
+def scenario_rows(document: Document):
+    """Yield visible top-level Markdown data rows with their actual table headings."""
+    section = ""
+    for pos, line in enumerate(document.lines):
+        section = document.sections.get(pos, section)
+        if pos not in document.table_headers:
+            continue
+        headers = table_cells(document.lines[document.table_headers[pos]])
+        cells = table_cells(line)
+        if headers and cells and any(cells):
+            yield section, headers, cells, line
+
+
+def pull_rules(document: Document):
+    for section, headers, cells, line in scenario_rows(document):
+        title = re.sub(r"^\d+[.)]\s+", "", section).casefold()
+        if title in {"", "правила реакции", "правила"} and headers[0].casefold() == "rule-id":
+            yield cells[0], line
+
+
+def parse_scenario(snapshot, path: str, *, document=None) -> Scenario:
     result = Scenario()
     data = snapshot[path]
     text = data.decode("utf-8-sig")
     slug = PurePosixPath(path).stem
     header = header_text(text)
     notation = mapping(header).get("notation", "yaml-graph") if header else "yaml-graph"
-    document = Document(text)
+    document = document or Document(text)
     active = ""
     if notation in ("sequence", "workflow", "bpmn"):
         carrier = declared_review_sidecar(data)
@@ -150,19 +204,20 @@ def parse_scenario(snapshot, path: str) -> Scenario:
         for api in sorted(seen ^ participants):
             result.errors.append(f"{api}: calls in diagram and Участники disagree")
     elif notation == "pull-rules":
-        for pos, line in enumerate(document.lines):
-            active = document.sections.get(pos, active)
-            if active in {"Проверка", "Связи"} or active.startswith("Реализация контракта"):
+        seen = set()
+        for identity, line in pull_rules(document):
+            if not re.fullmatch(ID, identity):
+                result.errors.append(f"{line}: missing or invalid rule-id")
                 continue
-            cells = table_cells(line)
-            if not cells or cells[0] in ("rule-id", "ID") or re.fullmatch(r"[-:]+", cells[0]):
+            if identity in seen:
+                result.errors.append(f"{line}: duplicate rule-id {identity}")
                 continue
-            if re.fullmatch(ID, cells[0]):
-                result.call(cells[0], line)
-                for side in ("yes", "no"):
-                    result.outcome(f"{cells[0]}-{side}", line)
-            elif API.search(line) or INTERNAL.search(line):
-                result.errors.append(f"{line}: missing rule-id")
+            seen.add(identity)
+            result.call(identity, line)
+            for side in ("yes", "no"):
+                result.outcome(f"{identity}-{side}", line)
+        if not seen and not result.errors:
+            result.errors.append("pull-rules: missing reaction table with rule-id")
     else:
         for key, statement in clauses(slug, data, reject_duplicates=True).items():
             result.outcomes[key.split("#", 1)[1]] = statement
@@ -172,8 +227,7 @@ def parse_scenario(snapshot, path: str) -> Scenario:
                 continue
             if active not in ("Ветвления", "Последовательность шагов") or not line.strip():
                 continue
-            step = re.match(r"^\s*(?:[-*]\s+)?(?:([0-9]+)[.)]|[ВB]([0-9]+)\b)", line)
-            key = (step[1] or step[2]) if step else ""
+            key = scenario_step(line, pos + 1)
             if active == "Ветвления":
                 if not key and line == line.lstrip() and not line.startswith("N/A"):
                     result.errors.append(f"{line}: unnumbered scenario outcome")

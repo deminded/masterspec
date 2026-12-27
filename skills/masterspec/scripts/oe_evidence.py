@@ -1,6 +1,7 @@
 """Reconcile each applicable scenario facet with a real case step and a verification run."""
 from __future__ import annotations
 
+from decimal import Decimal
 from functools import cache
 import hashlib
 import json
@@ -128,6 +129,21 @@ def _automated(row, step, markers, revisions, runs):
             f"{test}: no committed mspx:tc marker for {step} in this test's run")
 
 
+def _observation_matches(expected, observed):
+    # Compare decimal measurements without rounding or implicit unit conversions.
+    operator = re.match(r"^(<=|>=|≤|≥|<|>)\s*", expected)
+    if not operator:
+        return expected == observed
+    measurement = re.compile(r"([-+]?\d+(?:[.,]\d+)?)\s*([^\d\s].*)?")
+    limit = measurement.fullmatch(expected[operator.end():].strip())
+    value = measurement.fullmatch(observed.strip())
+    if not (limit and value and limit[2] == value[2]):
+        return False
+    actual, bound = (Decimal(m[1].replace(",", ".")) for m in (value, limit))
+    return {"<": actual < bound, ">": actual > bound, "≤": actual <= bound, "≥": actual >= bound,
+            "<=": actual <= bound, ">=": actual >= bound}[operator[1]]
+
+
 def _manual(row):
     manual = row["manual"]
     require(isinstance(manual, dict) and "test" not in row and "run_id" not in row,
@@ -135,7 +151,7 @@ def _manual(row):
     for name in ("reviewer", "input", "expected", "observed"):
         value = _text(manual, name)
         require(substantive(VERDICT_TOKEN.sub("", value), outcome=True), f"missing manual {name}")
-    require(manual["expected"] == manual["observed"], "manual result differs from expectation")
+    require(_observation_matches(manual["expected"], manual["observed"]), "manual result differs from expectation")
 
 
 def validate_evidence(root: Path, required: dict[str, set[tuple[str, str]]], project: Path | None,

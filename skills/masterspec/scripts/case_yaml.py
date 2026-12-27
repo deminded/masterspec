@@ -46,27 +46,13 @@ def mapping(text: str, *, contract: bool = False, key_lines: dict | None = None,
     return value
 
 
-def operations(document: dict):
-    """Only real operation declarations count, never examples or external references."""
-    if "openapi" in document:
-        sections = ("paths", "webhooks")
-        verbs = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
-    elif str(document.get("asyncapi", "")).startswith("2."):
-        sections = ("channels",)
-        verbs = {"publish", "subscribe"}
-    elif str(document.get("asyncapi", "")).startswith("3."):
-        items = document.get("operations")
-        if isinstance(items, dict):
-            yield from (name for name, operation in items.items() if isinstance(operation, dict))
-        return
-    else:
-        return
-    for section in sections:
-        items = document.get(section, {})
-        if isinstance(items, dict):
-            for item in items.values():
-                if not isinstance(item, dict):
-                    continue
-                for verb, operation in item.items():
-                    if verb in verbs and isinstance(operation, dict) and isinstance(operation.get("operationId"), str):
-                        yield operation["operationId"]
+def operations(document: dict, *, path="api.yaml", snapshot=None):
+    """Use the same resolved declarations as the per-operation business code registry."""
+    from contract_validation import SnapshotContract
+
+    contract = SnapshotContract(document, path, snapshot)
+    if contract.errors:
+        raise ValueError("; ".join(contract.errors))
+    for name, _ in contract.operations():
+        if isinstance(name, str) and name:
+            yield name

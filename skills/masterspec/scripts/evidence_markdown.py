@@ -283,6 +283,8 @@ class Document:
         self.env = {}
         self.nested_tables = set()
         self.table_rows = set()
+        self.table_headers: dict[int, int] = {}  # top-level data row -> header line
+        table = None
         self.list_items: dict[int, int] = {}  # start -> exclusive end
         self.list_depth: dict[int, int] = {}
         self.item_comments: dict[int, list[str]] = {}
@@ -375,6 +377,7 @@ class Document:
                 if begin in self.list_items:
                     self.item_comments[begin] = comments
             elif token.type == "table_open":
+                table = None if token.level or html.hidden else token.map[0]
                 results.clear()
                 bases.clear()
                 if token.level:
@@ -383,6 +386,8 @@ class Document:
                 column = 0
                 cells.clear()
                 self.table_rows.add(token.map[0])
+                if table is not None and table != token.map[0]:
+                    self.table_headers[token.map[0]] = table
             elif token.type in ("fence", "code_block"):
                 begin, end = token.map
                 if token.type == "fence":

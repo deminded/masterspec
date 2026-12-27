@@ -481,7 +481,7 @@ class Workflow:
             meta = self.read_meta()
             ensure(meta.get("schema") == SCHEMA and meta.get("mspx_route", "spec-only") == route,
                    "Existing change has different schema or route")
-            result = self.status()
+            result = self.status(preparation=True)
             ensure(not code_roots or roots == result.get("code_roots"), "Different code roots; use code-roots")
             return result
         project_directory(self.root, "specs").mkdir(exist_ok=True)
@@ -1424,7 +1424,6 @@ class Workflow:
         self.load()
         if self.schema != SCHEMA or self.branch["role"] != "release":
             return False
-        self.inputs()
         cert = self.state.get("certify", {})
         recorded = cert.get("code_revisions", [])
         if cert.get("verdict") != "pass" or [r["root"] for r in recorded] != self.code_roots:
@@ -1460,11 +1459,24 @@ class Workflow:
                                allow_failure=True).returncode:
                     return False
             revisions[name] = row["content_sha256"]
-        self.code = key(sorted(revisions.items()))
         if "formula" not in cert:
-            from factory_upgrade import historical_inputs
+            from factory_upgrade import historical_inputs, restore_spec
             self._historical_inputs = historical_inputs(self, cert)
-        return self.snapshot()["next"] == "release-complete"
+            with tempfile.TemporaryDirectory(prefix="mspx-certified-") as directory:
+                current = self.specs
+                try:
+                    self.specs = Path(directory)
+                    rev = restore_spec(self, cert, self.specs)
+                    self.inputs()
+                    self.code = key(sorted(revisions.items()))
+                    self.preserved = dict(self.snapshot(), certified_at=rev)
+                    return self.preserved["next"] == "release-complete"
+                finally:
+                    self.specs = current
+        self.inputs()
+        self.code = key(sorted(revisions.items()))
+        self.preserved = self.snapshot()
+        return self.preserved["next"] == "release-complete"
 
     def rollover_ready(self):
         # Source branch is immutable to this action. Use committed receipts from the fork;
@@ -1586,7 +1598,7 @@ class Workflow:
                f"Refresh the pending sections of summary.md with /mspx-continue {self.name} before preparing the PR")
         return dict(body=change_summary.pr_body(self.name, data.decode("utf-8"), previous))
 
-    def snapshot(self):
+    def snapshot(self, *, preparation=False):
         checks = self.checks()
         checks.update(sync="missing", verify="missing", certify="missing")
         role = self.branch["role"]
@@ -1599,6 +1611,12 @@ class Workflow:
                 checks["test_plan"] = "stale"
         summary = self.summary_status()
         red = self.needs_red()
+        if preparation and (prior or self.state.get("green-tests") or self.state.get("red-tests")):
+            # propose stops once the review has been consumed. Never infer the
+            # freshness of code or return a previously cached GREEN as current.
+            return dict(change=self.name, schema=self.schema, route=self.route, next="continue",
+                        checks=checks, code_roots=self.code_roots, summary=summary, branch_role=role,
+                        reason="Preparation complete. Run /mspx-continue for a full implementation check.")
         if red:
             checks["feature_pr"] = self.result("feature-pr", self.feature_input())
             checks["red_tests"] = self.red_status()
@@ -1683,6 +1701,11 @@ class Workflow:
                         vi = older
                 checks["verify"] = self.result("verify", key(vi, self.report_hash("verify")))
                 checks["certify"], certification_reason = self.certification_result(vi)
+                if checks["certify"] == "pass" and self.state["certify"].get("formula") == 5:
+                    try:
+                        release_scope.reconcile(self)
+                    except (ValueError, yaml.YAMLError) as exc:
+                        checks["certify"], certification_reason = "stale", str(exc)
                 if self.uses_test_plan:
                     try:
                         self.check_published_plan(receipts)
@@ -1757,13 +1780,20 @@ class Workflow:
                         self.state.get("approve", {}).get("basis") if checks["approval"] == "pass" else None),
                     code_roots=self.code_roots, tasks_complete=sum(self.checkboxes), tasks_total=len(self.checkboxes))
 
-    def status(self):
+    def status(self, *, preparation=False):
         self.load()
         if self.schema != SCHEMA:
             return dict(change=self.name, schema=self.schema, next="use-original-version",
                         message="No explicit v4 schema; use the original workflow of this package")
+        registry = release.registry(self.root)
+        if registry and registry.get("extension") != 5:
+            if not preparation and self.state.get("certify", {}).get("verdict") == "pass" and self.ready_for_rollover():
+                return dict(self.preserved, drift=drift.cached(self.root))
+            return dict(change=self.name, schema=self.schema, next="use-original-version",
+                        message="Finish the current release with its original MasterSpec version",
+                        drift=drift.cached(self.root))
         self.inputs(strict=False)
-        return dict(self.snapshot(), drift=drift.cached(self.root))
+        return dict(self.snapshot(preparation=preparation), drift=drift.cached(self.root))
 
     def use_review_format(self):
         if self.state.get("review_format") not in ROUTED:
@@ -1853,6 +1883,12 @@ class Workflow:
 
     def gate(self, action):
         s = self.snapshot()
+        if (action == "certify" and s["next"] == "verify" and self.route == "implementation"
+                and self.state.get("verify_ticket") and child(self.change, REPORT["verify"]).is_file()):
+            # Surface the current failed report's facet without granting a
+            # certificate or consuming the outstanding verification ticket.
+            if self.state["verify_ticket"] == self.verify_input():
+                self.check_layer("code", release_scope.assessment(self))
         self.require(action, s)
         if action == "apply" and self.needs_red():
             ensure(s["checks"]["red_tests"] == "pass", "Run /mspx-red-tests before apply")
@@ -1888,6 +1924,7 @@ class Workflow:
                      evidence_scenarios=completeness["evidence_scenarios"])
             ensure(not completeness["errors"], "Release coverage blocked:\n" + "\n".join(completeness["errors"]))
         if action == "certify":
+            s["reconciliation_debt"] = release_scope.reconcile(self, completeness)
             s["drift"] = drift.check(self)
             self.state["certify_ticket"] = key(self.verify_input(), self.report_hash("verify"), self.certification_basis())
         return dict(s, next_action=action)
@@ -1927,6 +1964,7 @@ class Workflow:
             ensure(self.state["certify_ticket"] == key(vi, self.report_hash("verify"), self.certification_basis()),
                    "Certification inputs changed during validation")
             revisions = self.committed_code_revisions()
+            completeness["reconciliation_debt"] = release_scope.reconcile(self, completeness)
         drift_receipt = drift.certify(self, revisions) if verdict == "pass" else None
         fingerprint = key(vi, self.report_hash("verify"), self.report_hash("certify"), self.certification_basis(), revisions)
         if drift_receipt is not None:
@@ -2092,7 +2130,11 @@ def main(argv=None):
     for verb in ("new", "status", "summary", "coverage", "begin", "gate", "record",
                  "green-tests", "abort-sync", "code-roots"):
         p = verbs.add_parser(verb)
-        p.add_argument("change")
+        if verb == "status":
+            p.add_argument("change", nargs="?")
+            p.add_argument("--preparation", action="store_true", help="do not inspect the implementation")
+        else:
+            p.add_argument("change")
         if verb == "new":
             p.add_argument("--route", choices=ROUTES, default="spec-only")
         if verb == "coverage":
@@ -2118,11 +2160,16 @@ def main(argv=None):
     try:
         if args.verb == "drift":
             return drift.run(args)
+        if args.verb == "status" and args.change is None:
+            root = args.root.resolve(strict=True)
+            print(json.dumps(dict(drift=drift.cached(root), changes=sorted(release.changes(root))),
+                             ensure_ascii=True, indent=2))
+            return 0
         flow = Workflow(args.root, args.change)
         if args.verb == "new":
             result = flow.new(args.route, args.code_root)
         elif args.verb == "status":
-            result = flow.status()
+            result = flow.status(preparation=args.preparation)
         elif args.verb == "summary":
             text = "" if args.pr_body else sys.stdin.buffer.read().decode("utf-8-sig")
             if args.patch is None:
