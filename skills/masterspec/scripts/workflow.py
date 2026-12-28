@@ -269,12 +269,23 @@ def git_output(root, *args):
     return proc.stdout
 
 
+class MissingSyncBaseline(ValueError):
+    """The commit needed to replay a published change is unavailable."""
+
+
 def sync_baseline(root, receipt, path, prefix):
     sha = receipt["baseline_sha"]
     ensure(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha), "Invalid sync baseline revision")
     spec = f"{sha}:{prefix}openspec/specs/{path}"
     expected = receipt["before"][path]
-    data = git_output(root, "cat-file", "--filters", spec)
+    try:
+        data = git_output(root, "cat-file", "--filters", spec)
+    except ValueError:
+        # A missing path in an available commit is a different error. Drift
+        # can replay this in a temporary Git repository using alternates.
+        if release.git(root, "cat-file", "-e", sha + "^{commit}", allow_failure=True).returncode:
+            raise MissingSyncBaseline(f"Missing sync baseline {sha}. Fetch full history (fetch-depth: 0)") from None
+        raise
     if digest(data) == expected:
         return data
     # A different checkout may have normalized the original line endings.

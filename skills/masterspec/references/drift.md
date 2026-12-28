@@ -88,6 +88,8 @@ python "<kernel>/scripts/workflow.py" --root "<project>" drift decide --repo app
 
 ## CI до слияния
 
+Для `actions/checkout` укажи `fetch-depth: 0` в `with`. Проверке нужна история до исходных коммитов пакетов и контрольных точек всех корней. Если в неглубокой копии отсутствует исходный коммит синхронизации, `drift` помещает корни в `unchecked` и сохраняет известные открытые SHA в `pending`. Догрузи историю командой `git fetch --unshallow` и повтори проверку.
+
 ```text
 python "<kernel>/scripts/workflow.py" --root "<project>" drift ci --repo app --base <base-sha> --head <head-sha> --change add-limit --pr "#23" --mode block
 ```
