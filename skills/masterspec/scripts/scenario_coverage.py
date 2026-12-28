@@ -8,7 +8,7 @@ import re
 from algorithm_basis import fields
 from case_index import CaseIndex, case_paths
 from change_projection import declared_review_sidecar
-from evidence_markdown import Document, inline_text
+from evidence_markdown import Document, inline_text, parser
 from norm_coverage import ARROW, END, EVIDENCE, SLUG, Snapshot, actions, rows, step_fields, substantive
 from operation_codes import contract_dependencies, read_codes
 from scenario_notation import DIAGRAM_NOTATIONS, ID, notation_of, parse_scenario, scenario_rows
@@ -24,6 +24,23 @@ def _machine(path, data):
     return str(PurePosixPath(path).with_name(name)) if name else None
 
 
+def _link_prose(document):
+    body = "\n".join(document.lines)
+    if "`" not in body:
+        return body
+    # A complete arrow inside a code span is an example. An arrow in
+    # prose followed by a formatted target (-> `api-name`) is a real link.
+    parts = []
+    for block in parser().parse(body, document.env):
+        if block.type == "html_block":
+            parts.append(block.content)
+        if block.type == "inline":
+            parts.append("".join(token.content if token.type == "text" or
+                                 token.type == "code_inline" and not LINK.search(token.content)
+                                 else "\n" for token in block.children))
+    return "\n".join(parts)
+
+
 def _reference_text(tree, path, slug, text):
     try:
         diagram = slug.startswith("scn-") and notation_of(text) in DIAGRAM_NOTATIONS
@@ -34,7 +51,7 @@ def _reference_text(tree, path, slug, text):
     if not diagram and not LINK.search(text):
         return ""
     document = Document(text)
-    body = "\n".join(document.lines)
+    body = _link_prose(document)
     if diagram:
         # Fenced examples are not dependencies. Extract only the real
         # messages, tasks and transitions from the notation carrier.
@@ -130,11 +147,13 @@ def oe_references(text: str) -> set[str]:
     """An incidental link under Связи is not an operational mapping."""
     result = set()
     for section, headers, cells, _ in scenario_rows(Document(text)):
-        if section != "Реализация контракта живой эксплуатации" or len(headers) != len(cells):
+        if section.removesuffix(" (OE)") != "Реализация контракта живой эксплуатации" or len(headers) != len(cells):
             continue
         owners = [cell for header, cell in zip(headers, cells)
                   if header.startswith(("Шаг", "Владелец"))]
-        if not owners or not all(any(ch.isalnum() for ch in inline_text(owner)) for owner in owners):
+        # A local step or an explicit spec owner (-> lp-send, -> api-channel)
+        # is meaningful here even though a bare link is not a test result.
+        if not owners or not all(substantive(re.sub(rf"^{ARROW}", "", inline_text(c).strip())) for c in owners):
             continue
         for header, cell in zip(headers, cells):
             if header in ("Грань", "Грань требования") and (match := OE.fullmatch(inline_text(cell).strip())):

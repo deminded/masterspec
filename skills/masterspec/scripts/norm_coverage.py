@@ -530,10 +530,10 @@ def _dmn_changes(baseline: Snapshot, after: Snapshot) -> tuple[set[str], dict[st
 
 
 def transition_clauses(snapshot: Snapshot, path: str) -> dict[str, str]:
-    from scenario_notation import parse_scenario
+    from scenario_notation import DIAGRAM_NOTATIONS, notation_of, parse_scenario
 
     slug = PurePosixPath(path).stem
-    if path not in snapshot or not re.search(rb"(?m)^notation:.*(workflow|sequence|bpmn|pull-rules)", snapshot[path]):
+    if path not in snapshot or notation_of(snapshot[path].decode("utf-8-sig")) not in (*DIAGRAM_NOTATIONS, "pull-rules"):
         return {}
     scenario = parse_scenario(snapshot, path)
     return {f"{slug}#{key}": text for key, text in scenario.outcomes.items()}

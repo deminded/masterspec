@@ -101,7 +101,10 @@ _SHAPE = rf'(?:[\[({{]+(?:{_QUOTED}|[^"\[\](){{}}])*[\])}}]+)'
 _NODE_CLASS = r':::[\w-]+'
 _NODE = rf'[\w.][\w.-]*?(?:\s*{_SHAPE})?(?:{_NODE_CLASS})*'
 _ARROW = r'(?:<?[-=.]+>+|<-+|o--o)'
-_WORKFLOW_START = re.compile(rf'^{_NODE}\s*(?:{_ARROW}|--\s|---|~~~|[ox]?--[ox])')
+# Unrecognized node syntax must not hide an outgoing edge. Only inspect
+# operators outside node labels and quoted text such as click tooltips.
+_WORKFLOW_LITERAL = re.compile(rf'{_SHAPE}|{_QUOTED}')
+_WORKFLOW_OPERATOR = re.compile(rf'{_ARROW}|--\s|---|~~~|[ox]?--[ox]')
 _WORKFLOW = re.compile(
     rf'^{_NODE}\s*(?:{_ARROW}\s*(?:\|(?P<label>[^|]*)\|)?'
     rf'|--\s+(?P<text>.+?)\s+-->)\s*{_NODE}\s*;?$'
@@ -136,7 +139,10 @@ def _diagram(kind: str, raw: str, result: Scenario) -> None:
         elif kind == "workflow" and (edge := _WORKFLOW.match(line)):
             label = edge["label"] or edge["text"] or ""
         else:
-            if kind == "workflow" and _WORKFLOW_START.match(line):
+            if kind == "workflow" and line != "---" and _WORKFLOW_OPERATOR.search(_WORKFLOW_LITERAL.sub(" ", line)):
+                # Retain possible dependencies so changing a referenced rule
+                # surfaces the invalid edge during release-scoped validation.
+                result.labels.append(line)
                 result.errors.append(f"{line}: unsupported workflow edge, use one transition per line")
             elif STEP.search(line) or OUTCOME.search(line):
                 result.errors.append(f"{line}: detached transition ID")
