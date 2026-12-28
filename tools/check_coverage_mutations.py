@@ -109,6 +109,34 @@ MUTATIONS += [
 ]
 
 
+MUTATIONS += [
+    ("review-inputs", "workflow.py", [("review_files_match(self.master_files, before, after)", "True")],
+     "test_workflow_v4.py::WorkflowTest::test_pass_requires_the_same_reviewed_inputs_even_if_bytes_are_restored"),
+    ("review-noop", "change_projection.py", [("require(planned[name] != baseline[name],", "require(True,")],
+     "test_workflow_v4.py::WorkflowTest::test_review_rejects_an_unchanged_modified_target_before_approval"),
+    ("api-conditional", "operation_codes.py", [('if "if" in schema:', 'if False:')],
+     API + "conditional_enum_is_checked_in_both_branches"),
+    ("api-one-of", "operation_codes.py", [("if validator.is_valid(code)", "if True")],
+     API + "one_of_excludes_candidates_that_match_two_branches"),
+    ("dmn-context", "norm_coverage.py", [("or old_context.get(key) != new_context.get(key)", "")],
+     "test_norm_coverage.py::PlanCoverageTests::test_dmn_context_and_rule_edits_are_independent"),
+    ("scenario-examples", "scenario_coverage.py", [("body = _link_prose(document)", 'body = "\\n".join(document.lines)')],
+     SCENARIO + "inline_call_examples_are_not_dependencies_but_formatted_targets_are"),
+    ("js-regex", "test_links.py", [('if token == "/" and expression_start and', 'if False and')],
+     "test_test_links.py::TestLinks::test_javascript_inventory_distinguishes_nested_templates_and_regex_literals"),
+    ("migration-operation-id", "factory_upgrade.py", [("registry.enums | registry.missing_ids", "registry.enums")],
+     UPGRADE + "legacy_missing_id_enumerates_and_requires_a_narrow_repair"),
+    ("migration-trace", "factory_upgrade.py", [("if not traces:", "if True:")],
+     UPGRADE + "trace_repair_accepts_only_the_broken_test_cell_and_rechecks_markers"),
+    ("migration-url", "factory_upgrade.py", [("if _git_map_url(url):", "if False:")],
+     UPGRADE + "git_map_url_is_a_warning_and_can_be_repaired"),
+    ("shallow-history", "drift.py", [('ledger_error = str(exc)', 'ledger_error = None')],
+     DRIFT + "shallow_history_preserves_the_unchecked_cursor_until_fetch"),
+    ("preparation", "workflow.py", [("elif not prior and not self.has_proposal:", "elif not prior and not self.has_proposal and not resume:")],
+     "test_feature_apply.py::FeatureApplyTests::test_feature_rechecks_inputs_but_resumes_after_product_edits"),
+]
+
+
 def run(scripts, tests, *, mutated=False):
     env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONIOENCODING="utf-8")
     targets = [("../../../" if test.startswith("tools/") else "tests/") + test for test in tests]
