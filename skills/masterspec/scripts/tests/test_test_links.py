@@ -69,6 +69,32 @@ class TestLinks(unittest.TestCase):
         self.assertEqual(self.check({"..": base}, tests_by_step=markers), "")
         self.assertEqual(set(markers["tc-int-validation#invalid-size"]), {"../sample.test.ts:7", "../test_size.py:2"})
 
+    def test_javascript_inventory_distinguishes_nested_templates_and_regex_literals(self):
+        fake = LINK.replace("invalid-size", "example")
+        (self.repo / "nested.test.ts").write_text(
+            "const s = `outer ${`inner\n" + fake + "`}`;\n"
+            "const t = `outer ${{value: `\\`\n" + fake + "`}.value}\n" + fake + "`;\n"
+            + LINK + "it('real', () => {});\n", encoding="utf-8")
+        (self.repo / "sample.test.js").write_text(
+            "const token = /`/;\n" + LINK + "require('node:assert').ok(token.test('`'));\n",
+            encoding="utf-8")
+        self.commit(self.repo)
+        expected = {"tc-int-validation#invalid-size": ["../nested.test.ts:9", "../sample.test.js:2"]}
+        self.assertEqual(test_links.inventory(self.project, [".."]), expected)
+        markers = {}
+        self.assertEqual(self.check(tests_by_step=markers), "")
+        self.assertEqual(markers, expected)
+
+    def test_javascript_marker_positions_after_division_regex_and_template_expressions(self):
+        fake = LINK.replace("invalid-size", "example")
+        for before in (r"const re = /[`/]/gi;", r"const re = /a\/`/;", "function re() { return /`/; }",
+                       "if (valid(x)) /`/.test(x);", "const n = count(x) / 2;", "const n = 10 / 2 / 1;", "const c = `${/`/.test('`')}`;",
+                       "const c = `${(() => { /* } */ return '}'; })()}`;"):
+            with self.subTest(before=before):
+                code = before + "\nconst s = `\n" + fake + "`;\n" + LINK
+                self.assertEqual(list(test_links._markers(Path("suite.tsx"), code)),
+                                 [("suite.tsx:5", "tc-int-validation#invalid-size")])
+
     def test_only_changed_tests_and_subtests_including_later_commits(self):
         self.source.write_text(LEGACY + TEST)
         self.assertIn("commit test changes", self.check())
