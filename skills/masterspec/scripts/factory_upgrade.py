@@ -10,6 +10,7 @@ import stat
 from urllib.parse import unquote
 
 from algorithm_basis import check_algorithms, fields, references
+from case_yaml import mapping
 from change_projection import spec_slice, visible_lines
 from evidence_markdown import parser
 from operation_codes import read_codes
@@ -104,16 +105,21 @@ def _extend(raw, heading, entries):
     return (prefix + newline.join(lines) + newline + "".join(source[offset:])).encode()
 
 
-def _contracts(snapshot, decisions, report, edits):
+def _api_companions(snapshot):
     for path, data in snapshot.items():
         slug = Path(path).stem
         if not (slug.startswith("api-") and path.endswith(".md")):
             continue
         meta = fields(data)
         machine = meta.get("sidecar") or (meta.get("schema") or {}).get("file")
-        if not machine:
-            continue
-        address = Path(path).with_name(machine).as_posix()
+        if machine:
+            yield path, meta, Path(path).with_name(machine).as_posix()
+
+
+def _contracts(snapshot, decisions, report, edits):
+    for path, meta, address in _api_companions(snapshot):
+        slug = Path(path).stem
+        data = snapshot[path]
         raw = snapshot.get(address)
         if not raw:
             report["blockers"].append(f"{slug}: missing contract {address}")
@@ -121,7 +127,7 @@ def _contracts(snapshot, decisions, report, edits):
         registry = read_codes(data.decode("utf-8-sig"), raw, path=address, snapshot=snapshot)
         report["blockers"].extend(f"{slug}: {error}" for error in registry.contract_errors)
         enums = {op: {key: sorted(values) for key, values in pointers.items()}
-                 for op, pointers in registry.enums.items() if pointers}
+                 for op, pointers in (registry.enums | registry.missing_ids).items() if pointers}
         authored = meta.get("contract_origin", "authored") == "authored"
         if registry.legacy is None and not enums:
             continue
@@ -129,6 +135,15 @@ def _contracts(snapshot, decisions, report, edits):
         operations = sorted(registry.operations)
         report["contracts"][slug] = dict(operations=operations, enums=enums, authored=authored,
                                          legacy=sorted(registry.legacy) if registry.legacy is not None else None)
+        if registry.missing_ids:
+            missing = sorted(registry.missing_ids)
+            report["contracts"][slug]["missing_operation_ids"] = missing
+            # A location identifies an old operation for review, never a new registry row.
+            if enums:
+                report["blockers"].append(f"{slug}: assign operationId at {missing} before deciding on enums")
+            else:
+                report["debt"].append(f"{slug}: assign operation IDs at {missing} when touched")
+            continue
         if not operations:
             report["debt"].append(f"{slug}: assign operation IDs when touched")
             continue
@@ -214,7 +229,21 @@ def _map_target(name, address):
     return target == OLD or target.startswith(OLD + "/")
 
 
-def _references(name, data, removed):
+REMOTE_LINK = re.compile(r"(?<![\w./-])(?:[a-zA-Z][\w+.-]*:)?//[^\s\x60<>|\"'()\[\]]+")
+
+
+def _git_map_url(url):
+    return re.search(r"/openspec/specs/03-codemap(?:/|[?#]|$)", unquote(url))
+
+
+def _git_link_repair(before, after):
+    old, new = (value.decode("utf-8-sig") for value in (before, after))
+    if REMOTE_LINK.split(old) != REMOTE_LINK.split(new):
+        return False
+    return all(a == b or _git_map_url(a) for a, b in zip(REMOTE_LINK.findall(old), REMOTE_LINK.findall(new)))
+
+
+def _references(name, data, removed, *, warnings=None):
     # Slugs must be real map objects, not arbitrary HTTP headers like trace-id.
     slugs = {Path(p).stem for p in removed}
     if not slugs:
@@ -222,11 +251,18 @@ def _references(name, data, removed):
     slug = re.compile(r"(?<![\w./-])(?:" + "|".join(map(re.escape, sorted(slugs))) + r")(?:\.md)?(?![\w/-]|\.\w)")
     text = data.decode("utf-8-sig")
     for number, line in enumerate(_map_link_lines(name, text), 1):
-        normalized = unquote(line).replace("\\", "/")
-        local = re.sub(r"(?<![\w./-])(?:[a-zA-Z][\w+.-]*:)?//[^\s\x60<>|\"'()\[\]]+", "", normalized)
+        normalized = line.replace("\\", "/")
+        if warnings is not None:
+            for url in REMOTE_LINK.findall(normalized):
+                if _git_map_url(url):
+                    warnings.append(f"{name}:{number}: review remote link to the legacy map: {url}")
+        local = unquote(REMOTE_LINK.sub("", normalized)).replace("\\", "/")
         addresses = re.findall(r"[^\s\x60<>|\"'()\[\]{},;=]+", local) if OLD in local else ()
         if slug.search(local) or any(_map_target(name, address) for address in addresses):
             yield f"{name}:{number}: {line.strip()}"
+
+
+TRACE_PATH = re.compile(r"[\w./-]+\.[A-Za-z0-9]+(?=[:#\x60\s,;)\]]|$)")
 
 
 def _trace_rows(name, text, report):
@@ -246,15 +282,28 @@ def _trace_rows(name, text, report):
             continue
         cases = set(re.findall(r"tc-(?:acc|int)-[a-z0-9-]+(?:#[A-Za-z0-9_.-]+)?", line))
         files = set(re.findall(r"[\w./-]*(?:tests?/|test[_-]|[_-]test\.|Test(?:s)?\.|\.(?:spec|test)\.)[\w./-]*", line))
+        links = {}
         for i in test_columns:
             if i >= len(cells) or cells[i] in ("", "—", "-", "N/A"):
                 continue
-            paths = re.findall(r"[\w./-]+\.[A-Za-z0-9]+(?=[:#\x60\s,;)\]]|$)", cells[i])
+            paths = TRACE_PATH.findall(cells[i])
             if not paths and not re.fullmatch(r"(?:->\s*)?\x60?tc-(?:acc|int)-[a-z0-9-]+(?:#[\w.-]+)?\x60?", cells[i]):
                 report["blockers"].append(f"{name}:{number}: unresolved test link {cells[i]}")
+                links[i] = []
+            if paths:
+                links[i] = paths
             files.update(paths)
-        if cases or files:
-            yield f"{name}:{number}", cases, sorted(files), set(re.findall(r"fn-[a-z0-9-]+/OE-[A-Z]+", line))
+        if cases or files or links:
+            yield f"{name}:{number}", cases, sorted(files), set(re.findall(r"fn-[a-z0-9-]+/OE-[A-Z]+", line)), links
+
+
+def _trace_data(name, raw, report):
+    if not Path(name).stem.startswith("trace-") and fields(raw).get("type") != "scenario-trace":
+        return {}
+    text = raw.decode("utf-8-sig")
+    scenarios = set(re.findall(r"(?:->|→)\s*(scn-[a-z0-9-]+)", text))
+    return {address: (cases, paths, facets, scenarios, links)
+            for address, cases, paths, facets, links in _trace_rows(name, text, report)}
 
 
 def _map(root, specs, snapshot, decisions, report, edits):
@@ -273,10 +322,7 @@ def _map(root, specs, snapshot, decisions, report, edits):
             for line in text.splitlines():
                 if re.search(r"\bURL\s*:", line, re.I) and not URL.search(line):
                     report["blockers"].append(f"{name}: unresolved repository address {line}")
-        if path.stem.startswith("trace-") or fields(raw).get("type") == "scenario-trace":
-            scenarios = set(re.findall(r"(?:->|→)\s*(scn-[a-z0-9-]+)", text))
-            for address, cases, paths, facets in _trace_rows(name, text, report):
-                traces[address] = (cases, paths, facets, scenarios)
+        traces.update(_trace_data(name, raw, report))
         edits[name] = None
     passports = [p for p in snapshot if work.passport_location(p) and work.passport_stamp(snapshot[p])[0]]
     target = decisions.get("passport", passports[0] if len(passports) == 1 else None)
@@ -296,8 +342,14 @@ def _map(root, specs, snapshot, decisions, report, edits):
     cleaned = _extend(cleaned, "7. Белые пятна", [f"Нет доступа к репозиторию {url}" for url in gaps])
     if index != cleaned:
         edits[INDEX] = cleaned
+    report["warnings"] = []
     for name, data in snapshot.items():
-        report["blockers"].extend(_references(name, edits.get(name, data), report["remove"]))
+        report["blockers"].extend(_references(name, edits.get(name, data), report["remove"],
+                                              warnings=report["warnings"]))
+    _check_traces(root, snapshot, decisions, report, traces)
+
+
+def _check_traces(root, snapshot, decisions, report, traces):
     if traces:
         roots = decisions.get("code_roots") or [os.path.relpath(work.repo_root(root), root)]
         markers = test_links.inventory(root, roots, warnings=report["debt"])
@@ -310,7 +362,7 @@ def _map(root, specs, snapshot, decisions, report, edits):
             target = Path(path).as_posix()
             return filename == target or any(filename == (Path(name) / target).as_posix() for name in roots)
 
-        for address, (cases, paths, facets, scenarios) in traces.items():
+        for address, (cases, paths, facets, scenarios, links) in traces.items():
             chosen = decisions.get("trace_steps", {}).get(address)
             candidates = {chosen} if chosen else set(markers)
             if not chosen and not cases and not facets:
@@ -326,7 +378,11 @@ def _map(root, specs, snapshot, decisions, report, edits):
                      if not cases or step in cases or step.partition("#")[0] in cases}
             found = {step: locations for step, locations in found.items() if locations}
             report["test_links"][address] = dict(cases=sorted(cases), facets=sorted(facets), files=paths, found=found)
-            if (not found or any(not any(location_matches(loc, p) for group in found.values() for loc in group) for p in paths)
+            missing = {p for p in paths if not any(location_matches(loc, p) for group in found.values() for loc in group)}
+            broken = [i for i, cell in links.items() if not cell or missing.intersection(cell)]
+            if broken:
+                report["test_links"][address].update(repair_columns=sorted(broken), missing_files=sorted(missing))
+            if (not found or missing
                     or any(not any(key == case or key.partition("#")[0] == case for key in found) for case in cases)):
                 report["blockers"].append(f"Missing mspx:tc marker for {address} {sorted(cases | facets)} {paths}")
 
@@ -356,7 +412,97 @@ def _algorithms(root, snapshot, decisions, report, edits):
     report["debt"].extend(debt)
 
 
-def _preparation(root, snapshot, report):
+def _repaired_cell(before, after, earlier, current):
+    # For a list, leave every working address and all text between paths intact.
+    old, new = TRACE_PATH.findall(before), TRACE_PATH.findall(after)
+    if len(old) > 1:
+        return (len(old) == len(new) == len(set(new)) and TRACE_PATH.split(before) == TRACE_PATH.split(after)
+                and all(a == b or a in earlier["missing_files"] for a, b in zip(old, new)))
+    link = re.fullmatch(r"\[[^\]]+\]\(([^)]+)\)", after.strip())
+    replacement = link[1] if link else after.strip().strip("`")
+    return replacement in current["files"]
+
+
+def _trace_repairs(root, snapshot, decisions, report, name, before, after):
+    """Only replace unresolved test cells. Re-run the same check on the release baseline."""
+    previous = dict(blockers=[], debt=[])
+    traces = _trace_data(name, before, previous)
+    if not traces:
+        return []
+    _check_traces(root, snapshot, decisions, previous, traces)
+    old = before.decode("utf-8-sig").splitlines()
+    new = after.decode("utf-8-sig").splitlines()
+    if len(old) != len(new):
+        return []
+    repairs = []
+    for number, (a, b) in enumerate(zip(old, new), 1):
+        if a == b:
+            continue
+        address = f"{name}:{number}"
+        earlier = previous["test_links"].get(address, {})
+        current = report.get("test_links", {}).get(address, {})
+        if (not earlier.get("repair_columns") or not current.get("found") or current.get("repair_columns")
+                or any(earlier[key] != current[key] for key in ("cases", "facets"))):
+            return []
+        left, right = (line.strip().strip("|").split("|") for line in (a, b))
+        if len(left) != len(right):
+            return []
+        changed = [i for i in range(len(left)) if left[i] != right[i]]
+        if not changed or any(i not in earlier["repair_columns"] or
+                              not _repaired_cell(left[i], right[i], earlier, current) for i in changed):
+            return []
+        repairs.append(f"{address}: {a.strip()} -> {b.strip()}")
+    return repairs
+
+
+def _operation_id_repairs(name, baseline, snapshot):
+    """Allow only the addition of IDs at the exact published operation locations."""
+    locations = set()
+    for path, meta, machine in _api_companions(baseline):
+        if machine not in baseline:
+            continue
+        # A supplied replacement for an imported machine also changes its
+        # digest. This allows just that field, never an edited source or origin.
+        if path == name and meta.get("contract_origin") == "imported" and machine in snapshot:
+            original = work.digest(baseline[machine])
+            updated = work.digest(snapshot[machine])
+            if ((meta.get("contract_source") or {}).get("sha256") == original and original != updated
+                    and fields(snapshot[name]).get("contract_source", {}).get("sha256") == updated
+                    and baseline[name].replace(original.encode(), updated.encode(), 1) == snapshot[name]):
+                return [f"{machine}: contract_source.sha256 {original} -> {updated}"]
+            return []
+        registry = read_codes(baseline[path].decode("utf-8-sig"), baseline[machine], path=machine, snapshot=baseline)
+        for location in registry.missing_ids:
+            source, pointer = machine, location
+            if not location.startswith("/"):
+                relative, _, pointer = location.partition("#")
+                source = posixpath.normpath(posixpath.join(posixpath.dirname(machine), unquote(relative)))
+            if source == name:
+                locations.add(pointer)
+    if not locations:
+        return []
+    try:
+        # Retain scalar types so adding an ID cannot silently change the type
+        # of an unrelated limit or default elsewhere in the machine file.
+        old, new = (mapping(tree[name].decode("utf-8-sig"), typed_contract=True) for tree in (baseline, snapshot))
+        repairs = []
+        for pointer in sorted(locations):
+            a, b = old, new
+            for part in pointer.strip("/").split("/"):
+                key = part.replace("~1", "/").replace("~0", "~")
+                a, b = a[key], b[key]
+            if not isinstance(a, dict) or not isinstance(b, dict):
+                return []
+            value = b.get("operationId")
+            if not str(a.get("operationId") or "").strip() and isinstance(value, str) and value.strip():
+                a["operationId"] = value
+                repairs.append(f"{name}#{pointer}: operationId {value}")
+        return repairs if json.dumps(old, sort_keys=True) == json.dumps(new, sort_keys=True) else []
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return []
+
+
+def _preparation(root, snapshot, decisions, report):
     data = RELEASE.registry(root)
     if not data or data.get("extension") != 5 or RELEASE.baseline_intact(root, data):
         return
@@ -367,19 +513,33 @@ def _preparation(root, snapshot, report):
         return
     diff = work.git_output(root, "diff", "--relative", "--no-renames", "--name-only", "-z",
                            base, head, "--", "openspec/specs")
-    prepared = {}
+    prepared, changed = {}, {}
     for raw in diff.split(b"\0")[:-1]:
         path = os.fsdecode(raw)
         name = path.removeprefix("openspec/specs/")
-        if name not in snapshot:
+        old = RELEASE.git(root, "cat-file", "--filters", f"{base}:./{path}", allow_failure=True)
+        if old.returncode or (name not in snapshot and name not in report["remove"]):
             report["blockers"].append(f"Unexpected preparation change: {path}")
             continue
-        old = RELEASE.git(root, "cat-file", "--filters", f"{base}:./{path}", allow_failure=True)
-        links = [] if old.returncode else list(_references(name, old.stdout, report["remove"]))
+        changed[name] = old.stdout
+    baseline = snapshot | changed
+    for name, old in changed.items():
+        path = "openspec/specs/" + name
+        if name in report["remove"]:
+            after = work.git_output(root, "cat-file", "--filters", f"{head}:./{path}")
+            links = _trace_repairs(root, snapshot, decisions, report, name, old, after)
+        else:
+            after = snapshot[name]
+            warnings = []
+            links = list(_references(name, old, report["remove"], warnings=warnings))
+            if warnings and _git_link_repair(old, after):
+                links.extend(warnings)
+            if not links:
+                links = _operation_id_repairs(name, baseline, snapshot)
         if not links:
             report["blockers"].append(f"Unrelated preparation change: {path}")
         else:
-            prepared[name] = dict(before=work.digest(old.stdout), after=work.digest(snapshot[name]), links=links)
+            prepared[name] = dict(before=work.digest(old), after=work.digest(after), links=links)
     report["preparation"] = dict(base=base, head=head, files=prepared)
 
 
@@ -390,7 +550,7 @@ def preview(root, command, decisions):
     edits = {}
     if command == "drop-codemap":
         _map(root, specs, snapshot, decisions, report, edits)
-        _preparation(root, snapshot, report)
+        _preparation(root, snapshot, decisions, report)
         _contracts(snapshot, decisions.get("contracts", {}), report, edits)
     else:
         _algorithms(root, snapshot, decisions.get("algorithms", {}), report, edits)

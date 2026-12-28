@@ -320,6 +320,156 @@ class UpgradeTests(unittest.TestCase):
                 '```mermaid\n%% click B "../../03-codemap"\n```\n')
         self.assertFalse(list(upgrade._references(source, text.encode(), removed)))
 
+    def test_git_map_url_is_a_warning_and_can_be_repaired(self):
+        c = self.c
+        git_url = "https://git.corp/my%20team/shop/-/blob/main/openspec/specs/03-codemap/00-repo-map.md"
+        external = "https://example.org/docs/00-repo-map.html"
+        text = self.passport.read_text() + f"\n[Map]({git_url})\n[Docs]({external})\n"
+        c.write(self.passport, text)
+        c.commit("Links to Git and external documentation")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        plan = self.plan()
+        self.assertFalse(plan["blockers"])
+        self.assertEqual(len(plan["warnings"]), 1)
+        self.assertIn(git_url, plan["warnings"][0])
+        self.assertIn("as-demo.md:", plan["warnings"][0])
+        c.write(self.passport, text.replace(external, "https://example.org/unrelated"))
+        c.commit("Unrelated URL change")
+        self.assertIn("preparation", str(self.plan()["blockers"]))
+        c.write(self.passport, text.replace(git_url, "https://git.corp/team/shop"))
+        c.commit("Replace obsolete Git URL")
+        repaired = self.plan()
+        self.assertFalse(repaired["warnings"])
+        self.assertFalse(repaired["blockers"])
+        self.assertIn(git_url, str(repaired["preparation"]))
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.plan(approve=plan["fingerprint"])
+        self.assertEqual(self.plan(approve=repaired["fingerprint"])["result"], "applied")
+
+    def test_trace_repair_accepts_only_the_broken_test_cell_and_rechecks_markers(self):
+        c = self.c
+        trace = self.map.parent / "trace-orders.md"
+        test = c.root / "tests/test_orders.py"
+        case = "tc-int-orders#accepted"
+        marker = f"# mspx:tc {case}\ndef test_orders():\n    assert True\n"
+        c.write(test, marker)
+        old = ("---\ntype: scenario-trace\n---\n| Грань | Автотест |\n|---|---|\n"
+               f"| {case} | неизвестно |\n| {case} | tests/test_orders.py |\n")
+        c.write(trace, old)
+        c.commit("Unresolved test link")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        self.assertIn("trace-orders.md:6", str(self.plan()["blockers"]))
+        fixed = old.replace("неизвестно", "tests/test_orders.py")
+        for invalid in (old.replace("неизвестно", "—"), fixed.replace("accepted", "unrelated", 1),
+                        fixed + "Other changes\n", fixed.replace("Грань", "Описание"),
+                        fixed.replace("tests/test_orders.py |\n", "`tests/test_orders.py` |\n")):
+            with self.subTest(invalid=invalid):
+                c.write(trace, invalid)
+                c.commit("Unauthorized change")
+                self.assertIn("preparation", str(self.plan()["blockers"]))
+        c.write(trace, fixed)
+        c.commit("Repair only the reported test cell")
+        plan = self.plan()
+        self.assertFalse(plan["blockers"])
+        self.assertIn("trace-orders.md:6", str(plan["preparation"]))
+        self.assertIn("tests/test_orders.py", str(plan["preparation"]))
+        self.assertIn("tests/test_orders.py", str(plan["test_links"]))
+        c.write(test, "# No marker\n")
+        c.commit("Lose the test marker")
+        self.assertIn("Missing mspx:tc marker", str(self.plan()["blockers"]))
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.plan(approve=plan["fingerprint"])
+        self.assertTrue(trace.is_file())
+        c.write(test, marker)
+        c.commit("Restore the linked test")
+        self.assertEqual(self.plan(approve=self.plan()["fingerprint"])["result"], "applied")
+        self.assertFalse(trace.exists())
+
+    def test_legacy_missing_id_enumerates_and_requires_a_narrow_repair(self):
+        c = self.c
+        api = c.specs / "02-specifications/04-apis/external/api-demo.md"
+        c.write(api, "---\ntype: api\ncontract_origin: authored\n"
+                "schema: {format: openapi-3.1, file: api-demo.openapi.yaml}\n---\n"
+                "## Business-reject codes\n- **Business-reject codes:** OLD\n")
+        sidecar = api.with_suffix(".openapi.yaml")
+        raw = ("openapi: 3.1.0\npaths:\n  /ask:\n    get:\n      responses:\n        '400':\n"
+               "          description: Rejected\n          content:\n            application/json:\n"
+               "              schema:\n                type: object\n"
+               "                properties: {code: {type: string, enum: [OLD]}}\n")
+        raw = raw.replace("Rejected", "NO")
+        c.write(sidecar, raw)
+        c.commit("Legacy API without operationId")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        pointer = "/paths/~1ask/get"
+        plan = self.plan()
+        self.assertIn("operationId", str(plan["blockers"]))
+        self.assertIn(pointer, str(plan["blockers"]))
+        contract = plan["contracts"]["api-demo"]
+        self.assertEqual(contract["operations"], [])
+        self.assertEqual(list(contract["enums"][pointer].values()), [["OLD"]])
+        with self.assertRaisesRegex(ValueError, "operationId"):
+            self.plan(approve=plan["fingerprint"])
+        fixed = raw.replace("      responses:", "      operationId: ask\n      responses:")
+        c.write(sidecar, fixed.replace("NO", "OFF"))
+        c.commit("Attempt an unrelated API edit")
+        self.assertIn("preparation", str(self.plan()["blockers"]))
+        c.write(sidecar, fixed)
+        c.commit("Name the missing operation")
+        self.assertIn("retain or remove", str(self.plan()["blockers"]))
+        choice = {"contracts": {"api-demo": {"keep_enum": ["ask"]}}}
+        repaired = self.plan(decisions=choice)
+        self.assertFalse(repaired["blockers"])
+        self.assertIn(pointer, str(repaired["preparation"]))
+        self.assertEqual(self.plan(approve=repaired["fingerprint"], decisions=choice)["result"], "applied")
+        self.assertIn("| ask | OLD |", api.read_text())
+        self.assertEqual(fields(api.read_bytes())["legacy_code_enum"], ["ask"])
+
+    def test_imported_id_repair_accepts_only_the_new_contract_digest(self):
+        c = self.c
+        api = c.specs / "02-specifications/04-apis/external/api-demo.md"
+        machine = api.with_suffix(".openapi.yaml")
+        raw = ("openapi: 3.1.0\npaths:\n  /ask:\n    get:\n      responses:\n        '400':\n"
+               "          description: Rejected\n          content:\n            application/json:\n"
+               "              schema:\n                type: object\n"
+               "                properties: {code: {type: string, enum: [OLD]}}\n")
+        c.write(machine, raw)
+        previous = workflow.file_hash(machine)
+        companion = ("---\ntype: api\ncontract_origin: imported\n"
+                     f"contract_source: {{uri: partner, sha256: {previous}}}\n"
+                     "sidecar_format: openapi-3.1\nsidecar: api-demo.openapi.yaml\n---\n"
+                     "## Business-reject codes\n- **Business-reject codes:** OLD\n")
+        c.write(api, companion)
+        c.commit("Imported machine without an ID")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        self.assertIn("operationId", str(self.plan()["blockers"]))
+        c.write(machine, raw.replace("      responses:", "      operationId: ask\n      responses:"))
+        c.commit("Receive updated contract from partner")
+        self.assertIn("sha256", str(self.plan()["blockers"]))
+        updated = companion.replace(previous, workflow.file_hash(machine))
+        c.write(api, updated.replace("partner", "different"))
+        c.commit("Unrelated metadata change")
+        self.assertIn("preparation", str(self.plan()["blockers"]))
+        c.write(api, updated)
+        c.commit("Pin only the new digest")
+        plan = self.plan()
+        self.assertFalse(plan["blockers"])
+        self.assertEqual(self.plan(approve=plan["fingerprint"])["result"], "applied")
+        self.assertIn("| ask | OLD |", api.read_text())
+        self.assertNotIn("legacy_code_enum", fields(api.read_bytes()))
+
+    def test_repair_link_labels_and_preserve_good_paths_in_lists(self):
+        earlier = {"missing_files": ["tests/old.py"]}
+        current = {"files": ["tests/good.py", "tests/orders.py"]}
+        self.assertTrue(upgrade._repaired_cell("unknown", "[orders](tests/orders.py)", earlier, current))
+        before = "tests/good.py, tests/old.py"
+        self.assertTrue(upgrade._repaired_cell(before, "tests/good.py, tests/orders.py", earlier, current))
+        self.assertFalse(upgrade._repaired_cell(before, "tests/orders.py", earlier, current))
+        self.assertFalse(upgrade._repaired_cell(before, "tests/orders.py, tests/good.py", earlier, current))
+
     def test_trace_test_column_cannot_disappear_without_a_marker(self):
         c = self.c
         trace = self.map.parent / "trace-demo.md"
