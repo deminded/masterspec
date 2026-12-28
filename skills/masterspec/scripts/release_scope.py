@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 
 from algorithm_basis import check_algorithms, fields
 from change_projection import SCOPE, project_plan, spec_slice
+from norm_coverage import substantive
 from scenario_coverage import affected_scenarios, check_completeness
 
 
@@ -127,7 +128,8 @@ def reconcile(flow, scope=None):
             ensure(owner is None or isinstance(owner, str), f"{address}: expected a single owner slug")
             slug = (owner or "").strip().partition("#")[0].split("/")[-1].removesuffix(".md")
             resolution = entry.get("resolution")
-            if slug and entry.get("status") in ("closed", "resolved") and isinstance(resolution, str) and resolution.strip():
+            if (slug and entry.get("status") in ("closed", "resolved")
+                    and isinstance(resolution, str) and substantive(resolution)):
                 continue
             message = f"{address}: {owner or 'unassigned'} needs a recorded resolution"
             (errors if not slug or slug in owners else unrelated).append(message)

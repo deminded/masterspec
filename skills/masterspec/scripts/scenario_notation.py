@@ -12,6 +12,7 @@ from change_projection import declared_review_sidecar, header_text
 from evidence_markdown import Document, parser
 from norm_coverage import ARROW, SLUG, clauses, scenario_step, table_cells
 
+DIAGRAM_NOTATIONS = ("sequence", "workflow", "bpmn")
 ID = r"[A-Za-z0-9][A-Za-z0-9_-]*"
 API = re.compile(rf"{ARROW}(api-{SLUG})(?:/([A-Za-z0-9][A-Za-z0-9_.-]*))?(?![\w/-])")
 INTERNAL = re.compile(rf"\[internal:({SLUG})\]")
@@ -97,9 +98,12 @@ def _bpmn(raw: str, result: Scenario) -> None:
 # its endpoints so an arrow *inside* quoted text or a node cannot be an edge.
 _QUOTED = r'"(?:[^"\\]|\\.)*"'
 _SHAPE = rf'(?:[\[({{]+(?:{_QUOTED}|[^"\[\](){{}}])*[\])}}]+)'
-_NODE = rf'[\w.][\w.-]*?(?:\s*{_SHAPE})?'
+_NODE_CLASS = r':::[\w-]+'
+_NODE = rf'[\w.][\w.-]*?(?:\s*{_SHAPE})?(?:{_NODE_CLASS})*'
+_ARROW = r'(?:<?[-=.]+>+|<-+|o--o)'
+_WORKFLOW_START = re.compile(rf'^{_NODE}\s*(?:{_ARROW}|--\s|---|~~~|[ox]?--[ox])')
 _WORKFLOW = re.compile(
-    rf'^{_NODE}\s*(?:(?:<?[-=.]+>+|<-+|o--o)\s*(?:\|(?P<label>[^|]*)\|)?'
+    rf'^{_NODE}\s*(?:{_ARROW}\s*(?:\|(?P<label>[^|]*)\|)?'
     rf'|--\s+(?P<text>.+?)\s+-->)\s*{_NODE}\s*;?$'
 )
 _PARTICIPANT = r'(?:"[^"]+"|[\w.][\w.-]*?)'
@@ -132,7 +136,9 @@ def _diagram(kind: str, raw: str, result: Scenario) -> None:
         elif kind == "workflow" and (edge := _WORKFLOW.match(line)):
             label = edge["label"] or edge["text"] or ""
         else:
-            if STEP.search(line) or OUTCOME.search(line):
+            if kind == "workflow" and _WORKFLOW_START.match(line):
+                result.errors.append(f"{line}: unsupported workflow edge, use one transition per line")
+            elif STEP.search(line) or OUTCOME.search(line):
                 result.errors.append(f"{line}: detached transition ID")
             continue
         label = label.strip().strip('"')
@@ -171,16 +177,20 @@ def pull_rules(document: Document):
             yield cells[0], line
 
 
+def notation_of(text: str):
+    header = header_text(text)
+    return mapping(header).get("notation", "yaml-graph") if header else "yaml-graph"
+
+
 def parse_scenario(snapshot, path: str, *, document=None) -> Scenario:
     result = Scenario()
     data = snapshot[path]
     text = data.decode("utf-8-sig")
     slug = PurePosixPath(path).stem
-    header = header_text(text)
-    notation = mapping(header).get("notation", "yaml-graph") if header else "yaml-graph"
+    notation = notation_of(text)
     document = document or Document(text)
     active = ""
-    if notation in ("sequence", "workflow", "bpmn"):
+    if notation in DIAGRAM_NOTATIONS:
         carrier = declared_review_sidecar(data)
         if carrier:
             key = str(PurePosixPath(path).with_name(carrier))

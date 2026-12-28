@@ -152,6 +152,74 @@ class DriftTests(unittest.TestCase):
         self.assertEqual(self.cli()["debt"][0]["sha"], sha)
         self.decide(sha, "none", "--reason", "Owner inspected the hotfix")
 
+    def test_old_certificate_replays_committed_decisions_without_cursor(self):
+        sha = self.code("orders/add", "Owner needs to inspect")
+        self.decide(sha, "deferred", "--reason", "Await review", "--due", "2030-01-01")
+        base = self.c.commit("Owner decision")
+        journal = self.c.changes / "archive/2026-01-01-orders/.mspx-state.json"
+        row = dict(root=".", commit=base, content_sha256="b" * 64)
+        cert = dict(at="2026-01-01T10:00:00Z", verdict="pass", code_revisions=[row])
+        self.c.write(journal, json.dumps(dict(certify=cert)))
+        self.c.commit("Legacy certificate without a decision cursor")
+        report = self.cli()
+        self.assertEqual(report["roots"]["app"]["start"], base)
+        self.assertEqual([(r["sha"], r["decision"]) for r in report["debt"]], [(sha, "deferred")])
+
+    def test_declared_commits_require_settings_even_after_committed_deletion(self):
+        c = self.c
+        c.staged()
+        meta = c.change / ".openspec.yaml"
+        c.write(meta, meta.read_text(encoding="utf-8") + f"mspx_commits: {{app: ['{self.base}']}}\n")
+        c.planned()
+        c.integrate()
+        c.publish()
+        c.verified("pass")
+        self.path.unlink()
+        c.commit("Remove drift settings with an active commit binding")
+        self.assertEqual(c.git("status", "--short", "--", "openspec/" + drift.CONFIG), "")
+        self.assertIn(drift.CONFIG, c.cli("gate", "certify", ok=False)["error"])
+
+    def test_retry_only_when_the_selected_branch_moves(self):
+        def publish_and_move(root, project):
+            self.assertEqual(project, self.base)
+            self.code("sales/fix", "Hotfix arriving during scan")
+            return {}
+
+        with patch.object(drift, "published", side_effect=publish_and_move):
+            self.assertIn("Integration branch moved", self.cli(ok=False)["error"])
+        self.assertFalse(drift.cache_file(self.root).exists())
+        self.assertEqual([r["sha"] for r in self.cli()["debt"]], [self.c.git("rev-parse", "HEAD")])
+
+    def test_hotfix_on_main_after_the_certified_release(self):
+        c = self.c
+        main, = [name for name in c.git("branch", "--format=%(refname:short)").splitlines()
+                 if not name.startswith(("feature/", "release/"))]
+        self.app.update(branch="@release", start=c.git("rev-parse", main))
+        self.configure()
+        c.staged()
+        c.planned()
+        c.integrate()
+        c.publish()
+        c.verified("pass")
+        self.assertEqual(c.certified()["next"], "release-complete")
+        release = c.commit("Certified release")
+        cert = json.loads((c.change / ".mspx-state.json").read_bytes())["certify"]
+        c.git("switch", main)
+        c.git("merge", "--ff-only", "release/one")
+        self.app.update(branch=main)
+        self.configure()
+        c.commit("Monitor main")
+        sha = self.code("sales/fix", "Hotfix after shipping the release")
+        for _ in range(2):
+            report = self.cli()
+            self.assertFalse(report["unchecked"])
+            self.assertEqual(report["roots"]["app"]["start"], cert["code_revisions"][0]["commit"])
+            self.assertEqual(report["roots"]["app"]["head"], sha)
+            self.assertEqual([(r["sha"], r["areas"]) for r in report["debt"]], [(sha, ["sales"])])
+        self.assertEqual(c.git("rev-parse", "release/one"), release)
+        self.assertEqual(c.git("rev-parse", main), sha)
+        self.assertEqual(c.git("branch", "--show-current"), main)
+
     def test_ddl_second_repository_sha_unrelated_to_code(self):
         db = self.root.parent / "ddl"
         subprocess.run(["git", "init", "-q", "-b", "main", str(db)], check=True)
@@ -266,6 +334,24 @@ class DriftTests(unittest.TestCase):
         self.assertEqual(self.cli()["debt"][0]["sha"], unrelated)
         c.verified("pass")
         self.assertIn(unrelated, c.cli("gate", "certify", ok=False)["error"])
+
+        # Only the configured integration tree is authoritative. HEAD can
+        # be detached and the release can carry a newer, unmerged decision.
+        remote = c.commit("Verified")
+        c.git("update-ref", "refs/remotes/origin/main", remote)
+        self.decide(first, "deferred", "--reason", "local only", "--due", "2030-01-01")
+        self.app["branch"] = "refs/remotes/origin/main"
+        self.configure()
+        detached = c.commit("Local release ahead of origin/main")
+        c.git("switch", "--detach", detached)
+        for _ in range(2):
+            report = self.cli()
+            self.assertFalse(report["unchecked"])
+            self.assertEqual(report["roots"]["app"]["head"], remote)
+            self.assertEqual(report["closed"], result["closed"])
+            self.assertEqual([r["sha"] for r in report["debt"]], [unrelated])
+        self.assertEqual(c.git("rev-parse", "HEAD"), detached)
+        self.assertEqual(c.git("branch", "--show-current"), "")
 
     def test_unrelated_debt_survives_certification_and_archive(self):
         c = self.c

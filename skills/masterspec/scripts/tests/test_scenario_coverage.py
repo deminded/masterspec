@@ -106,6 +106,22 @@ class ScenarioCoverage(unittest.TestCase):
         for owner in ("этот сценарий", "2"):
             self.assertFalse(oe_references(text.replace(owner, "—")))
 
+    def test_fault_requires_direct_result_in_the_named_integration_case(self):
+        ref = "tc-flt-send-notification/FLT-002"
+        case = "tc-int-channel-error"
+        path = CASES + case + ".md"
+        self.assertFalse(self.problems())
+        self.edit(path, " -> " + ref, "")
+        self.data[path] += f"\n## Связи\n-> {ref}\n".encode()
+        failure = f"{ref}: {case} missing direct checking step (O_T6)"
+        self.assertIn(failure, self.problems())
+        # Even a direct result in a different case cannot discharge this row.
+        self.edit(HAPPY, "-> " + FUNCTION + "#AC-02", f"-> {ref} -> {FUNCTION}#AC-02")
+        steps = steps_by_scenario(self.data)[SCENARIO][ref]
+        self.assertTrue(steps)
+        self.assertTrue(all(step.startswith("tc-int-send-notification#") for step in steps))
+        self.assertIn(failure, self.problems())
+
     def test_control_and_fault_outcome_source(self):
         probe = "-> scn-send-notification | feasible | -> tc-int-channel-error"
         self.edit(FAULT, probe, "-> nfr-notification#NFR-OBS-01 | feasible | -> tc-int-channel-error")
@@ -170,6 +186,45 @@ class ScenarioCoverage(unittest.TestCase):
             self.data[other] = (f"---\nnotation: {notation}\n---\n```mermaid\n{line}\n```\n").encode()
             self.assertEqual(affected_scenarios(self.data, self.data, [RULES]), {OLD})
 
+    def test_quoted_notation_keeps_diagram_dependencies_in_both_revisions(self):
+        import release_scope
+
+        for key, notation, diagram in (
+            ("'notation'", "workflow", 'B -->|"[outcome:done] -> rules-send#R-1"| C'),
+            ('"notation"', "sequence", "A->>B: -> rules-send#R-1\nalt [outcome:done] ok\nend"),
+        ):
+            for sidecar in (True, False):
+                with self.subTest(key=key, sidecar=sidecar):
+                    header = f"---\ntype: scenario\nslug: {SCENARIO}\n{key}: {notation}\n"
+                    machine = SCN[:-2] + "mmd"
+                    before = {RULES: b"R-1: keep 7 days"}
+                    if sidecar:
+                        before[SCN] = (header + f"sidecar: {SCENARIO}.mmd\n---\n").encode()
+                        before[machine] = diagram.encode()
+                    else:
+                        before[SCN] = (header + f"---\n```mermaid\n{diagram}\n```\n").encode()
+                    after = before | {RULES: b"R-1: keep 9 days"}
+                    result = release_scope.assessment(SimpleNamespace(branch={}, name="edit"), before, after)
+                    self.assertEqual(result["affected"], [SCENARIO])
+                    self.assertIn(SCENARIO + "#transition-done: no direct integration step result",
+                                  str(result["errors"]))
+                    carrier = machine if sidecar else SCN
+                    moved = after | {carrier: after[carrier].replace(b"rules-send", b"rules-other")}
+                    for old, new in ((before, moved), (moved, before)):
+                        self.assertEqual(affected_scenarios(old, new, [RULES], include_diff=False), {SCENARIO})
+
+    def test_broken_legacy_header_is_debt_unless_referenced_rule_changed(self):
+        tree = {SCN: (f"---\ntype: scenario\nslug: {SCENARIO}\nnotation: [\n---\n"
+                      "```mermaid\nA->>B: -> rules-send#R-1\n```\n").encode()}
+        for rule, expected in ((RULES, {SCENARIO}), (RULES.replace("send", "unrelated"), set())):
+            with self.subTest(rule=rule):
+                changed = tree | {rule: b"R-1: send"}
+                affected = affected_scenarios(tree, changed)
+                self.assertEqual(affected, expected)
+                errors, debt = check_completeness(changed, affected)
+                self.assertIn("invalid YAML", str(errors if expected else debt))
+                self.assertFalse(debt if expected else errors)
+
     def test_branch_decoration_is_shared_with_the_case_address(self):
         self.edit(SCN, "## Ошибки и таймауты",
                   "## Ветвления\n- **В3**. Ожидать подтверждения.\n\n## Ошибки и таймауты")
@@ -219,6 +274,24 @@ class ScenarioCoverage(unittest.TestCase):
                   "-> rules-send#R-3 | feasible | -> tc-int-channel-unknown-outcome")
         self.assertFalse(self.problems())
         self.assertEqual(affected_scenarios(self.data, {**self.data, RULES: b"changed"}), {SCENARIO})
+
+    def test_workflow_classes_cannot_hide_transitions(self):
+        def workflow(edge):
+            text = (f"---\ntype: scenario\nslug: {SCENARIO}\nnotation: workflow\n---\n"
+                    f"```mermaid\nflowchart TD\n{edge}\nclassDef terminal fill:#eee\n```\n")
+            return {SCN: text.encode()}
+
+        for destination in ("C", "C:::terminal", 'C["Готово"]:::terminal'):
+            with self.subTest(destination=destination):
+                errors, _ = check_completeness(workflow("B --> " + destination))
+                self.assertIn("expected one [outcome:ID] per transition", str(errors))
+                tree = workflow('B:::start -->|"[outcome:done] Готово"| ' + destination)
+                parsed = parse_scenario(tree, SCN)
+                self.assertFalse(parsed.errors)
+                self.assertEqual(set(parsed.outcomes), {"transition-done"})
+                self.assertIn(SCENARIO + "#transition-done", str(check_completeness(tree)[0]))
+        self.assertIn("unsupported workflow edge", str(check_completeness(workflow("B --> C --> D"))[0]))
+        self.assertFalse(check_completeness(workflow('B["A --> C"]:::terminal'))[0])
 
     def test_workflow_transition_disappears_or_loses_last_step(self):
         self.edit(SCN, "notation: yaml-graph", "notation: workflow")

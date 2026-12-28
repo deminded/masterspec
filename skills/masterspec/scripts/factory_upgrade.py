@@ -3,6 +3,7 @@ from datetime import date
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import tempfile
 import stat
@@ -10,6 +11,7 @@ from urllib.parse import unquote
 
 from algorithm_basis import check_algorithms, fields, references
 from change_projection import spec_slice, visible_lines
+from evidence_markdown import parser
 from operation_codes import read_codes
 import test_links
 import workflow as work
@@ -185,17 +187,45 @@ def _index_without_map(data):
     return b"".join(result)
 
 
+def _map_link_lines(name, text):
+    if not name.endswith(".md"):
+        return text.splitlines()
+    lines = visible_lines(text)[1]
+    # Mermaid fences are rendered diagrams, so their links remain live.
+    if "mermaid" in text.casefold():
+        for token in parser().parse(text):
+            if token.type == "fence" and token.info.strip().casefold() == "mermaid":
+                for pos, line in enumerate(token.content.splitlines(), token.map[0] + 1):
+                    lines[pos] = line.partition("%%")[0]
+    return lines
+
+
+def _map_target(name, address):
+    if OLD not in address:
+        return False
+    path = re.split(r"[?#]", address, maxsplit=1)[0].rstrip(".,")
+    # Factory paths are rooted at specs. Resolve relative URLs against the
+    # referring artifact in the snapshot without reading the working tree.
+    if path.startswith(("/", "openspec/specs/", OLD + "/")) or path == OLD:
+        target = posixpath.normpath(path.lstrip("/"))
+    else:
+        target = posixpath.normpath(posixpath.join("openspec/specs", posixpath.dirname(name), path))
+    target = target.removeprefix("openspec/specs/")
+    return target == OLD or target.startswith(OLD + "/")
+
+
 def _references(name, data, removed):
     # Slugs must be real map objects, not arbitrary HTTP headers like trace-id.
     slugs = {Path(p).stem for p in removed}
     if not slugs:
         return
-    slug = re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, sorted(slugs))) + r")(?![\w-])")
+    slug = re.compile(r"(?<![\w./-])(?:" + "|".join(map(re.escape, sorted(slugs))) + r")(?:\.md)?(?![\w/-]|\.\w)")
     text = data.decode("utf-8-sig")
-    lines = visible_lines(text)[1] if name.endswith(".md") else text.splitlines()
-    for number, line in enumerate(lines, 1):
+    for number, line in enumerate(_map_link_lines(name, text), 1):
         normalized = unquote(line).replace("\\", "/")
-        if "03-codemap/" in normalized or slug.search(normalized):
+        local = re.sub(r"(?<![\w./-])(?:[a-zA-Z][\w+.-]*:)?//[^\s\x60<>|\"'()\[\]]+", "", normalized)
+        addresses = re.findall(r"[^\s\x60<>|\"'()\[\]{},;=]+", local) if OLD in local else ()
+        if slug.search(local) or any(_map_target(name, address) for address in addresses):
             yield f"{name}:{number}: {line.strip()}"
 
 

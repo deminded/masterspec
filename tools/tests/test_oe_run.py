@@ -141,6 +141,26 @@ class LabelEvidence(unittest.TestCase):
         c.write(c.change / "oe-runs.json", "{}")
         self.assertEqual(c.cli("status")["checks"]["verify"], "stale")
 
+    def test_run_revision_must_match_each_claim_even_when_code_is_unchanged(self):
+        c = self.c
+        measured = c.commit("Working implementation")
+        report, rows = launch(c.root, "a" * 64)
+        self.assertEqual(report["revisions"]["."], measured)
+        c.write(c.change / "review.md", "Reviewed implementation")
+        later = c.commit("Review only")
+        self.assertNotEqual(later, measured)
+
+        def verify(claims):
+            path = save_evidence(c, report, claims)
+            return validate_evidence(c.specs, REQUIRED, c.root, ["."], path)
+
+        # Both revisions can resolve every product line. Only the original
+        # revision is the one the runner actually recorded.
+        self.assertEqual(verify(rows), [])
+        errors = verify([dict(rows[0], revision=later), rows[1]])
+        self.assertTrue(any("fn-label/OE-INPUT" in error and "revision differs" in error for error in errors), errors)
+        self.assertFalse(any("fn-label/OE-EVIDENCE" in error for error in errors), errors)
+
     def test_corruption_and_manual_observation(self):
         c = self.c
         c.commit("Working implementation")

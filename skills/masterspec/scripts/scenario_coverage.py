@@ -11,7 +11,7 @@ from change_projection import declared_review_sidecar
 from evidence_markdown import Document, inline_text
 from norm_coverage import ARROW, END, EVIDENCE, SLUG, Snapshot, actions, rows, step_fields, substantive
 from operation_codes import contract_dependencies, read_codes
-from scenario_notation import ID, parse_scenario, scenario_rows
+from scenario_notation import DIAGRAM_NOTATIONS, ID, notation_of, parse_scenario, scenario_rows
 
 LINK = re.compile(rf"{ARROW}((?:api|rules|alg|scn|tc-(?:acc|int|flt)|fn|nfr|cmp|data)-{SLUG})(?![\w-])")
 OE = re.compile(rf"{ARROW}(fn-{SLUG}/OE-[A-Z]+){END}")
@@ -22,6 +22,24 @@ FAULT_POINT = re.compile(rf"шаг\s+({ID})\s*(?:→|->)?\s*(?:->\s*)?"
 def _machine(path, data):
     name = declared_review_sidecar(data)
     return str(PurePosixPath(path).with_name(name)) if name else None
+
+
+def _reference_text(tree, path, slug, text):
+    try:
+        diagram = slug.startswith("scn-") and notation_of(text) in DIAGRAM_NOTATIONS
+    except ValueError:
+        # Keep possible dependencies when the carrier cannot be identified.
+        # check_completeness classifies a broken legacy header by release scope.
+        return text
+    if not diagram and not LINK.search(text):
+        return ""
+    document = Document(text)
+    body = "\n".join(document.lines)
+    if diagram:
+        # Fenced examples are not dependencies. Extract only the real
+        # messages, tasks and transitions from the notation carrier.
+        body += "\n" + "\n".join(parse_scenario(tree, path, document=document).labels)
+    return body
 
 
 def affected_scenarios(before: Snapshot, after: Snapshot, changed=None, *, include_diff=True) -> set[str]:
@@ -55,16 +73,7 @@ def affected_scenarios(before: Snapshot, after: Snapshot, changed=None, *, inclu
                 target = str(fields(data).get("basis_ref") or "").strip().partition("#")[0]
                 if target.startswith(("rules-", "adr-", "dr-")):
                     users[target].add(slug)
-            text = data.decode("utf-8-sig")
-            diagram = slug.startswith("scn-") and re.search(r"(?m)^notation:.*(workflow|sequence|bpmn)", text)
-            if not diagram and not LINK.search(text):
-                continue
-            document = Document(text)
-            body = "\n".join(document.lines)
-            if diagram:
-                # Fenced examples are not dependencies. Extract only the real
-                # messages, tasks and transitions from the notation carrier.
-                body += "\n" + "\n".join(parse_scenario(tree, path, document=document).labels)
+            body = _reference_text(tree, path, slug, data.decode("utf-8-sig"))
             for ref in LINK.findall(body):
                 users[ref].add(slug)
                 if ref.startswith("scn-") and slug.startswith(("tc-", "api-", "rules-", "alg-")):

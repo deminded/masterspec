@@ -264,6 +264,62 @@ class UpgradeTests(unittest.TestCase):
             self.plan(approve=plan["fingerprint"])
         self.assertEqual(self.plan(approve=self.plan()["fingerprint"])["result"], "applied")
 
+    def test_mermaid_click_blocks_map_removal(self):
+        c = self.c
+        scenario = c.specs / "02-specifications/02-scenarios/scn-delivery.md"
+        target = "../../03-codemap/00-repo-map.md"
+        diagram = ("---\ntype: scenario\nnotation: workflow\nslug: scn-delivery\n---\n# Выдача\n"
+                   '```mermaid\nflowchart TD\n A -->|"[outcome:done] Готово"| B\n'
+                   f' click B "{target}" "Адрес репозитория"\n```\n')
+        c.write(scenario, diagram)
+        c.commit("Legacy diagram")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        self.assertTrue((scenario.parent / target).is_file())
+        plan = self.plan()
+        self.assertIn("scn-delivery.md:10: click B", str(plan["blockers"]))
+        with self.assertRaisesRegex(ValueError, "scn-delivery.md:10"):
+            self.plan(approve=plan["fingerprint"])
+        self.assertTrue(self.map.exists())
+        c.write(scenario, diagram.replace(target, "https://example.org/docs/00-repo-map.html"))
+        c.commit("Redirect diagram outside the factory")
+        repaired = self.plan()
+        self.assertFalse(repaired["blockers"])
+        self.assertIn("scn-delivery.md:10", str(repaired["preparation"]))
+        self.assertEqual(self.plan(approve=repaired["fingerprint"])["result"], "applied")
+
+    def test_directory_url_blocks_map_removal(self):
+        c = self.c
+        api = c.specs / "02-specifications/04-apis/external/api-demo.md"
+        c.write(api, "---\ntype: api\nsidecar_format: OpenAPI-3.1\nsidecar: api-demo.openapi.yaml\n---\n# API\n")
+        machine = api.with_suffix(".openapi.yaml")
+        target = "../../../03-codemap"
+        c.write(machine, "openapi: 3.1.0\npaths: {}\nexternalDocs:\n  url: " + target + "\n")
+        c.commit("API documentation points to the map directory")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        self.assertTrue((machine.parent / target).is_dir())
+        plan = self.plan()
+        self.assertIn("api-demo.openapi.yaml:4: url: " + target, str(plan["blockers"]))
+        with self.assertRaisesRegex(ValueError, "api-demo.openapi.yaml:4"):
+            self.plan(approve=plan["fingerprint"])
+        self.assertTrue(self.map.is_file())
+
+    def test_map_link_targets_distinguish_local_and_external_documents(self):
+        source = "02-specifications/02-scenarios/scn-delivery.md"
+        removed = ["03-codemap/00-repo-map.md"]
+        for url in ("../../03-codemap?view=all", "../../03%2Dcodemap/#info", "../../03-codemap/00-repo-map.md",
+                    "../../03-codemap/.", "../../../specs/03-codemap", "openspec/specs/03-codemap/00-repo-map.md"):
+            with self.subTest(url=url):
+                self.assertTrue(list(upgrade._references(source, f"[Docs]({url})".encode(), removed)))
+        text = ("[Docs](https://example.org/docs/00-repo-map.html)\n"
+                "https://example.org/03-codemap/00-repo-map.md\n"
+                "[Other](../../03-codemap-archive/)\n"
+                "[Another](../elsewhere/03-codemap/00-repo-map.md)\n"
+                "```md\n-> 00-repo-map\n```\n"
+                '```mermaid\n%% click B "../../03-codemap"\n```\n')
+        self.assertFalse(list(upgrade._references(source, text.encode(), removed)))
+
     def test_trace_test_column_cannot_disappear_without_a_marker(self):
         c = self.c
         trace = self.map.parent / "trace-demo.md"
@@ -327,6 +383,10 @@ class UpgradeTests(unittest.TestCase):
         c.write(file, "spec-drift:\n  - {owner: fn-send, docs: 5, code: 30, status: open}\n")
         c.commit("unresolved")
         self.assertIn("fn-send", c.cli("gate", "certify", ok=False)["error"])
+        c.write(file, "spec-drift:\n  - {owner: fn-send, docs: 5, code: 30, status: resolved, resolution: TODO}\n")
+        c.commit("Placeholder instead of the owner's decision")
+        refusal = c.cli("gate", "certify", ok=False)["error"]
+        self.assertIn("spec-drift[1]: fn-send", refusal)
         c.write(file, "spec-drift:\n  - {owner: fn-other, status: open}\n")
         c.commit("unrelated")
         self.assertIn("fn-other", str(c.cli("gate", "certify")["reconciliation_debt"]))
@@ -334,6 +394,9 @@ class UpgradeTests(unittest.TestCase):
         c.write(file, "spec-drift:\n  - {owner: fn-send, status: open}\n")
         c.commit("reopened")
         self.assertIn("fn-send", c.cli("record", "certify", ok=False)["error"])
+        c.write(file, "spec-drift:\n  - {owner: fn-send, status: closed, resolution: '  tBd  '}\n")
+        c.commit("Placeholder after the gate")
+        self.assertIn("spec-drift[1]: fn-send", c.cli("record", "certify", ok=False)["error"])
         c.write(file, "spec-drift:\n  - {owner: fn-send, status: resolved, resolution: owner approved 30}\n")
         c.commit("resolve")
         self.assertEqual(c.certified()["next"], "release-complete")
@@ -341,7 +404,10 @@ class UpgradeTests(unittest.TestCase):
             upgrade.stamp(c.root)
         self.assertNotIn("meta_model_version", self.passport.read_text())
         for row in ("owner: fn-send, status: open", "owner: [fn-send], status: open",
-                    "owner: fn-send, status: resolved, resolution: true"):
+                    "owner: fn-send, status: resolved, resolution: true",
+                    "owner: fn-send, status: resolved, resolution: '—'",
+                    "owner: fn-send, status: resolved, resolution: '**Todo**'",
+                    "owner: fn-send, status: closed, resolution: N/A"):
             with self.subTest(row=row):
                 c.write(file, "spec-drift:\n  - {" + row + "}\n")
                 c.commit("Reopen discrepancy")

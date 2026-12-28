@@ -386,16 +386,25 @@ def published(root, project):
         return {}
     if kernel().release.branch_name(root) == data["branch"] and project == resolve(root, "HEAD"):
         return packages(root)
-    # Do not switch the user's branch, move refs or run checkout hooks. A local
-    # temporary clone borrows objects and materializes just the planning files
-    # needed by the existing release validators, excluding the retired layer.
+    # Borrow the source object store as a local alternate, as in a shared
+    # clone, without invoking a transport or relying on the source's HEAD.
+    # This also resolves the common store of a linked worktree.
     source = kernel().repo_root(root)
     prefix = root.relative_to(source)
     with tempfile.TemporaryDirectory(prefix="mspx-drift-") as tmp:
         target = Path(tmp) / "snapshot"
-        git(source, "clone", "--no-checkout", "--shared", "--single-branch", "--branch", data["branch"],
-            "--", str(source), str(target))
-        require(resolve(target, "HEAD") == project, "Integration branch moved during drift. Retry the scan")
+        objects = kernel().git_output(source, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+        objects = objects.rstrip(b"\r\n")
+        require(b"\n" not in objects and b"\r" not in objects, "Invalid Git object directory")
+        fmt = git(source, "rev-parse", "--show-object-format").strip()
+        git(source, "init", "--quiet", "--template=", "--object-format=" + fmt, str(target))
+        (target / ".git/objects/info/alternates").write_bytes(objects + b"\n")
+        # Validators expect the release's symbolic branch. Point it at the
+        # pinned integration commit only in this temporary repository. The source
+        # release ref may be ahead, behind or already deleted after shipping.
+        ref = "refs/heads/" + data["branch"]
+        git(target, "update-ref", ref, project)
+        git(target, "symbolic-ref", "HEAD", ref)
         git(target, "read-tree", project)
         paths = [":(top,literal)" + (prefix / "openspec" / p).as_posix()
                  for p in (".mspx-release.json", "changes", "specs")]
@@ -516,6 +525,7 @@ def scan(root, cfg, members=None):
             if row:
                 group = "closed" if not row["open"] else "unassigned" if "?" in row["areas"] else "debt"
                 report[group].append(row)
+    require(project_revision(root, cfg) == project, "Integration branch moved during drift. Retry the scan")
     path = cache_file(root)
     path.parent.mkdir(exist_ok=True)
     kernel().write_json(path, report)
