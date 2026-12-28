@@ -452,8 +452,11 @@ def dmn_path(snapshot: Snapshot, path: str) -> str | None:
 def dmn_rules(snapshot: Snapshot, path: str) -> dict[str, str] | None:
     """A DMN table owns its rule IDs, even when its last rule has gone."""
     machine = dmn_path(snapshot, path)
-    if not machine:
-        return None
+    return _dmn_model(snapshot, machine, PurePosixPath(path).stem)[0] if machine else None
+
+
+def _dmn_model(snapshot: Snapshot, machine: str, slug: str) -> tuple[dict[str, str], dict[str, bytes]]:
+    """Separate row bodies from their shared context, retaining rule order."""
     if machine not in snapshot:
         raise ValueError(f"{machine}: missing DMN sidecar")
     try:
@@ -464,18 +467,34 @@ def dmn_rules(snapshot: Snapshot, path: str) -> dict[str, str] | None:
     if local != "definitions":
         raise ValueError(f"{machine}: expected DMN definitions")
     prefix = namespace + "}" if namespace else ""
-    slug = PurePosixPath(path).stem
-    result = {}
+    # ElementTree already discards comments. Ignore indentation between
+    # elements as well, but preserve leaf text (including FEEL literals).
+    for node in root.iter():
+        if len(node) and not (node.text or "").strip():
+            node.text = None
+        if not (node.tail or "").strip():
+            node.tail = None
+    result, context = {}, {}
     seen = set()
     for table in root.iter(prefix + "decisionTable"):
+        keys = []
         for rule in table.findall(prefix + "rule"):
             name = rule.get("id")
             if not name or name in seen:
                 raise ValueError(f"{machine}: missing or duplicate DMN rule ID {name!r}")
             seen.add(name)
             if re.fullmatch(r"rule-[0-9]+", name):
-                result[f"{slug}#{name}"] = f"DMN {name} " + ElementTree.tostring(rule, encoding="unicode")
-    return result
+                key = f"{slug}#{name}"
+                keys.append(key)
+                result[key] = f"DMN {name} " + ElementTree.tostring(rule, encoding="unicode")
+                rule.clear()
+                rule.set("id", name)
+        if keys:
+            # Several independent decisions can share one DMN document.
+            context.update(dict.fromkeys(keys, ElementTree.tostring(table)))
+            table.clear()
+    context[slug] = ElementTree.tostring(root)
+    return result, context
 
 
 def _dmn_changes(baseline: Snapshot, after: Snapshot) -> tuple[set[str], dict[str, str]]:
@@ -494,13 +513,13 @@ def _dmn_changes(baseline: Snapshot, after: Snapshot) -> tuple[set[str], dict[st
         companion_changed = owner != norm_content(data, from_draft=draft)[0]
         if not companion_changed and baseline.get(previous) == after.get(machine):
             continue
-        old = dmn_rules(baseline, path) if previous else clauses(slug, baseline.get(path, b""))
-        new = dmn_rules(after, path) if machine else clauses(slug, data)
+        old, old_context = (_dmn_model(baseline, previous, slug) if previous else
+                            (clauses(slug, baseline.get(path, b"")), {}))
+        new, new_context = _dmn_model(after, machine, slug) if machine else (clauses(slug, data), {})
         keys = old.keys() | new.keys()
-        changed = {key for key in keys if old.get(key) != new.get(key)}
-        # A change in the companion, table inputs, hit policy or rule order
-        # can affect the decision even when individual rows are byte-identical.
-        if companion_changed or not changed:
+        changed = {key for key in keys if old.get(key) != new.get(key)
+                   or old_context.get(key) != new_context.get(key)}
+        if companion_changed or old_context.get(slug) != new_context.get(slug):
             changed = keys or {slug}
         for key in sorted(changed):
             if key == slug:

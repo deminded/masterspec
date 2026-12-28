@@ -665,6 +665,34 @@ class LegacyCoverageTests(unittest.TestCase):
 
 
 class PlanCoverageTests(unittest.TestCase):
+    def test_dmn_context_and_rule_edits_are_independent(self):
+        machine = ALG.removesuffix(".md") + ".dmn"
+        md = b"---\ntype: algorithm\nsidecar: alg-request-validation.dmn\nsidecar_format: dmn-1.x\n---\n"
+        rows = ['<rule id="rule-%d"><outputEntry><text>%d</text></outputEntry></rule>' % (i, i)
+                for i in (1, 2)]
+        xml = ('<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/">'
+               '<decision><decisionTable hitPolicy="UNIQUE">'
+               '<input><inputExpression><text>amount</text></inputExpression></input>\n'
+               '<output/>' + "".join(rows) + '</decisionTable></decision></definitions>')
+
+        def changes(after):
+            return clause_changes({ALG: md, machine: xml.encode()}, {ALG: md, machine: after.encode()})
+
+        first = {"alg-request-validation#rule-1": "modified"}
+        both = first | {"alg-request-validation#rule-2": "modified"}
+        edit = xml.replace(">1<", ">3<")
+        self.assertEqual(changes(edit), first)
+        self.assertEqual(changes(edit.replace("amount", "balance")), both)
+        self.assertEqual(changes(edit.replace("UNIQUE", "FIRST")), both)
+        self.assertEqual(changes(xml.replace("".join(rows), "".join(reversed(rows)))), both)
+        extra = ('<decision><decisionTable><output/><rule id="rule-3"/></decisionTable></decision>')
+        multiple = xml.replace("</definitions>", extra + "</definitions>")
+        self.assertEqual(clause_changes({ALG: md, machine: multiple.encode()},
+                                        {ALG: md, machine: multiple.replace("amount", "balance").encode()}), both)
+        self.assertEqual(changes(xml.replace("<output/>", "<!-- note -->\n  <output/>")
+                                 .replace(">1<", "><!-- note -->1<")), {})
+
+
     def changes(self, before, after, slug="nfr-orders"):
         path = f"01-requirements/{slug}.md"
         return clause_changes({path: before.encode()}, {path: after.encode()})
