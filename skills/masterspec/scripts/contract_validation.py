@@ -9,9 +9,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import posixpath
 import re
-from pathlib import Path
-from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, unquote, urldefrag, urljoin, urlsplit
 from urllib.request import url2pathname
 
 import yaml
@@ -63,7 +64,7 @@ def _children(node: dict, role: str):
                 child = "schema"
             elif key == "schema" and "schemaFormat" in node:
                 child = "schema"
-        elif role in {"api", "components", "message"}:
+        elif role in {"api", "components", "message", "channel"}:
             if not isinstance(key, str) or key.startswith("x-"):
                 pass
             elif key in {"example", "default", "const", "enum", "value"}:
@@ -78,6 +79,10 @@ def _children(node: dict, role: str):
                 child = "schema"
             elif key == "message" or (role == "message" and key in {"oneOf", "traits"}):
                 child = "message"
+            elif key == "channel":
+                child = "channel"
+            elif key == "messages" and isinstance(value, list):
+                child = "message"  # AsyncAPI 3 operation selects a list of message references.
             elif key in {"messages", "messageTraits"}:
                 child = "message-map"
             elif key in API_MAPS and isinstance(value, dict):
@@ -137,7 +142,7 @@ def _bundle():
 
 
 class _References:
-    def __init__(self, sidecar: Path, document: dict):
+    def __init__(self, sidecar: PurePosixPath | Path, document: dict, *, validate=False):
         self.documents = {}
         self.resources = {}
         self.anchors = {}
@@ -146,9 +151,11 @@ class _References:
         self.origins = {}
         self.uses = {}
         self.errors = []
-        self.add_document(sidecar.resolve(), document)
+        self.reference_targets = []
+        self.keep_references = validate and str(document.get("asyncapi", "")).startswith("3.")
+        self.add_document(sidecar, document)
 
-    def add_document(self, path: Path, document: object):
+    def add_document(self, path: PurePosixPath | Path, document: object):
         uri = path.as_uri()
         self.documents[uri] = document
         self.resources[uri] = (path, document)
@@ -176,20 +183,25 @@ class _References:
         index(document, "api", uri)
         index(document, "schema", uri)
 
+    def _read_local(self, uri_path):
+        path = Path(url2pathname(uri_path)).resolve()
+        return path, path.read_text(encoding="utf-8")
+
     def resolve(self, ref, scope):
         uri, fragment = urldefrag(_join(scope, ref))
         if uri not in self.resources:
             parsed = urlsplit(uri)
             if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
                 raise ValueError(f"reference {ref!r} is unavailable offline (remote retrieval disabled)")
-            path = Path(url2pathname(parsed.path)).resolve()
             try:
-                document = yaml.safe_load(path.read_text(encoding="utf-8"))
+                path, content = self._read_local(parsed.path)
+                document = yaml.safe_load(content)
             except (OSError, UnicodeError, yaml.YAMLError) as exc:
                 raise ValueError(f"unresolved reference {ref!r}: {exc.__class__.__name__}") from exc
             if error := _json_shape(document):
                 raise ValueError(f"invalid referenced document {path}{pointer(error[0])}: {error[1]}")
             self.add_document(path, document)
+            uri = path.as_uri()
         path, target = self.resources[uri]
         parts = self.locations.get(id(target), ())
         fragment = unquote(fragment)
@@ -238,7 +250,7 @@ class _References:
                 if identity in chain:
                     if role != "schema":
                         raise ValueError(f"unresolved cyclic reference {ref!r} has no concrete API object")
-                    return copy.deepcopy(node)  # Recursive JSON Schema is valid.
+                    break  # Keep a recursive schema reference and process its siblings once.
                 expanded = self.expand(target, target_path, role, target_parts, target_scope, chain + (identity,))
                 if role == "schema":
                     siblings = {
@@ -253,6 +265,20 @@ class _References:
                         self.origins[id(expanded)] = (path, parts)
                 if isinstance(expanded, (dict, list)):
                     self.uses[id(expanded)] = (path, parts + (keyword,))
+                if self.keep_references:
+                    # These AsyncAPI 3 slots require Reference Objects even when their
+                    # targets are valid. Check each expanded target against its own schema.
+                    kind = None
+                    if role == "channel":
+                        kind = "channel"
+                    elif len(parts) >= 2 and isinstance(parts[-1], int):
+                        if role == "message" and parts[-2] == "messages":
+                            kind = "messageObject"
+                        elif role == "api" and parts[-2] == "servers":
+                            kind = "server"
+                    if kind:
+                        self.reference_targets.append((kind, expanded))
+                        return node
                 return expanded
             except ValueError as exc:
                 self.errors.append(diagnostic(path, parts + (keyword,), str(exc)))
@@ -262,6 +288,90 @@ class _References:
         }
         self.origins[id(expanded)] = (path, parts)
         return expanded
+
+
+class SnapshotContract(_References):
+    """Resolve the same references in a projected release, never in the working tree."""
+
+    ROOT = PurePosixPath("/specs")
+
+    def __init__(self, document: dict, path: str, snapshot: dict[str, bytes] | None):
+        self.source = self.ROOT / path
+        self.snapshot = snapshot or {}
+        self.dependencies = set()
+        super().__init__(self.source, document)
+        self.document = self.expand(document, self.source, scope=self.source.as_uri())
+        if not isinstance(self.document, dict):
+            raise ValueError("resolved API contract must be a mapping")
+
+    def _read_local(self, uri_path):
+        path = PurePosixPath(unquote(uri_path))
+        if not path.is_relative_to(self.ROOT) or ".." in path.parts:
+            raise ValueError(f"reference escapes the specification snapshot: {uri_path}")
+        key = path.relative_to(self.ROOT).as_posix()
+        self.dependencies.add(key)
+        if key not in self.snapshot:
+            raise ValueError(f"unresolved reference: {key} missing from specification snapshot")
+        return path, self.snapshot[key].decode("utf-8-sig")
+
+    def location(self, node, *suffix):
+        """Address the declared property, even if its value is a shared schema."""
+        file, parts = self.origins[id(node)]
+        fragment = pointer(parts + suffix)
+        if file == self.source:
+            return fragment[1:]
+        return quote(posixpath.relpath(file, self.source.parent)) + fragment
+
+    def operations(self):
+        """Only published operation nodes count, never examples or unused components."""
+        doc = self.document
+        if "openapi" in doc:
+            sections = ("paths", "webhooks")
+            verbs = {"get", "put", "post", "delete", "options", "head", "patch", "trace", "query"}
+        elif str(doc.get("asyncapi", "")).startswith("2."):
+            sections = ("channels",)
+            verbs = {"publish", "subscribe"}
+        elif str(doc.get("asyncapi", "")).startswith("3."):
+            items = doc.get("operations")
+            if isinstance(items, dict):
+                for name, operation in items.items():
+                    if isinstance(operation, dict):
+                        yield name, operation
+            return
+        else:
+            return
+        for section in sections:
+            items = doc.get(section)
+            if not isinstance(items, dict):
+                continue
+            for name, item in items.items():
+                if not isinstance(item, dict) or (section == "paths" and name.startswith("x-")):
+                    continue
+                for verb, operation in item.items():
+                    if verb in verbs and isinstance(operation, dict):
+                        yield operation.get("operationId"), operation
+
+    def fields(self, operation):
+        """Visit active schema properties in the operation's own message set."""
+        pending = [(operation, "api")]
+        while pending:
+            node, role = pending.pop()
+            if isinstance(node, list):
+                pending.extend((value, role) for value in node)
+                continue
+            if not isinstance(node, dict):
+                continue
+            if role == "schema" and isinstance(node.get("properties"), dict):
+                properties = node["properties"]
+                for name, field in properties.items():
+                    yield self.location(properties, name), field
+            for key, child, child_role in _children(node, role):
+                if child_role == "data" or (role == "schema" and key in {"$defs", "definitions"}):
+                    continue
+                if role == "api" and key == "channel" and "messages" in node:
+                    # In AsyncAPI 3 the channel supplies defaults only when the selection is absent.
+                    continue
+                pending.append((child, child_role))
 
 
 def _schema_errors(validator, document, sidecar, origins=None, uses=None):
@@ -331,11 +441,15 @@ def validate_contract(sidecar: Path, document: object, fmt: str) -> list[str]:
         return [diagnostic(sidecar, (), f"contract validator unavailable: {exc}; install scripts/requirements.txt and restore bundled schemas")]
     try:
         errors = _schema_errors(validator, document, sidecar)
-        references = _References(sidecar, document)
+        references = _References(sidecar.resolve(), document, validate=True)
         expanded = references.expand(document, sidecar)
         errors.extend(references.errors)
         if expanded != document:
             errors.extend(_schema_errors(validator, expanded, sidecar, references.origins, references.uses))
+        for kind, target in references.reference_targets:
+            target_schema = {"$ref": f"http://asyncapi.com/definitions/{version}/{kind}.json"}
+            errors.extend(_schema_errors(validator.evolve(schema=target_schema), target, sidecar,
+                                         references.origins, references.uses))
         return list(dict.fromkeys(errors))
     except Exception as exc:
         # Missing resolver resources and unsupported evaluation must fail closed.

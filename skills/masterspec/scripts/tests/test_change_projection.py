@@ -84,8 +84,8 @@ class ReviewProjectionTests(unittest.TestCase):
     def test_check_layout_selects_layers_before_opening_files(self):
         cmd = [sys.executable, str(SCRIPTS / "check-layout.py"), str(self.factory), "--check"]
         full = subprocess.run(cmd, capture_output=True)
-        self.assertEqual(full.returncode, 1)
-        self.assertIn(b"trace-wrong.md", full.stdout)
+        self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+        self.assertNotIn(b"trace-wrong.md", full.stdout)
         self.misplaced.write_bytes(bytes([255]))  # A scoped check must not even decode this file.
         checked = subprocess.run(cmd + ["--scope", "spec-only"], capture_output=True)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)

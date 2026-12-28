@@ -17,12 +17,16 @@ SCHEMA = "masterspec-v4"
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 # Exact shipped masterspec-v4 revisions, with LF line endings.
 PREVIOUS_SCHEMAS = {
+    "1a8fcb632b8bc0a510649da4b0d7e90113a281362e5740e0fe7f39ca25d2df37",  # MasterSpec 4.3
     "56e4f820168d75f267256fb0dc296c15bc90388b15d31bf96c53485e8a4ae449",  # before feature-branch RED
     "d47feebf3d5c767f0bf6da41fd322f757da51d3df29b9ab7f7ee01870df40ac8",  # before test-plan
     "a0daa7e7cc6d191c62e9008506624146d5517bc25932e743cb87e4615bc2fc8f",  # before summary
     "c9ab31c72ec1648fc0407068f4c57ad137c932ac22ccf132b39f9b2f21b790cd",  # standalone summary preview
 }
-PREVIEW_CONFIG = "43477a82520e4257b07695fdffc681d1095fe3cd137370a01e98c8b767bfad84"
+PREVIOUS_CONFIGS = {
+    "ecd884847cd5586c91f75c519c004430b3376e2cd20d40bc6eeedec5355165ac",  # MasterSpec 4.3
+    "43477a82520e4257b07695fdffc681d1095fe3cd137370a01e98c8b767bfad84",  # standalone summary preview
+}
 
 
 def checked(root: Path, path: Path) -> Path:
@@ -150,8 +154,8 @@ def install(project: Path, adopt_schema: bool = False, dry_run: bool = False) ->
     content, needs_consent = config_edit(previous) if previous is not None else (
         (ASSETS / "config.yaml").read_bytes(), False)
     schema_change = previous != content
-    # Only the unmodified preview context points to the retired standalone command.
-    if previous and hashlib.sha256(previous.replace(b"\r\n", b"\n")).hexdigest() == PREVIEW_CONFIG:
+    # Refresh the model instructions only when the project retained our exact default.
+    if previous and hashlib.sha256(previous.replace(b"\r\n", b"\n")).hexdigest() in PREVIOUS_CONFIGS:
         newline = b"\r\n" if b"\r\n" in previous else b"\n"
         content = (ASSETS / "config.yaml").read_bytes().replace(b"\r\n", b"\n").replace(b"\n", newline)
     config_change = previous != content

@@ -1,4 +1,4 @@
-"""The shipped v4 initializer, local schema and native OpenSpec integration."""
+"""The v5 initializer, compatible masterspec-v4 schema and native OpenSpec integration."""
 from __future__ import annotations
 
 import json
@@ -87,7 +87,7 @@ class InitProjectTests(ProjectCase):
         (change / ".openspec.yaml").write_bytes(b"schema: masterspec-v4\n")
         (change / "change.md").write_bytes(b"Reviewed proposal")
         fixtures = Path(__file__).with_name("fixtures")
-        for version, missing in (("test-plan", ("test-plan",)), ("summary", ()), ("red-tests", ())):
+        for version, missing in (("test-plan", ("test-plan",)), ("summary", ()), ("red-tests", ()), ("5", ())):
             with self.subTest(before=version):
                 previous_schema = fixtures / f"masterspec-v4-before-{version}.yaml"
                 previous = previous_schema.read_text(encoding="utf-8").replace("\n", "\r\n").encode()
@@ -111,6 +111,22 @@ class InitProjectTests(ProjectCase):
                 self.assertFalse((change / "test-plan.md").exists())
                 self.assertFalse((change / "summary.md").exists())
                 self.assertEqual(self.init()["status"], "unchanged")
+
+    def test_exact_v43_context_upgrades_preserving_crlf_and_custom_context(self):
+        self.init()
+        config = self.home / "config.yaml"
+        fixture = Path(__file__).with_name("fixtures") / "masterspec-v4-default-config.yaml"
+        previous = fixture.read_text(encoding="utf-8").replace("\n", "\r\n").encode()
+        current = config.read_text(encoding="utf-8").replace("\n", "\r\n").encode()
+        config.write_bytes(previous + b"  # user context\r\n")
+        self.assertEqual(self.init()["status"], "unchanged")
+        self.assertEqual(config.read_bytes(), previous + b"  # user context\r\n")
+        config.write_bytes(previous)
+        self.assertTrue(self.init("--dry-run")["config_diff"])
+        self.assertEqual(config.read_bytes(), previous)
+        self.assertEqual(self.init()["status"], "installed")
+        self.assertEqual(config.read_bytes(), current)
+        self.assertEqual(self.init()["status"], "unchanged")
 
     def test_existing_schema_without_default_and_repair_of_missing_template(self):
         self.home.mkdir()
@@ -260,7 +276,8 @@ class OpenspecLayoutAcceptance(ProjectCase):
         instructions = native("instructions", "design")
         self.assertEqual(instructions["outputPath"], "design.md")
         self.assertIn("/mspx-continue", instructions["template"])
-        self.assertIn("Метамодель MasterSpec 3.0", instructions["context"])
+        self.assertIn("Метамодель MasterSpec 4.0", instructions["context"])
+        self.assertIn("drift", instructions["context"])
         self.assertIn("summary.md", instructions["context"])
         for step in states:
             with self.subTest(step=step):

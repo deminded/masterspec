@@ -1,6 +1,7 @@
 ---
 name: migrate
 description: >
+  Проверить и применить переход на 5.0 через drop-codemap и alg-review.
   Получить план перехода тест-кейсов фабрики на профиль 4.2, выгрузить блоки для дельты
   или применить просмотренный план до открытия релиза.
   Переразложить отдельный артефакт фабрики на текущую schema-first / нотационную форму:
@@ -13,7 +14,7 @@ when_to_use: >
   перевести артефакт на schema-first форму, догенерировать машинный сайдкар к готовой спеке
   (api/data без sidecar), определить notation сценария или form алгоритма, переразложить legacy
   md-first артефакт (api-, data-, scn-, alg-) на текущую форму, migrate scn/alg
-argument-hint: "cases [--case <slug>]... [--decisions <путь.yaml>] [--apply <fingerprint> | --format change] | sidecar <путь-от-openspec/specs> [--apply <fingerprint>] | artifact=<путь к .md> | factory=<путь к папке фабрики> [dry-run]"
+argument-hint: "drop-codemap | alg-review [--decisions <путь.json>] [--apply <fingerprint>] | cases [--case <slug>]... [--decisions <путь.yaml>] [--apply <fingerprint> | --format change] | sidecar <путь-от-openspec/specs> [--apply <fingerprint>] | artifact=<путь к .md> | factory=<путь к папке фабрики> [dry-run]"
 allowed-tools:
   - Read
   - Write
@@ -22,6 +23,8 @@ allowed-tools:
 ---
 
 # mspx:migrate — переразложение формы артефакта
+
+При `drop-codemap` или `alg-review` выполни `python "<kernel>/scripts/release_flow.py" --root "<project>" <режим>` с указанными аргументами. Сначала покажи план, пробелы, решения владельца и отпечаток. При применении код создаёт локальный коммит спецификаций в новой ветке. Следуй [порядку перехода](../masterspec/references/upgrade-5.md). Остальные режимы при этом не запускай.
 
 При `cases` используй [порядок миграции тест-кейсов](../masterspec/references/test-management.md#миграция-фабрики).
 Вызови `python "<kernel>/scripts/release_flow.py" --root "<project>" migrate-cases`
@@ -122,8 +125,9 @@ allowed-tools:
   список открыт): sync HTTP/REST → `openapi-3.1`; event-driven (очереди/вебхуки/поллинг) →
   `asyncapi-2.x`; иной транспорт (gRPC→protobuf, SOAP→WSDL, GraphQL→SDL, …) — свой стандарт.
   **Транспорт без готового стандарта (напр. MTProto RPC) — НЕ синтезировать OpenAPI с фиктивными
-  путями/методами:** оставить только компаньон + `# MIGRATE-TODO: машинная проекция — стандарт под
-  транспорт не определён` (правило sidecar-formats «нотацию не выдумывай»).
+  путями/методами:** оставить только компаньон с пометкой
+  `# MIGRATE-TODO: машинная проекция — стандарт под транспорт не определён`
+  (правило sidecar-formats «нотацию не выдумывай»).
 - добавить `produced_by: migrate`.
 - потребляемый внешний контракт (в исходнике есть recover-поле `provenance`) — блок `provenance:`
   целиком в MIGRATE-TODO (§1); migrate его не реконструирует.
@@ -159,16 +163,8 @@ schemas). Логические типы → JSON Schema типы (`§3`). Где
 
 ## Алгоритм — alg
 
-- Определить `form` ТОЛЬКО по содержимому (`references/migration-rules.md §10`): «Правила» уже
-  markdown-таблица «условия → результат» → `form: decision-table` (детерминированная конвертация в
-  DMN-таблицу; Hit policy проставляется ТОЛЬКО если очевидна из исходника, иначе
-  `**Hit policy:** <!-- MIGRATE-TODO -->`); иначе → `form: procedural` (проза as-is, безопасный дефолт).
-- Кандидат в decision-table (классификатор прозой, но не таблицей) → `form: procedural` + TODO, НЕ
-  конвертировать самостоятельно (синтез формы = домысел).
-- `status: actual` → `draft`; добавить `form`, `produced_by: migrate`.
-- `procedural`: «если X» без «иначе» → `<!-- MIGRATE-TODO: ветка "иначе" не описана -->`, не дописывать.
+Для существующего алгоритма сначала пройди `alg-review`. Оставь правило в тексте или таблице решений по его форме. При исполнении таблицы движком единственным источником правил служит DMN. В Markdown укажи его адрес, основание и назначение. Преобразование в DMN для прочих таблиц не требуется.
 
----
 
 ## Migration report
 

@@ -169,33 +169,26 @@ def locate_factory_root(root_arg: Path) -> Path:
 
 
 def iter_artifact_files(factory_root: Path, scope: str = "all"):
+    def walk(folder: Path):
+        if folder.resolve() != folder.absolute() or folder.is_symlink():
+            raise ValueError(f"redirected specification directory: {folder}")
+        for entry in sorted(folder.iterdir()):
+            if entry.name.casefold() in EXCLUDED_DIR_NAMES | {"03-codemap", ".git"}:
+                continue
+            if entry.resolve() != entry.absolute() or entry.is_symlink():
+                raise ValueError(f"redirected specification entry: {entry}")
+            if entry.is_dir():
+                yield from walk(entry)
+            elif entry.suffix == ".md" and not (folder == factory_root and entry.name.startswith("00-")):
+                yield entry
+
     if scope == "spec-only":
-        # Choose the roots before discovery. Filtering the results of a full walk
-        # would still enter codemap and unrelated service directories.
-        def walk(folder: Path):
-            if folder.resolve() != folder.absolute() or folder.is_symlink():
-                raise ValueError(f"redirected specification directory: {folder}")
-            for entry in sorted(folder.iterdir()):
-                if entry.name.casefold() in EXCLUDED_DIR_NAMES or entry.name.casefold() in {"03-codemap", ".git"}:
-                    continue
-                if entry.resolve() != entry.absolute() or entry.is_symlink():
-                    raise ValueError(f"redirected specification entry: {entry}")
-                if entry.is_dir():
-                    yield from walk(entry)
-                elif entry.suffix == ".md":
-                    yield entry
         for layer in ("01-requirements", "02-specifications", "04-decisions"):
             folder = factory_root / layer
             if folder.exists():
                 yield from walk(folder)
-        return
-    for path in sorted(factory_root.rglob("*.md")):
-        rel_parts = path.relative_to(factory_root).parts
-        if any(part in EXCLUDED_DIR_NAMES for part in rel_parts[:-1]):
-            continue
-        if len(rel_parts) == 1 and path.name.startswith("00-"):
-            continue
-        yield path
+    else:
+        yield from walk(factory_root)
 
 
 # ---------------------------------------------------------------------------

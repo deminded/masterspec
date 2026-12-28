@@ -99,24 +99,6 @@ updated: YYYY-MM-DD
 
 ---
 
-## 5. Слой кодовой базы (LLD)
-
-<!-- Генерируется агентом. Не ведётся вручную. -->
-
-### 5.1. Карта репозиториев
- ? `03-codemap/00-repo-map.md` # Обзор репозиториев и стека
-
-### 5.2. Component Maps
- ? `03-codemap/01-component-maps/cmap-<slug>.md` # <компонент> -> код
-
-### 5.3. Scenario Traces
- ? `03-codemap/02-scenario-traces/trace-<slug>.md` # <сценарий> -> цепочка вызовов
-
-### 5.4. Data Maps
- ? `03-codemap/03-data-maps/dmap-<domain>.md` # <домен> -> таблицы/ORM
-
----
-
 ## 6. Решения (ADR)
  ? `04-decisions/adr-NNN-<slug>.md` # <название решения>
 

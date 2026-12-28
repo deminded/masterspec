@@ -194,7 +194,7 @@ tool: <имя из § 3.1>
 
 > **Находки с `declared: true` (docs) НЕ схлопываются с находками из кода.** Это разные факты: заявленное против фактического. Их сводит сверка в `recover source=both` (отдельный шаг с ключами сопоставления), а не дедупликация — иначе расхождение «в доке написан retry, в коде его нет» тихо исчезнет как «дубль».
 
-Три роли (`data-scope`, `components-scope`, `codemap-scope`) обязаны искать одни и те же файлы схем (`*.proto`, `*.avsc`, OpenAPI, SQL DDL) и одни и те же файлы кода при определении границ компонентов. Это **ожидаемое** частичное пересечение — дубли снимает лид при агрегации.
+Две роли (`data-scope` и `components-scope`) обязаны искать одни и те же файлы схем (`*.proto`, `*.avsc`, OpenAPI, SQL DDL) и одни и те же файлы кода при определении границ компонентов. Это **ожидаемое** частичное пересечение — дубли снимает лид при агрегации.
 
 Правила дедупликации:
 
@@ -214,10 +214,6 @@ tool: <имя из § 3.1>
 | `apis[]` (кандидаты в `api-`) | `method` + `path` (REST), `service` + `method` (gRPC) |
 | `data_schemas[]` (кандидаты в `data-`) | `file` + `name` |
 | `openapi_specs[]` / `proto_files[]` / `avsc_files[]` | `path` |
-| `migrations[]` | `file` + `version` |
-| `component_maps[]` (для `cmap-`) | `component_slug` |
-| `scenario_traces[]` (для `trace-`) | `scenario_slug` |
-| `data_maps[]` (для `dmap-`) | `entity_slug` |
 | `repo_entries[]` | `repo` + `root_path` |
 
 Если две записи с одним ключом отличаются по содержимому — оставь **более полную**, а расхождение **не выкидывай**: добавь в `gaps[]` как `"divergence in <collection>/<key>: role A says X, role B says Y"`.
@@ -241,7 +237,6 @@ openspec/specs/
 │   ├── components-scope.yaml
 │   ├── scenarios-scope.yaml
 │   ├── data-scope.yaml
-│   ├── codemap-scope.yaml
 │   └── _aggregate.yaml          # итоговая склейка после дедупа
 ├── .research-notes.md            # markdown-сводка для интервью (human-readable)
 └── 00-masterspec-index.md           # индекс фабрики (если уже есть)
@@ -332,7 +327,7 @@ Tool: Write
 - **Roles run**: [requirements-scope, components-scope, scenarios-scope, ...]
 
 ## Аггрегат
-<краткая статистика: 8 fn-кандидатов, 4 cmp-кандидата, 3 scn, 12 file:line codemap-привязок, ...>
+<сводка кандидатов по функциям, компонентам, сценариям и пробелам>
 
 ## Gaps (вопросы для Этапа 2 интервью)
 - [ ] <gap 1>

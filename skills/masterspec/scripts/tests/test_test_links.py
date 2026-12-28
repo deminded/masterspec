@@ -58,6 +58,17 @@ class TestLinks(unittest.TestCase):
         bases = self.bases if bases is None else bases
         return "\n".join(test_links.check(self.project, list(bases), bases, **options))
 
+    def test_typescript_template_and_python_source_encoding(self):
+        (self.repo / "sample.test.ts").write_text(
+            "const sample = `\n" + LINK + "`;\n/*\n" + LINK + "*/\n" + LINK + "it('real', () => {});\n")
+        (self.repo / "test_size.py").write_bytes(
+            ("# coding: cp1251\n# mspx:tc tc-int-validation#invalid-size\n"
+             "def test_size():\n    assert 'лимит'\n").encode("cp1251"))
+        base = self.commit(self.repo)
+        markers = {}
+        self.assertEqual(self.check({"..": base}, tests_by_step=markers), "")
+        self.assertEqual(set(markers["tc-int-validation#invalid-size"]), {"../sample.test.ts:7", "../test_size.py:2"})
+
     def test_only_changed_tests_and_subtests_including_later_commits(self):
         self.source.write_text(LEGACY + TEST)
         self.assertIn("commit test changes", self.check())
@@ -152,6 +163,40 @@ class TestLinks(unittest.TestCase):
         warnings = []
         self.assertEqual(self.check({"..": fork}, warnings=warnings), "")
         self.assertIn("tests not checked", warnings[0])
+
+    def test_inventory_preserves_unchanged_sources_and_warns_about_older_broken_links(self):
+        self.source.write_text(LEGACY + LINK + TEST)
+        python = ('"""\n# mspx:tc tc-int-validation#example\n"""\n'
+                  '# mspx:tc tc-int-validation#invalid-size\ndef test_size(): pass\n')
+        (self.repo / "test_size.py").write_text(python)
+        (self.repo / "size_test.ts").write_text("// valid test\n" + LINK)
+        (self.repo / "older.kt").write_text(LINK.replace("invalid-size", "old"))
+        (self.project / "openspec/probe.py").write_text(python)
+        base = self.commit(self.repo)
+        (self.repo / "unrelated.txt").write_text("no tests changed")
+        self.commit(self.repo)
+        tests, warnings = {}, []
+        self.assertEqual(self.check({"..": base}, tests_by_step=tests, warnings=warnings), "")
+        self.assertEqual(tests, {"tc-int-validation#invalid-size": [
+            "../page size_test.go::TestPage", "../size_test.ts:2", "../test_size.py:4"]})
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("tc-int-validation#old", warnings[0])
+
+    def test_full_inventory_reads_implicit_gitlink_at_its_pin_and_selected_root_at_its_head(self):
+        service = self.repo / "service"
+        service.mkdir()
+        self.git(service, "init", "-q")
+        source = service / "page_test.go"
+        source.write_text(LINK + TEST)
+        self.commit(service)
+        self.commit(self.repo)
+        source.write_text(LINK.replace("invalid-size", "changed") + TEST)
+        self.commit(service)
+        location = ["../service/page_test.go::TestPage"]
+        self.assertEqual(test_links.inventory(self.project, [".."]),
+                         {"tc-int-validation#invalid-size": location})
+        self.assertEqual(test_links.inventory(self.project, ["..", "../service"]),
+                         {"tc-int-validation#changed": location})
 
 
 if __name__ == "__main__":

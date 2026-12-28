@@ -76,8 +76,12 @@ def expect(condition, message):
 def run(project, *args, expected=0, stdin=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8",
                DO_NOT_TRACK="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    result = subprocess.run(list(args), cwd=project, env=env, capture_output=True, input=stdin,
-                            encoding="utf-8", timeout=90)
+    # workflow reads the raw PR body from stdin. Text-mode pipes silently expand
+    # LF to CRLF on Windows and break the byte-for-byte author text assertion.
+    payload = stdin.encode("utf-8") if stdin is not None else None
+    result = subprocess.run(list(args), cwd=project, env=env, capture_output=True, input=payload, timeout=90)
+    result.stdout = result.stdout.decode("utf-8").replace("\r\n", "\n")
+    result.stderr = result.stderr.decode("utf-8").replace("\r\n", "\n")
     if result.returncode != expected:
         raise RuntimeError(f"{args}: expected exit {expected}, got {result.returncode}\n"
                            f"{result.stdout}\n{result.stderr}")
@@ -763,8 +767,7 @@ route_input: "{route_input}"
     expected.append(("certify", "pass"))
     expect([(e["step"], e["verdict"]) for e in trail if e["source"] == "record"] == expected, str(trail))
     expect(action("status", next_step="release-complete")["trail"] == trail, "Trail changed after reload")
-    replace(project / "openspec/specs" / passport, "slug: as-billing",
-            f'slug: as-billing\nmeta_model_version: "3.0"\nupdated: {now().date().isoformat()}')
+    expect(release("stamp")["meta_model_version"] == "4.0", "Missing release-wide stamp")
     action("status", next_step="release-complete")
     previous_sha = commit(project, "Certify the completed release including verification and code")
     action("gate", "archive", blocked=True)
@@ -846,7 +849,7 @@ def check_installed_examples(installed, temp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("zip", type=Path, help="packaged MasterSpec 4 extension")
+    parser.add_argument("zip", type=Path, help="packaged MasterSpec 5 extension")
     args = parser.parse_args()
     openspec = shutil.which("openspec")
     if not openspec:

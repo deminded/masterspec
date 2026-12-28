@@ -6,6 +6,7 @@ import re
 from pathlib import PurePosixPath
 from typing import NamedTuple
 import unicodedata
+from xml.etree import ElementTree
 
 from case_yaml import mapping, operations
 from change_projection import SCOPE, body_start, declared_review_sidecar, h2_title, header_text
@@ -22,7 +23,7 @@ FAULT = rf"tc-flt-{SLUG}/FLT-[A-Z0-9]+(?:-[A-Z0-9]+)*"
 # All Unicode space separators, but never a newline or a structural break.
 ARROW = r"(?:->|→)[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]*`?"
 CLAUSE = (rf"(?:fn-{SLUG}#(?:AC-{IDENTIFIER}|A[0-9]+)|nfr-{SLUG}#NFR-{IDENTIFIER}|"
-          rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#branch-[0-9]+)")
+          rf"rules-{SLUG}#R-{IDENTIFIER}|alg-{SLUG}#rule-[0-9]+|scn-{SLUG}#(?:branch-[0-9]+|transition-[A-Za-z0-9][A-Za-z0-9_-]*))")
 DECORATION = " \r\n\t*_.,;:!?|#()[]{}—–-…«»„“”‘’\"'~"
 STEP = re.compile(rf"(tc-(?:acc|int)-{SLUG})#({STEP_ID})")
 ANCHOR = re.compile(r"<!--[ \t]*step:([a-z][a-z0-9-]*)[ \t]*-->")
@@ -31,7 +32,7 @@ ANCHOR = re.compile(r"<!--[ \t]*step:([a-z][a-z0-9-]*)[ \t]*-->")
 DELIMITER = r"\s*(?:[:|—]|–(?!\d)|[.-](?=\s|$))\s*"
 # Only sentence punctuation may follow an address before a token boundary.
 END = r"(?=[\x60*.,;:!?)…»\]}]*(?:\s|$|\|))"
-FAULT_SOURCE = re.compile(rf"{ARROW}((?:scn|alg|api)-{SLUG}(?:[#/][a-zA-Z0-9][a-zA-Z0-9_.-]*?)?){END}")
+FAULT_SOURCE = re.compile(rf"{ARROW}((?:scn|alg|api|nfr|rules)-{SLUG}(?:[#/][a-zA-Z0-9][a-zA-Z0-9_.-]*?)?){END}")
 EVIDENCE = re.compile(rf"{ARROW}({CLAUSE}|{FAULT}){END}")
 REFERENCE = re.compile(rf"{ARROW}([^\s|]+)")
 BDD = re.compile(r"^[-+*]\s+(?:Дано|Когда|Тогда|Если|И|Given|When|Then|And)\b\s*:?\s*", re.I)
@@ -145,6 +146,15 @@ def _clause_item(line: str, kind: str, number: int, *, strict=True) -> str:
     return item
 
 
+BRANCH = re.compile(rf"^(?:[ВB](\d+)\b(?:{DELIMITER})?|(\d+)[.)](?:\s+|$))")
+
+
+def scenario_step(line: str, number: int) -> str:
+    """Use exactly the same decorated label and boundary as a branch definition."""
+    match = BRANCH.match(_clause_item(line, "scn", number))
+    return (match[1] or match[2]) if match else ""
+
+
 def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] | None = None,
                  *, strict=True) -> dict[str, list[str]]:
     """Keep each occurrence, including an empty definition next to a valid one."""
@@ -189,7 +199,7 @@ def _definitions(slug: str, data: bytes, malformed: dict[str, list[list[str]]] |
             if match := re.match(r"^(\d+)[.)](?:\s+|$)", item):
                 clause = "rule-" + match[1]
         elif kind == "scn" and section == "ветвления":
-            if match := re.match(rf"^(?:[ВB](\d+)\b(?:{DELIMITER})?|(\d+)[.)](?:\s+|$))", item):
+            if match := BRANCH.match(item):
                 clause = "branch-" + (match[1] or match[2])
         elif active:
             id_pattern = LABELS[kind]
@@ -275,6 +285,9 @@ def _citation(tail: str) -> bool:
 
 
 def definition_error(key: str, statement: str) -> str | None:
+    if key.startswith("scn-") and "#transition-" in key:
+        # This statement may be an XML element. The ID is resolved by the notation parser.
+        return None if statement else f"incomplete transition: {key}"
     # A placeholder on the first line cannot be rescued by a later note.
     kind = "acceptance criterion" if key.startswith("fn-") else "clause"
     message = f"incomplete {kind}: {key}"
@@ -425,13 +438,98 @@ def _norm_sections(slug: str, data: bytes):
     return sections, ids
 
 
+def dmn_path(snapshot: Snapshot, path: str) -> str | None:
+    data = snapshot.get(path, b"")
+    name = declared_review_sidecar(data)
+    if not name:
+        return None
+    if name.lower().endswith(".dmn") or str(mapping(header_text(data.decode("utf-8-sig"))).get(
+            "sidecar_format", "")).casefold().startswith("dmn"):
+        return str(PurePosixPath(path).with_name(name))
+    return None
+
+
+def dmn_rules(snapshot: Snapshot, path: str) -> dict[str, str] | None:
+    """A DMN table owns its rule IDs, even when its last rule has gone."""
+    machine = dmn_path(snapshot, path)
+    if not machine:
+        return None
+    if machine not in snapshot:
+        raise ValueError(f"{machine}: missing DMN sidecar")
+    try:
+        root = ElementTree.fromstring(snapshot[machine])
+    except (ElementTree.ParseError, LookupError) as exc:
+        raise ValueError(f"{machine}: invalid DMN XML: {exc}") from exc
+    namespace, _, local = root.tag.rpartition("}")
+    if local != "definitions":
+        raise ValueError(f"{machine}: expected DMN definitions")
+    prefix = namespace + "}" if namespace else ""
+    slug = PurePosixPath(path).stem
+    result = {}
+    seen = set()
+    for table in root.iter(prefix + "decisionTable"):
+        for rule in table.findall(prefix + "rule"):
+            name = rule.get("id")
+            if not name or name in seen:
+                raise ValueError(f"{machine}: missing or duplicate DMN rule ID {name!r}")
+            seen.add(name)
+            if re.fullmatch(r"rule-[0-9]+", name):
+                result[f"{slug}#{name}"] = f"DMN {name} " + ElementTree.tostring(rule, encoding="unicode")
+    return result
+
+
+def _dmn_changes(baseline: Snapshot, after: Snapshot) -> tuple[set[str], dict[str, str]]:
+    """Compare machine-owned norms, including migrations to and from Markdown."""
+    managed, changes = set(), {}
+    for path, data in after.items():
+        slug = PurePosixPath(path).stem
+        if not path.endswith(".md") or not slug.startswith("alg-"):
+            continue
+        machine = dmn_path(after, path)
+        previous = dmn_path(baseline, path)
+        if not (machine or previous):
+            continue
+        managed.add(path)
+        owner, draft = norm_content(baseline.get(path, b""))
+        companion_changed = owner != norm_content(data, from_draft=draft)[0]
+        if not companion_changed and baseline.get(previous) == after.get(machine):
+            continue
+        old = dmn_rules(baseline, path) if previous else clauses(slug, baseline.get(path, b""))
+        new = dmn_rules(after, path) if machine else clauses(slug, data)
+        keys = old.keys() | new.keys()
+        changed = {key for key in keys if old.get(key) != new.get(key)}
+        # A change in the companion, table inputs, hit policy or rule order
+        # can affect the decision even when individual rows are byte-identical.
+        if companion_changed or not changed:
+            changed = keys or {slug}
+        for key in sorted(changed):
+            if key == slug:
+                changes[key] = "modified" if path in baseline else "added"
+            else:
+                changes[key] = "removed" if key not in new else "modified" if key in old else "added"
+    return managed, changes
+
+
+def transition_clauses(snapshot: Snapshot, path: str) -> dict[str, str]:
+    from scenario_notation import parse_scenario
+
+    slug = PurePosixPath(path).stem
+    if path not in snapshot or not re.search(rb"(?m)^notation:.*(workflow|sequence|bpmn|pull-rules)", snapshot[path]):
+        return {}
+    scenario = parse_scenario(snapshot, path)
+    return {f"{slug}#{key}": text for key, text in scenario.outcomes.items()}
+
+
 def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None = None,
                    *, legacy=False) -> dict[str, str]:
     """4.2 covers both revisions of each changed section. Whole-file deletions belong to §2.3."""
+    managed, changes = _dmn_changes(baseline, after)
     if legacy:
-        return _legacy_changes(baseline, after, errors)
-    changes = {}
+        markdown = {p: d for p, d in after.items() if p not in managed} if managed else after
+        return _legacy_changes(baseline, markdown, errors) | changes
     for path, data in after.items():
+        if path in managed:
+            continue
         slug = PurePosixPath(path).stem
         if not path.endswith(".md") or not slug.startswith(NORM_PREFIXES) or baseline.get(path) == data:
             continue
@@ -460,6 +558,20 @@ def clause_changes(baseline: Snapshot, after: Snapshot, errors: list[str] | None
                 changes[key] = "modified" if path in baseline else "added"
             else:
                 changes[key] = "removed" if key not in current else "modified" if key in prior else "added"
+    # Diagram content can change without a byte changing in its companion.
+    for path, data in after.items():
+        owner = PurePosixPath(path)
+        if not path.endswith(".md") or not owner.stem.startswith("scn-"):
+            continue
+        if data == baseline.get(path):
+            name = declared_review_sidecar(data)
+            if not name or baseline.get(str(owner.with_name(name))) == after.get(str(owner.with_name(name))):
+                continue
+        old = transition_clauses(baseline, path)
+        new = transition_clauses(after, path)
+        for key in old.keys() | new.keys():
+            if old.get(key) != new.get(key):
+                changes[key] = "removed" if key not in new else "modified" if key in old else "added"
     return changes
 
 
@@ -742,7 +854,7 @@ def fault_sources(after: Snapshot, ref: str, tc: str, *, plan=False) -> list[str
         raise ValueError(f"{ref}: missing observable fault outcome")
     sources = FAULT_SOURCE.findall(basis)
     if not sources or list(bad_references(basis)):
-        raise ValueError(f"{ref}: expected a fault outcome source in scn, alg or api")
+        raise ValueError(f"{ref}: expected a fault outcome source in scn, alg, api, nfr or rules")
     return sources
 
 
@@ -800,11 +912,16 @@ class SourceIndex:
         if slug not in self._clauses:
             path = self.source(slug)
             with source_location(path):
-                if self.plan:
+                rules = dmn_rules(self.data, path) if slug.startswith("alg-") else None
+                if rules is not None:
+                    self._clauses[slug] = rules
+                elif self.plan:
                     keys = _norm_sections(slug, self.data[path])[1]
                     self._clauses[slug] = dict.fromkeys(keys, "")
                 else:
                     self._clauses[slug] = clauses(slug, self.data[path], reject_duplicates=True)
+                if slug.startswith("scn-"):
+                    self._clauses[slug].update(transition_clauses(self.data, path))
         return self._clauses[slug]
 
     def active_source(self, ref: str, factory: str | None = None, *, kind: str = "source") -> dict:
@@ -836,14 +953,14 @@ class SourceIndex:
                 if key not in self.data:
                     raise ValueError(f"{slug}: cannot resolve operation without API contract")
                 document = mapping(self.data[key].decode("utf-8-sig"), contract=True)
-                ids = list(operations(document))
+                ids = list(operations(document, path=key, snapshot=self.data))
                 if len(ids) != len(set(ids)):
                     raise ValueError(f"{slug}: ambiguous operationId")
                 self._operations[slug] = set(ids)
             if point not in self._operations[slug]:
                 raise ValueError(f"unresolved API operation: {target}")
         elif (slug.startswith(("nfr-", "rules-")) or (slug.startswith("alg-") and point.startswith("rule-"))
-              or (slug.startswith("scn-") and point.startswith("branch-"))
+              or (slug.startswith("scn-") and point.startswith(("branch-", "transition-")))
               or (slug.startswith("fn-") and re.match(r"AC-|A\d", point))):
             try:
                 self.check_clause(slug + "#" + point)

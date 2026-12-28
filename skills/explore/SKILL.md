@@ -4,7 +4,7 @@ description: >
   Structured research под мета-модель masterspec — кодовой базы (source=code) ИЛИ сырья
   в 00-source-data (source=docs: Confluence-выгрузки, готовые API-контракты, тест-кейсы,
   YAML структуры модулей, скетчи). Запускает параллельных read-only субагентов по ролям
-  (requirements-scope, components-scope, scenarios-scope, data-scope, codemap-scope для кода;
+  (requirements-scope, components-scope, scenarios-scope, data-scope для кода;
   docs-inventory → те же роли + опциональная testcases-scope для сырья),
   агрегирует YAML и сохраняет в
   `openspec/specs/.research/` или `openspec/changes/<name>/.research/`. Используй напрямую когда нужно
@@ -38,7 +38,7 @@ allowed-tools:
 Conversational-режим **не поддерживается** — для размытого обсуждения используй обычный чат без скилла.
 
 **Граница вызывающей операции:** mspx:propose может использовать только `source=docs` для
-требований/контрактов. При caller=mspx:propose `source=code`, codemap-scope и кодовые research
+требований/контрактов. При caller=mspx:propose `source=code` и кодовые research
 не запускаются, даже если документы ссылаются на исходники. Нужен фактический контракт
 из кода — вернуть дозапрос для отдельного `recover`; не переключать источник автоматически.
 
@@ -61,9 +61,9 @@ Conversational-режим **не поддерживается** — для ра�
 
 - `references/invocation-contract.md` — канонический контракт вызова субагентов: обнаружение tool-а и `subagent_type`, параллельный запуск, fallback, адаптация путей под стек, валидация YAML, дедупликация, персистентность.
 - `references/research-orchestration.md` — классификация размера, оси декомпозиции, группировка, агрегация, fallback, таблица «слой → коллекции».
-- `references/research-roles.md` — промпт-шаблоны ролей с YAML-контрактами: 5 для кода (requirements-scope, components-scope, scenarios-scope, data-scope, codemap-scope) + адаптация под factory-change; для сырья — `docs-inventory` (фаза A), docs-вариант scope-ролей и опциональная `testcases-scope` (фаза B).
+- `references/research-roles.md` — промпт-шаблоны ролей с YAML-контрактами: 4 для кода (requirements-scope, components-scope, scenarios-scope, data-scope) + адаптация под factory-change; для сырья — `docs-inventory` (фаза A), docs-вариант scope-ролей и опциональная `testcases-scope` (фаза B).
 - `references/code-analysis-priority.md` — приоритет инструментов: Serena → LSP → embeddings → MCP → Grep/Glob.
-- `references/masterspec-awareness.md` — осведомлённость о `openspec/specs/`, активных changes, переиспользовании существующего codemap.
+- `references/masterspec-awareness.md` — осведомлённость о `openspec/specs/`, активных changes, границах разведки.
 
 ---
 
@@ -98,7 +98,7 @@ Conversational-режим **не поддерживается** — для ра�
 2. **Классифицируй размер.** По `research-orchestration.md § 2` (Малый <50 / Средний 50–500 / Крупный >500 файлов).
 
 3. **Выбери роли и группировку.**
-   - `target=factory-spec` → `requirements-scope`, `components-scope`, `scenarios-scope`, `data-scope`, `codemap-scope` (5 ролей).
+   - `target=factory-spec` → `requirements-scope`, `components-scope`, `scenarios-scope`, `data-scope` (4 роли).
    - `target=factory-change` → те же имена ролей, но с сужением до `anchor_paths` + адаптация формата вывода (§ «Роли для target=factory-change» в `research-roles.md`). По умолчанию 2 группы.
 
    Группировка по размеру — `research-orchestration.md § 3.1`/`§ 3.2`.
@@ -203,3 +203,5 @@ Conversational-режим **не поддерживается** — для ра�
 - Веди ТРАЕКТОРИЮ сбора: что и зачем собрано, по какому пути — не только итог. Это аудит-след контекста под правку.
 - `.research/` и `.research-notes.md` сохраняются локально между сессиями. Доказательства, на которые опирается пакет, включай в его отчёты.
 - Передавай генератору (`gen`) ИЗОЛИРОВАННЫЙ фокус-набор под его артефакт, а не всю фабрику. Если генератору не хватило — `explore` добирает ТОЛЬКО то, что из КОДА; срез документа/артефакта (в lean) добирает `planner`, не explore (единый маршрут — `../masterspec/references/patterns/context-isolation.md §Дозапрос`). Не более 2 раундов, потом эскалация человеку (открытый вопрос).
+
+Кодовая разведка в изменении начинается только при `impl-plan`. Иди от `code_roots`, сценария и `cap`. Оставляй конкретные пути в `design.md` либо рабочих материалах `recover`. Кандидат в `alg-` нужен только для бизнес-решения с наблюдаемым эффектом или внешнего предписания. Укажи `basis` и источник `basis_ref`. Вопросы о неизвестном основании запиши в `gaps`.

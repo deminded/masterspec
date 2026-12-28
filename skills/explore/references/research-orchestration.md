@@ -1,6 +1,6 @@
 # Оркестрация исследования (masterspec)
 
-Инструкция для лид-агента: как провести structured research кодовой базы под фабрику (картирование новой или зоны изменения), чтобы собрать достаточно данных для заполнения артефактов трёх слоёв (требования / спецификации / кодовая база).
+Лид организует разведку кода при восстановлении фабрики или планировании реализации. По результатам уточняют требования и спецификации. Адреса кода остаются в рабочих материалах.
 
 Правила написаны так, чтобы их могла применять слабая модель (окно 200к): числа заданы явно, промпты — в [research-roles.md](research-roles.md) как готовые шаблоны, рекурсия субагентов запрещена.
 
@@ -33,7 +33,7 @@ find . -type f \( -name "*.java" -o -name "*.kt" -o -name "*.py" -o -name "*.go"
 |---------|----------|-------------------|
 | **Малый** | <50 файлов кода ИЛИ 1 модуль/пакет | **2** параллельных субагента |
 | **Средний** | 50–500 файлов ИЛИ 2–10 модулей | **2–3** параллельных субагента |
-| **Крупный** | >500 файлов ИЛИ multi-module / multi-repo | **3–5** параллельных субагентов |
+| **Крупный** | >500 файлов ИЛИ multi-module / multi-repo | **3–4** параллельных субагента |
 
 > **Субагенты обязательны всегда, когда tool запуска субагента доступен.** Лид не должен читать исходный код в своё окно — ломается дедупликация и рассинхронизируется YAML-контракт. Вариант «0 агентов» допустим только как fallback (§ 8).
 
@@ -78,15 +78,14 @@ find <docs_roots> -type f \( -name "*.md" -o -name "*.html" -o -name "*.txt" \) 
 | `components-scope` | Спецификации | `cmp-*` (с разделами `cap-*`) |
 | `scenarios-scope` | Спецификации | `scn-*`, `alg-*` |
 | `data-scope` | Спецификации | `data-*`, `api-*` (internal/external) |
-| `codemap-scope` | Кодовая база | `repo-map`, `cmap-*`, `trace-*`, `dmap-*` |
 
 **Группировка по размеру проекта**:
 
 | Размер | Группы (каждая = один субагент) |
 |--------|---------------------------------|
-| Малый (2 агента) | [requirements-scope + components-scope], [scenarios-scope + data-scope + codemap-scope] |
-| Средний (3 агента) | [requirements-scope + components-scope], [scenarios-scope + data-scope], [codemap-scope] |
-| Крупный (5 агентов) | [requirements-scope], [components-scope], [scenarios-scope], [data-scope], [codemap-scope] |
+| Малый (2 агента) | [requirements-scope + components-scope], [scenarios-scope + data-scope] |
+| Средний (3 агента) | [requirements-scope], [components-scope], [scenarios-scope + data-scope] |
+| Крупный (4 агента) | [requirements-scope], [components-scope], [scenarios-scope], [data-scope] |
 
 ### 3.2. `target=factory-change` — ось «по зоне изменения»
 
@@ -98,7 +97,6 @@ find <docs_roots> -type f \( -name "*.md" -o -name "*.html" -o -name "*.txt" \) 
 | `components-scope` | Затронутые `cmp-*`/`cap-*` — ответственности, границы модулей в zone |
 | `scenarios-scope` | Затронутые `scn-*`/`alg-*` — текущие цепочки вызовов |
 | `data-scope` | Затронутые `data-*`/`api-*` — схемы/API в zone |
-| `codemap-scope` | Только если change затрагивает кодовый слой фабрики — обновление существующих `cmap-*`/`trace-*`/`dmap-*` |
 
 **Группировка по размеру**:
 
@@ -106,7 +104,7 @@ find <docs_roots> -type f \( -name "*.md" -o -name "*.html" -o -name "*.txt" \) 
 |--------|--------|
 | Малый (2 агента) | [requirements-scope + components-scope], [scenarios-scope + data-scope] |
 | Средний (3 агента) | [requirements-scope], [components-scope + scenarios-scope], [data-scope] |
-| Крупный (4 агента) | [requirements-scope], [components-scope], [scenarios-scope], [data-scope (+ codemap-scope при необходимости)] |
+| Крупный (4 агента) | [requirements-scope], [components-scope], [scenarios-scope], [data-scope] |
 
 В mspx:propose исследование кода не выполняется независимо от размера change. Граф влияния
 строится по требованиям/спецификациям; неизвестное фактическое поведение требует отдельного
@@ -122,7 +120,7 @@ recover и проверки контракта. Самостоятельный e
 
 Фаза A не параллелится: опись должна быть цельной, иначе дубли и границы батчей не сойдутся.
 
-**Фаза B — извлечение по слоям.** Роли `requirements-scope`, `components-scope`, `scenarios-scope`, `data-scope` (docs-вариант — см. research-roles.md) получают границами не пути кода, а списки материалов из `batches[]`. `codemap-scope` не применяется — кода нет.
+**Фаза B — извлечение по слоям.** Роли `requirements-scope`, `components-scope`, `scenarios-scope`, `data-scope` (docs-вариант — см. research-roles.md) получают границами не пути кода, а списки материалов из `batches[]`.
 
 | Размер массива | Группы (каждая = один субагент) |
 |--------|---------------------------------|
@@ -173,7 +171,6 @@ recover и проверки контракта. Самостоятельный e
    - `components[]`, `capabilities[]` — из `components-scope`
    - `scenarios[]`, `algorithms[]` — из `scenarios-scope`
    - `apis[]`, `data_schemas[]`, `openapi_specs[]`, `proto_files[]` — из `data-scope`
-   - `repo_entries[]`, `component_maps[]`, `scenario_traces[]`, `data_maps[]` — из `codemap-scope`
    - **только `source=docs`**: `machine_artifacts[]` — из `data-scope` (готовые контракты: path, machine_format, target_artifact, operations); `test_cases[]` — из `testcases-scope` (с `traces_to`); каждая находка docs-ветки несёт `declared: true` и `source: <path>#<якорь>`
 2. **Сними дубли** по ключам из [invocation-contract.md § 7](invocation-contract.md). Ключи docs-коллекций: `machine_artifacts` — по `path`; `test_cases` — по (`name`, `source`). Находку с `declared: true` НЕ схлопывать с находкой из кода: это разные факты (заявленное ≠ фактическое), их сводит сверка в `recover source=both`, а не дедуп.
 3. **Сводные gaps** — объединить все `gaps[]`. Это вопросы к Этапу 2 интервью в вызывающем скилле.
@@ -199,10 +196,6 @@ recover и проверки контракта. Самостоятельный e
 | Спецификации | `alg-*` | `algorithms[]` (steps, branches, decision_rules) |
 | Спецификации | `api-*` | `apis[]` (layer=internal/external, method, path, request, response, errors, sla) |
 | Спецификации | `data-*` | `data_schemas[]` (logical entities, fields, constraints) |
-| Кодовая база | `repo-map` | `repo_entries[]` (root_path, stack, modules) |
-| Кодовая база | `cmap-*` | `component_maps[]` (component_slug → file:line/symbol) |
-| Кодовая база | `trace-*` | `scenario_traces[]` (scenario_slug → call chain) |
-| Кодовая база | `dmap-*` | `data_maps[]` (entity_slug → tables/collections) |
 
 **target=factory-change:**
 

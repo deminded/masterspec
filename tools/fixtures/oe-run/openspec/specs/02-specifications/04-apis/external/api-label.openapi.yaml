@@ -1,0 +1,24 @@
+openapi: 3.0.3
+info:
+  title: Предпросмотр этикетки
+  version: 1.0.0
+paths:
+  /preview:
+    get:
+      operationId: preview
+      parameters:
+        - in: query
+          name: text
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Этикетка для просмотра
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [text, length]
+                properties:
+                  text: {type: string}
+                  length: {type: integer, minimum: 0}

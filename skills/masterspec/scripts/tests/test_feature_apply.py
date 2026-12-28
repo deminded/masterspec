@@ -59,6 +59,18 @@ class FeatureApplyTests(unittest.TestCase):
         c.write(c.change / "tasks.md", "## 1. Plan\n- [x] Delivery TP:D1\n")
         self.assertEqual(c.cli("status")["next"], "green-tests")
         self.assertEqual(c.cli("green-tests")["next"], "wait-merge")
+        original = Path.open
+
+        def no_product_reads(path, *args, **kwargs):
+            if path == source:
+                self.fail("propose read implementation code")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "open", no_product_reads):
+            for state in (c.cli("new", "--route", "implementation"), c.cli("status", "--preparation")):
+                self.assertEqual(state["next"], "continue")
+                self.assertIn("drift", state)
+                self.assertNotIn("green_tests", state["checks"])
         self.assertIn("body", self.summary.run_summary("--pr-body"))
         for gate in ("sync", "verify", "certify"):
             c.cli("gate", gate, ok=False)
