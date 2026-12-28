@@ -10,6 +10,8 @@ artifacts actually live on disk. `--check` reports misplaced artifacts;
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -156,14 +158,27 @@ def frontmatter_of(text: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def locate_factory_root(root_arg: Path) -> Path:
+def _review_snapshot(root: Path) -> bool:
+    """The first package has no published index to copy into either review tree."""
+    if root.name not in ("baseline", "after") or not root.is_dir():
+        return False
+    manifest = root.parent / "projection.json"
+    if not manifest.is_file() or manifest.resolve() != Path(os.path.abspath(manifest)):
+        return False
+    report = json.loads(manifest.read_text(encoding="utf-8"))
+    return (isinstance(report, dict) and report.get("result") == "review-projection"
+            and report.get("scope") == "spec-only" and report.get("production_apply") is False
+            and report.get(root.name) == str(root.resolve()) and not root.is_symlink())
+
+
+def locate_factory_root(root_arg: Path, *, review: bool = False) -> Path:
     """Check a project or an explicitly supplied specs snapshot (including import projections)."""
     try:
         specs_root, _, _ = resolve_roots(root_arg)
         return specs_root
     except ValueError:
-        if (root_arg / "00-masterspec-index.md").is_file():
-            return root_arg
+        if (root_arg / "00-masterspec-index.md").is_file() or (review and _review_snapshot(root_arg)):
+            return Path(os.path.abspath(root_arg))
         raise SystemExit(f"BLOCKER: no MasterSpec index under {root_arg}/openspec/specs")
 
 
@@ -414,7 +429,7 @@ def run_resolve(search_root: Path) -> int:
 def run(root: Path, fix: bool, apply: bool, routing_path: Path | None = None, scope: str = "all") -> int:
     routing_text = (routing_path or default_routing_path()).read_text(encoding="utf-8")
     aliases = load_routing_map(routing_text)
-    factory_root = locate_factory_root(root)
+    factory_root = locate_factory_root(root, review=scope == "spec-only" and not fix)
     if fix:
         return run_fix(factory_root, aliases, apply=apply)
     return run_check(factory_root, aliases, scope)

@@ -34,7 +34,7 @@ REPORT = {"test-plan": "test-plan.md", "review": "verify-report.md", "verify": "
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
-from change_projection import SCOPE as scope, checked_review_plan, declared_review_sidecar
+from change_projection import SCOPE as scope, checked_review_plan, declared_review_sidecar, review_files_match
 from norm_coverage import NORM_PREFIXES, norm_content, step_dependencies
 from route_run import inspect_route
 import change_summary
@@ -548,6 +548,7 @@ class Workflow:
     def inputs(self, *, strict=True):
         change = child(self.change, "change.md")
         canonical = optional(change)
+        self.draft_hashes = {"change.md": digest(canonical)}
         self.has_change = bool(canonical.strip())
         self.change_text = canonical.decode("utf-8-sig")
         header = re.split(rb"(?m)^##\s", canonical, maxsplit=1)[0]
@@ -572,6 +573,8 @@ class Workflow:
                   for p in files(child(self.change, "new"))]
         evidence = [(p, digest(v)) for p in ("import-map.json", "source-inventory.json", "import-review.md")
                     if (v := optional(child(self.change, p)))]
+        self.draft_hashes.update(staged)
+        self.draft_hashes.update((p, h) for p, h in evidence if p != "import-review.md")
         self.delta = key(self.route, digest(canonical), digest(proposal), staged, evidence)
         self.master_files, self.passports = {}, {}
         for folder in ("00-masterspec-index.md", "00-glossary.md", "01-requirements", "02-specifications", "04-decisions"):
@@ -1806,8 +1809,10 @@ class Workflow:
         from norm_coverage import check_coverage, coverage_keys
         ensure("sync" not in self.state and "sync_ticket" not in self.state,
                "Check change coverage before synchronization")
-        _, _, before, after = checked_review_plan(self.change, self.specs, expected_change=self.change_text,
-                                                  full_snapshot=True)
+        draft, _, before, after = checked_review_plan(self.change, self.specs, expected_change=self.change_text,
+                                                      full_snapshot=True)
+        ensure({name: digest(data) for name, data in draft.items()} == self.draft_hashes and
+               review_files_match(self.master_files, before, after), "Inputs changed during review; begin again")
         completeness = release_scope.assessment(self, before, after)
         errors = self.route_run["errors"].copy() + completeness["errors"]
         warnings = completeness["debt"].copy()

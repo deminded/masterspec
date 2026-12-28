@@ -57,6 +57,125 @@ class ReviewProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             project.review_projection(self.change, "test-review")
 
+    def test_scope_and_projection_share_the_captured_bytes(self):
+        target = self.factory / FN
+        staged = self.change / "new/tc-acc-quote-breakdown.md"
+        draft = self.change / "change.md"
+        paths = {path: path.read_bytes() for path in (draft, target, staged)}
+        check = project.SCOPE.check
+        project_plan = project.project_plan
+
+        def replace_while_reading(function):
+            def wrapped(*args, **kwargs):
+                try:
+                    for path in paths:
+                        path.write_bytes(b"not the review input")
+                    return function(*args, **kwargs)
+                finally:
+                    for path, data in paths.items():
+                        path.write_bytes(data)
+            return wrapped
+
+        with patch.object(project.SCOPE, "check", side_effect=replace_while_reading(check)), \
+                patch.object(project, "project_plan", side_effect=replace_while_reading(project_plan)):
+            _, _, before, after = project.checked_review_plan(self.change, self.factory)
+        self.assertEqual(before[FN], paths[target])
+        self.assertEqual(after["01-requirements/08-test-cases/" + staged.name], paths[staged])
+
+    def test_incomplete_native_import_cannot_enter_either_projection(self):
+        for name in ("source-inventory.json", "import-map.json"):
+            with self.subTest(name=name):
+                path = self.change / name
+                path.write_bytes(b"{}")
+                with self.assertRaisesRegex(ValueError, "both import-map.json and source-inventory.json"):
+                    project.checked_review_plan(self.change, self.factory)
+                path.unlink()
+
+    def test_invalid_normative_paths_are_not_silently_excluded(self):
+        # Exercise the Windows check on every OS without creating a device path.
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            project.SCOPE.target_path("01-requirements/aux/fn-lost.md")
+        validate = project.SCOPE.target_path
+
+        def reject(path):
+            if path == "01-requirements/02-functions/fn-independent.md":
+                return validate("01-requirements/aux/fn-lost.md")
+            return validate(path)
+
+        (self.factory / FN).with_name("fn-independent.md").write_bytes(b"requirement")
+        with patch.object(project.SCOPE, "target_path", side_effect=reject), self.assertRaisesRegex(ValueError, "reserved"):
+            project.review_projection(self.change)
+
+    def test_legacy_schema_cannot_pull_a_service_file_into_review(self):
+        owner = self.factory / "02-specifications/04-apis/internal/api-obsolete.md"
+        owner.parent.mkdir(parents=True, exist_ok=True)
+        for name in (".git", ".work", ".research", "changes", "tasks.md"):
+            self.assertIsNone(project.declared_review_sidecar(
+                f"---\ntype: api\nschema:\n  file: {name}\n---\n".encode()))
+        owner.write_bytes(b"---\ntype: api\nschema:\n  file: tasks.md\n---\n")
+        service = owner.with_name("tasks.md")
+        service.write_bytes(b"service")
+        original = Path.open
+
+        def no_service(path, *args, **kwargs):
+            if path == service:
+                self.fail("read tasks.md through schema.file")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "open", no_service):
+            result = project.review_projection(self.change)
+        for label in ("baseline", "after"):
+            self.assertFalse((Path(result[label]) / service.relative_to(self.factory)).exists())
+
+    def test_machine_only_summary_loads_owner_without_opening_the_full_tree(self):
+        directory = "02-specifications/04-apis/internal/"
+        owner = directory + "api-policy.md"
+        machine = directory + "api-policy.yaml"
+        (self.factory / owner).parent.mkdir(parents=True, exist_ok=True)
+        (self.factory / owner).write_bytes(b"---\ntype: api\nslug: api-policy\nscope: internal\n"
+                                            b"sidecar: api-policy.yaml\nsidecar_format: yaml\n---\n")
+        (self.factory / machine).write_bytes(b"version: old")
+        replacement = self.change / "new/api-policy.yaml"
+        replacement.write_bytes(b"version: new")
+        draft = self.change / "change.md"
+        text = draft.read_text(encoding="utf-8").replace(
+            "### 2.2.", f"| 4 | api | api-policy | {machine} | schema |\n\n### 2.2."
+        ).replace("## 6. REMOVED", "- `new/api-policy.yaml`\n\n## 6. REMOVED")
+        draft.write_text(text, encoding="utf-8")
+        extra = (self.factory / FN).with_name("fn-independent.md")
+        extra.write_bytes(b"not a target")
+        _, _, before, after = project.checked_review_plan(self.change, self.factory)
+        self.assertIn(owner, before)
+        self.assertNotIn(extra.relative_to(self.factory).as_posix(), before)
+        self.assertEqual(after[machine], b"version: new")
+        conflict = text.replace("### 2.3. REMOVED\nНет изменений.", "### 2.3. REMOVED\n"
+                                "| # | Тип | Slug | Путь | Причина |\n|---|---|---|---|---|\n"
+                                f"| 1 | api | api-policy | {owner} | retired |")
+        draft.write_text(conflict, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "conflicts with MODIFIED"):
+            project.checked_review_plan(self.change, self.factory)
+        draft.write_text(text, encoding="utf-8")
+        replacement.write_bytes(b"version: old")
+        with self.assertRaisesRegex(ValueError, "MODIFIED target is unchanged"):
+            project.checked_review_plan(self.change, self.factory)
+
+    def test_local_yaml_tag_does_not_hide_the_removed_pair(self):
+        owner = "02-specifications/04-apis/internal/api-retired.md"
+        machine = owner.removesuffix(".md") + ".custom"
+        (self.factory / owner).parent.mkdir(parents=True, exist_ok=True)
+        (self.factory / owner).write_bytes(b"---\ntype: api\nslug: api-retired\nscope: internal\n"
+                                          b"sidecar: api-retired.custom\nother: !local value\n---\n")
+        (self.factory / machine).write_bytes(b"legacy")
+        draft = self.change / "change.md"
+        text = draft.read_text(encoding="utf-8").replace(
+            "### 2.3. REMOVED\nНет изменений.", "### 2.3. REMOVED\n| # | Тип | Slug | Путь | Причина |\n"
+            f"|---|---|---|---|---|\n| 1 | api | api-retired | {owner} | retired |")
+        draft.write_text(text, encoding="utf-8")
+        _, _, before, after = project.checked_review_plan(self.change, self.factory)
+        self.assertEqual(before.keys() - after.keys(), {owner, machine})
+        info = project.review_projection(self.change)
+        self.assertIn(machine, info["changed_files"])
+
     def test_conflicting_before_cannot_publish_partial_output(self):
         path = self.factory / FN
         path.write_text(path.read_text(encoding="utf-8").replace("целой единицы", "двух значащих цифр"), encoding="utf-8")
@@ -239,8 +358,8 @@ class ReviewProjectionTests(unittest.TestCase):
         self.assertEqual((Path(result["after"]) / machine).read_bytes(), before)
         (self.change / "new/api-demo.openapi.yaml").write_bytes(after)
         draft.write_text(text, encoding="utf-8")
-        shutil.copyfile(EXAMPLE / "prepared/from-openspec-quote-breakdown/import-map.json",
-                        self.change / "import-map.json")
+        for name in ("import-map.json", "source-inventory.json"):
+            shutil.copyfile(EXAMPLE / "prepared/from-openspec-quote-breakdown" / name, self.change / name)
         with self.assertRaisesRegex(ValueError, "unsupported projection operation: set-frontmatter"):
             project.checked_review_plan(self.change, self.factory)
 

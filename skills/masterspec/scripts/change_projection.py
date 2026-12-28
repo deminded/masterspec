@@ -45,6 +45,34 @@ SOURCE_EXTENSIONS = {".py", ".pyc", ".js", ".ts", ".tsx", ".jsx", ".c", ".cpp", 
                      ".kt", ".kts", ".scala", ".swift", ".sql", ".lua", ".bat", ".cmd", ".bash"}
 
 
+REVIEW_EXCLUDED = SCOPE.SERVICE_NAMES | {".git", ".work", ".research", "changes"}
+
+
+def review_document(path: Path) -> bool:
+    return path.suffix == ".md" or (path.parts[0] == "02-specifications" and path.suffix.lower() in CONTRACT_EXTENSIONS)
+
+
+def review_files_match(hashes: dict[str, str], before: dict[str, bytes], after: dict[str, bytes]) -> bool:
+    """Check both content and membership against the inventory at review start."""
+    for name in before.keys() | after.keys():
+        if hashes.get(name) != (sha256(before[name]).hexdigest() if name in before else None):
+            return False
+    # A missing input is absent from both sides of the projection. Check
+    # discovered documents and declared extension-specific sidecars as well.
+    for name in hashes.keys() - before.keys():
+        path = Path(name)
+        if review_document(path) and not any(part.casefold() in REVIEW_EXCLUDED for part in path.parts):
+            return False
+    for name, data in before.items():
+        if name.startswith("02-specifications/") and name.endswith(".md"):
+            machine = declared_review_sidecar(data)
+            if machine:
+                target = Path(name).with_name(machine).as_posix()
+                if target in hashes and target not in before:
+                    return False
+    return True
+
+
 def declared_review_sidecar(content: bytes) -> str | None:
     import yaml
 
@@ -65,7 +93,8 @@ def declared_review_sidecar(content: bytes) -> str | None:
         path = SCOPE.relative_path(name)
     except ValueError:
         return None
-    if len(path.parts) == 1 and path.suffix.lower() not in SOURCE_EXTENSIONS and path.name == name:
+    if (len(path.parts) == 1 and path.suffix.lower() not in SOURCE_EXTENSIONS
+            and path.name == name and name.casefold() not in REVIEW_EXCLUDED):
         return name
     return None
 
@@ -79,22 +108,14 @@ def spec_slice(factory: Path, *, review: bool = False, targets: tuple = (), targ
         relative = path.relative_to(factory).as_posix()
         if path.is_dir():
             for child in sorted(path.iterdir()):
-                if review and child.name.casefold() in {".git", ".work", ".research", "changes", "03-codemap"}:
+                if review and child.name.casefold() in REVIEW_EXCLUDED:
                     continue
                 require(child.name not in {".git", ".work", "changes", "03-codemap"},
                         f"unexpected service/code directory in specification layer: {child}")
                 visit(child)
-        elif path.suffix == ".md" or (review and relative.startswith("02-specifications/")
-                                      and path.suffix.lower() in CONTRACT_EXTENSIONS):
+        elif path.suffix == ".md" or (review and review_document(Path(relative))):
             if relative != "00-masterspec-index.md":
-                try:
-                    SCOPE.target_path(relative)
-                except ValueError:
-                    if not review:
-                        raise
-                    # Auxiliary files (e.g. tasks.md) are outside the review trees.
-                    # Declared paths are checked separately, before discovery.
-                    return
+                SCOPE.target_path(relative)
             result[relative] = regular(path).read_bytes()
 
     if not targets_only:
@@ -357,7 +378,14 @@ def update_ownership(data: bytes, block: dict, added: list) -> bytes:
 
 
 def project_plan(change: Path, factory: Path, baseline: dict[str, bytes], *,
-                 review: bool = False, text: str | None = None) -> dict[str, bytes]:
+                 review: bool = False, text: str | None = None,
+                 draft: dict[str, bytes] | None = None) -> dict[str, bytes]:
+    def staged(name: str) -> bytes:
+        if draft is None:
+            return regular(change / "new" / name).read_bytes()
+        require("new/" + name in draft, f"missing staged input: {name}")
+        return draft["new/" + name]
+
     if text is None:
         text = regular(change / "change.md").read_text(encoding="utf-8-sig")
     lines = SCOPE.markdown_lines(text)
@@ -381,18 +409,19 @@ def project_plan(change: Path, factory: Path, baseline: dict[str, bytes], *,
             name = relative.as_posix()
             if operation == "ADDED":
                 require(name not in planned, f"ADDED collision: {name}")
-                artifact = regular(change / "new" / relative.name)
-                planned[name] = artifact.read_bytes()
-                metadata = SCOPE.frontmatter(artifact) if name != "00-glossary.md" else {}
+                artifact = change / "new" / relative.name
+                planned[name] = staged(relative.name)
+                metadata = SCOPE.frontmatter(artifact, data=planned[name]) if name != "00-glossary.md" else {}
                 machine = SCOPE.sidecar(metadata, slug)
                 if machine:
                     target = (relative.parent / machine).as_posix()
                     require(target not in planned, f"ADDED sidecar collision: {target}")
-                    planned[target] = regular(change / "new" / machine).read_bytes()
+                    planned[target] = staged(machine)
             elif operation == "REMOVED":
                 removals.add(name)
                 if relative.suffix == ".md" and name != "00-glossary.md":
-                    metadata = SCOPE.frontmatter(regular(factory / name), optional=True) or {}
+                    require(name in baseline, f"missing REMOVED target: {name}")
+                    metadata = SCOPE.frontmatter(factory / name, optional=True, data=baseline[name]) or {}
                     machine = SCOPE.sidecar(metadata, slug, removing=True)
                     if machine:
                         removals.add((relative.parent / machine).as_posix())
@@ -409,11 +438,12 @@ def project_plan(change: Path, factory: Path, baseline: dict[str, bytes], *,
                     else:
                         require(origin == "authored", f"unknown contract_origin: {owner}")
                 else:
-                    header = header_text(regular(factory / owner).read_text(encoding="utf-8-sig"))
+                    require(owner in baseline, f"missing sidecar owner: {owner}")
+                    header = header_text(baseline[owner].decode("utf-8-sig"))
                     origins = re.findall(r"(?m)^contract_origin:\s*(.*?)\s*$", header)
                     require(len(origins) == 1 and origins[0] in {"authored", '"authored"', "'authored'"},
                             f"projection only supports explicitly authored sidecar replacements: {name}")
-                planned[name] = regular(change / "new" / relative.name).read_bytes()
+                planned[name] = staged(relative.name)
     for block in blocks:
         if block.get("field") == "contract_source":
             import yaml
@@ -432,6 +462,12 @@ def project_plan(change: Path, factory: Path, baseline: dict[str, bytes], *,
 
 def change_inputs(change: Path) -> dict:
     result = {"change.md": regular(change / "change.md").read_bytes()}
+    for name in ("import-map.json", "source-inventory.json"):
+        path = safe_path(change / name)
+        if path.exists():
+            result[name] = regular(path).read_bytes()
+    require(("import-map.json" in result) == ("source-inventory.json" in result),
+            "Native import requires both import-map.json and source-inventory.json")
     staging = safe_path(change / "new")
     if staging.exists():
         require(staging.is_dir(), "new/ must be a directory")
@@ -457,19 +493,41 @@ def checked_review_plan(change: Path, factory: Path, *, expected_change: str | N
     require(expected_change is None or text == expected_change, "Inputs changed during review; begin again")
     lines = SCOPE.markdown_lines(text)
     modified = SCOPE.declarations(lines, "2.1")
-    targets = tuple(path for _, _, path in (*modified, *SCOPE.declarations(lines, "2.2"),
-                                            *SCOPE.declarations(lines, "2.3")))
+    removed = SCOPE.declarations(lines, "2.3")
+    targets = tuple(path for _, _, path in (*modified, *SCOPE.declarations(lines, "2.2"), *removed))
     for path in targets:
         require(path.suffix.lower() not in SOURCE_EXTENSIONS and
-                not any(part.casefold() in {".git", ".work", ".research", "changes"} for part in path.parts),
+                not any(part.casefold() in REVIEW_EXCLUDED for part in path.parts),
                 f"source/service target outside review scope: {path}")
-    # A machine-only MODIFIED row also needs its owner's current contract declaration.
-    owners = tuple(path.with_name(slug + ".md") for _, slug, path in modified if path.suffix != ".md")
+    # A machine-only row also needs its owner's current contract declaration.
+    owners = tuple(path.with_name(slug + ".md") for _, slug, path in (*modified, *removed) if path.suffix != ".md")
     baseline = spec_slice(factory, review=True, targets=targets + owners, targets_only=not full_snapshot)
-    SCOPE.check(change, factory)
-    # Native import has a narrower operation set and separate source/snapshot checks.
-    imported = (change / "import-map.json").is_file()
-    planned = project_plan(change, factory, baseline, review=not imported, text=text)
+    # Removal accepts legacy headers whose unrelated fields may carry local
+    # YAML tags. Use exactly the scope parser, even for an unknown extension.
+    for _, slug, path in removed:
+        if path.suffix != ".md" or path.as_posix() not in baseline:
+            continue
+        meta = SCOPE.frontmatter(factory / path, optional=True, data=baseline[path.as_posix()])
+        machine = SCOPE.sidecar(meta or {}, slug, removing=True)
+        if machine:
+            pair = SCOPE.target_path((path.parent / machine).as_posix())
+            require(pair.suffix.lower() not in SOURCE_EXTENSIONS, f"source file outside review scope: {pair}")
+            require(not any(item == pair for _, _, item in modified),
+                    f"REMOVED pair conflicts with MODIFIED declaration: {pair}")
+            targets += (pair,)
+            if pair.as_posix() not in baseline:
+                baseline[pair.as_posix()] = regular(factory / pair).read_bytes()
+    # Scope and projection must see the exact same bytes, even if a live
+    # working file changes and is restored during review.
+    change_root, factory_root = change.resolve(), factory.resolve()
+    inputs = {change_root / name: data for name, data in draft.items()}
+    inputs.update({factory_root / name: data for name, data in baseline.items()})
+    SCOPE.check(change, factory, snapshot=inputs)
+    imported = "import-map.json" in draft
+    planned = project_plan(change, factory, baseline, review=not imported, text=text, draft=draft)
+    for _, _, path in modified:
+        name = path.as_posix()
+        require(planned[name] != baseline[name], f"MODIFIED target is unchanged: {name}")
     return draft, targets, baseline, planned
 
 

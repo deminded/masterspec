@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
 LAYERS = {"01-requirements", "02-specifications", "04-decisions"}
+SERVICE_NAMES = {"test-plan.md", "design.md", "tasks.md", "summary.md", "03-codemap"}
 CODE_TYPES = {"repo-map", "component-map", "cmap", "scenario-trace", "trace", "data-map", "dmap"}
 SIDECAR_TYPES = {"api", "data-schema", "data", "scenario", "scn", "algorithm", "alg",
                  "component-diagram", "cd"}
@@ -112,7 +113,7 @@ def target_path(value: str) -> PurePosixPath:
     require(path.as_posix() == "00-glossary.md" or
             (len(path.parts) > 1 and path.parts[0] in LAYERS),
             f"target outside spec-only scope: {value}")
-    require(not any(part.lower() in {"test-plan.md", "design.md", "tasks.md", "summary.md", "03-codemap"} for part in path.parts),
+    require(not any(part.lower() in SERVICE_NAMES for part in path.parts),
             f"implementation target is forbidden: {value}")
     return path
 
@@ -239,13 +240,14 @@ def declarations(lines: list[str], number: str,
     return rows
 
 
-def frontmatter(path: Path, *, optional: bool = False) -> dict[str, str] | None:
+def frontmatter(path: Path, *, optional: bool = False, data: bytes | None = None) -> dict[str, str] | None:
     """Read only scope fields in the canonical flat-scalar YAML form.
 
     This deliberately rejects aliases, merges and complex/quoted keys instead of
     guessing their meaning without a YAML dependency. Other field values are not
     validated here; the normal artifact validators remain required.
     """
+    raw = path.read_bytes() if data is None else data
     if optional:
         # REMOVED may name plain text or binary files, without a companion.
         # Decide "has frontmatter" exactly like the reader in merge-workflow.md:
@@ -253,7 +255,6 @@ def frontmatter(path: Path, *, optional: bool = False) -> dict[str, str] | None:
         # heuristics (NUL is valid UTF-8): any file the workflow reader can parse
         # must be seen as frontmatter here too, or a CR-only or NUL-padded file
         # would pass the gate as plain text and still yield a sidecar at removal.
-        raw = path.read_bytes()
         try:
             text = raw.decode("utf-8-sig")
         except UnicodeDecodeError:
@@ -264,7 +265,7 @@ def frontmatter(path: Path, *, optional: bool = False) -> dict[str, str] | None:
         if not lines or lines[0] != "---":
             return None
     else:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        lines = raw.decode("utf-8-sig").splitlines()
     require(bool(lines) and lines[0] == "---", f"{path}: missing frontmatter")
     require("---" in lines[1:], f"{path}: unterminated frontmatter")
     result = {}
@@ -361,7 +362,13 @@ def modified_targets(lines: list[str]) -> set[PurePosixPath]:
     return set(diff_targets)
 
 
-def check(change_dir: Path, factory: Path | None = None) -> None:
+def check(change_dir: Path, factory: Path | None = None, *, snapshot: dict[Path, bytes] | None = None) -> None:
+    def read(path: Path) -> bytes:
+        if snapshot is None:
+            return path.read_bytes()
+        require(path in snapshot, f"missing review input: {path}")
+        return snapshot[path]
+
     change_dir = change_dir.resolve()
     openspec = change_dir.parent.parent
     if factory is None:
@@ -370,11 +377,11 @@ def check(change_dir: Path, factory: Path | None = None) -> None:
         factory = openspec / "specs"
     if not factory.is_dir():
         require(change_dir.parent.name == "changes" and openspec.name == "openspec" and
-                factory.absolute() == openspec / "specs", f"missing specification directory: {factory}")
+                safe_path(factory) == openspec / "specs", f"missing specification directory: {factory}")
         factory = project_directory(openspec.parent, "specs")
     factory = factory.resolve()
     change_file = bounded_file(change_dir, PurePosixPath("change.md"))
-    lines = markdown_lines(change_file.read_text(encoding="utf-8-sig"))
+    lines = markdown_lines(read(change_file).decode("utf-8-sig"))
     scope = [line for line in lines if re.match(r"^>\s*\*\*Область\*\*:", line)]
     require(len(scope) == 1 and re.fullmatch(r">\s*\*\*Область\*\*:\s*spec-only\s*", scope[0]) is not None,
             "expected one '> **Область**: spec-only' marker; general changes use their own workflow")
@@ -416,7 +423,7 @@ def check(change_dir: Path, factory: Path | None = None) -> None:
             source = target
             require(source.is_file(), f"missing REMOVED artifact: {source}")
             if path.suffix == ".md" or kind not in aliases:
-                metadata = frontmatter(source, optional=True)
+                metadata = frontmatter(source, optional=True, data=read(source))
                 if metadata is not None:
                     require(metadata.get("slug") == slug,
                             f"{source}: companion slug does not match spec-only declaration")
@@ -440,7 +447,7 @@ def check(change_dir: Path, factory: Path | None = None) -> None:
             if path.as_posix() == "00-glossary.md":
                 require(kind == "glossary", "00-glossary.md requires glossary type")
                 return  # Singleton glossary has no mandatory frontmatter.
-            metadata = frontmatter(source)
+            metadata = frontmatter(source, data=read(source))
             require(metadata.get("slug") == slug and
                     aliases.get(metadata.get("type")) == aliases[kind],
                     f"{source}: companion slug/type does not match spec-only declaration")
@@ -471,7 +478,7 @@ def check(change_dir: Path, factory: Path | None = None) -> None:
         else:
             require(operation != "ADDED", "ADDED machine sidecar must be declared by its Markdown companion")
             companion = bounded_file(factory, path.parent / (slug + ".md"), target=True)
-            metadata = frontmatter(companion)
+            metadata = frontmatter(companion, data=read(companion))
             require(metadata.get("slug") == slug and
                     aliases.get(metadata.get("type")) == aliases[kind] and
                     sidecar(metadata, slug, removing=operation == "REMOVED") == path.name,
