@@ -62,7 +62,7 @@ MUTATIONS += [
      API + "format_case_does_not_authorize_fictional_operations"),
     ("5.0-enum", "operation_codes.py", [("if not imported and operation not in exceptions:", "if False:")],
      API + "composed_constraints_are_checked_at_the_property_address"),
-    ("5.0-pointer", "operation_codes.py", [("if pointer and (imported or operation in exceptions):", "if False:")],
+    ("5.0-pointer", "operation_codes.py", [("if pointer and name != pointer:", "if False:")],
      API + "exact_imported_field_ignores_nested_status_code"),
     ("5.0-urls", "factory_upgrade.py", [("known if URL.fullmatch(value) else items", "text if URL.fullmatch(value) else items")],
      UPGRADE + "exact_repository_url_header_name_and_permissions"),

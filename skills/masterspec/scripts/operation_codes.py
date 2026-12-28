@@ -20,6 +20,7 @@ class CodeRegistry:
     legacy_line: int | None = None
     contract_errors: list[str] = field(default_factory=list)
     enums: dict[str, dict[str, set[str]]] = field(default_factory=dict)
+    missing_ids: dict[str, dict[str, set[str]]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
     def for_operation(self, operation: str) -> set[str]:
@@ -39,8 +40,8 @@ def contract_dependencies(path: str, snapshot: dict[str, bytes]) -> set[str]:
     return set()
 
 
-def _constraints(schema):
-    """Combine the field's type and literal enum lists across resolved schema branches."""
+def _candidates(schema):
+    """Collect declared enum values, before validating each against the whole field."""
     if not isinstance(schema, dict):
         return False, None
     string = schema.get("type") == "string"
@@ -54,15 +55,42 @@ def _constraints(schema):
         branches = schema.get(mode)
         if not isinstance(branches, list) or not branches:
             continue
-        types, enums = zip(*(_constraints(item) for item in branches))
-        if mode == "allOf":
-            string |= any(types)
-            limits.extend(values for values in enums if values is not None)
-        else:
-            string |= all(types)
-            if any(values is not None for values in enums):
-                limits.append(set().union(*(values for values in enums if values is not None)))
-    return string, set.intersection(*limits) if limits else None
+        types, enums = zip(*(_candidates(item) for item in branches))
+        string |= any(types) if mode == "allOf" else all(types)
+        limits.extend(values for values in enums if values is not None)
+    if "if" in schema:
+        # A predicate normally just selects a branch. If the alternative
+        # rejects every value, the predicate itself constrains the field.
+        if schema.get("else") is False:
+            condition_string, allowed = _candidates(schema["if"])
+            string |= condition_string
+            if allowed is not None:
+                limits.append(allowed)
+        types, enums = zip(*(_candidates(schema.get(key)) for key in ("then", "else")))
+        string |= all(types)
+        limits.extend(values for values in enums if values is not None)
+    return string, set.union(*limits) if limits else None
+
+
+def _constraints(schema):
+    string, candidates = _candidates(schema)
+    if candidates is None:
+        return string, None
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import SchemaError
+    from referencing import Registry
+    from referencing.exceptions import Unresolvable
+
+    # SnapshotContract already expanded local references. An empty registry
+    # disables retrieval if any unresolved or recursive reference remains.
+    try:
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema, registry=Registry())
+        return string, {code for code in candidates if validator.is_valid(code)}
+    except SchemaError as exc:
+        raise ValueError(f"invalid business code schema: {exc.message}") from exc
+    except (Unresolvable, TypeError, re.error) as exc:
+        raise ValueError(f"invalid business code schema: {exc}") from exc
 
 
 def _contract(meta, machine, path, snapshot):
@@ -79,7 +107,7 @@ def _contract(meta, machine, path, snapshot):
     family = next((name for name in ("openapi", "asyncapi") if fmt.startswith(name)), None)
     if not family and fmt not in ("yaml", "json", "yml", ""):
         return None  # The extension owning this transport supplies its operation reader.
-    doc = mapping(machine.decode("utf-8-sig"), contract=True)
+    doc = mapping(machine.decode("utf-8-sig"), typed_contract=True)
     if family and family not in doc:
         raise ValueError(f"missing {family} version in contract")
     if family and not str(doc[family]).startswith(("3.",) if family == "openapi" else ("2.", "3.")):
@@ -155,21 +183,26 @@ def read_codes(md: str, machine: bytes, *, path: str = "api.yaml",
             return registry
         registry.contract_errors.extend(contract.errors)
         for operation, node in contract.operations():
-            if not isinstance(operation, str) or not operation:
-                errors.append(f"{contract.location(node)}: missing operationId")
-                continue
-            if operation in registry.operations:
-                registry.contract_errors.append(f"{operation}: duplicate operationId")
-            registry.operations.add(operation)
-            pointer = selectors.get(operation)
+            identified = isinstance(operation, str) and bool(operation.strip())
             fields = {}
-            registry.enums[operation] = fields
-            for name, schema in contract.fields(node):
-                if name != pointer:
-                    if pointer and (imported or operation in exceptions):
-                        continue  # The named field alone carries business codes.
-                    if not name.endswith("/properties/code"):
-                        continue
+            if identified:
+                if operation in registry.operations:
+                    registry.contract_errors.append(f"{operation}: duplicate operationId")
+                registry.operations.add(operation)
+                registry.enums[operation] = fields
+                pointer = selectors.get(operation)
+            else:
+                operation = contract.location(node)
+                errors.append(f"{operation}: missing operationId")
+                registry.missing_ids[operation] = fields
+                pointer = None
+            matched = False
+            for name, schema, default in contract.fields(node):
+                if pointer and name != pointer:
+                    continue
+                if not default and name != pointer:
+                    continue
+                matched = True
                 try:
                     string, enum = _constraints(schema)
                 except ValueError as exc:
@@ -181,11 +214,15 @@ def read_codes(md: str, machine: bytes, *, path: str = "api.yaml",
                         errors.append(f"{operation} {name}: authored business code must be a string without enum")
                 elif not imported and not string:
                     errors.append(f"{operation} {name}: business code must be a string")
-            if fields and (pointer not in fields or any(name.endswith("/properties/code") and name != pointer
-                                                        for name in fields)):
+            if not identified:
+                continue
+            if fields and pointer not in fields:
                 errors.append(f"{operation}: name the exact business code enum field {sorted(fields)}")
             if pointer and pointer not in fields:
-                errors.append(f"{operation} {pointer}: no reachable enum field")
+                if imported or operation in exceptions:
+                    errors.append(f"{operation} {pointer}: no reachable enum field")
+                elif not matched:
+                    errors.append(f"{operation} {pointer}: no reachable business code field")
             if pointer in fields:
                 declared = registry.for_operation(operation)
                 for code in sorted(fields[pointer] ^ declared):
