@@ -66,11 +66,26 @@ class FeatureApplyTests(unittest.TestCase):
                 self.fail("propose read implementation code")
             return original(path, *args, **kwargs)
 
+        bases = c.cli("status")["test_bases"]
+        self.assertTrue(bases)
         with patch.object(Path, "open", no_product_reads):
             for state in (c.cli("new", "--route", "implementation"), c.cli("status", "--preparation")):
                 self.assertEqual(state["next"], "continue")
                 self.assertIn("drift", state)
                 self.assertNotIn("green_tests", state["checks"])
+                self.assertEqual(state["test_bases"], bases)
+        for step in ("proposal", "change", "test-plan", "design", "tasks"):
+            with self.subTest(missing=step):
+                path = c.change / (step + ".md")
+                saved = path.read_bytes()
+                path.unlink()
+                try:
+                    self.assertEqual(c.cli("status")["next"], step)
+                    with patch.object(Path, "open", no_product_reads):
+                        self.assertEqual(c.cli("status", "--preparation")["next"], step)
+                        self.assertEqual(c.cli("new", "--route", "implementation")["next"], step)
+                finally:
+                    path.write_bytes(saved)
         self.assertIn("body", self.summary.run_summary("--pr-body"))
         for gate in ("sync", "verify", "certify"):
             c.cli("gate", gate, ok=False)

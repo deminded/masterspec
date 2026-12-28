@@ -1625,13 +1625,10 @@ class Workflow:
                 checks["test_plan"] = "stale"
         summary = self.summary_status()
         red = self.needs_red()
-        if preparation and (prior or self.state.get("green-tests") or self.state.get("red-tests")):
-            # propose stops once the review has been consumed. Never infer the
-            # freshness of code or return a previously cached GREEN as current.
-            return dict(change=self.name, schema=self.schema, route=self.route, next="continue",
-                        checks=checks, code_roots=self.code_roots, summary=summary, branch_role=role,
-                        reason="Preparation complete. Run /mspx-continue for a full implementation check.")
-        if red:
+        # A receipt lets preparation skip code reads. The documents that led
+        # to it can still be missing or stale, so route those steps first.
+        resume = preparation and bool(prior or self.state.get("green-tests") or self.state.get("red-tests"))
+        if red and not resume:
             checks["feature_pr"] = self.result("feature-pr", self.feature_input())
             checks["red_tests"] = self.red_status()
             checks["green_tests"] = "missing"
@@ -1664,6 +1661,11 @@ class Workflow:
             step = "design"
         elif not prior and checks["tasks"] != "pass":
             step = "tasks"
+        elif resume:
+            return dict(change=self.name, schema=self.schema, route=self.route, next="continue",
+                        checks=checks, code_roots=self.code_roots, test_bases=self.test_bases,
+                        summary=summary, branch_role=role,
+                        reason="Preparation complete. Run /mspx-continue for a full implementation check.")
         elif role == "feature":
             if not red or checks["feature_pr"] != "pass" or summary["state"] != "current":
                 step = "feature-pr"
