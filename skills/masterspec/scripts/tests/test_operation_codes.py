@@ -192,6 +192,54 @@ paths:
         self.props["code"]["oneOf"] = [{"$ref": "https://example.invalid/reasons.json"}, {"enum": ["DENIED"]}]
         self.assertIn("remote retrieval disabled", str(self.registry().contract_errors))
 
+    def test_declared_codes_need_an_address_when_only_nested_enum_exists(self):
+        nested = "/components/schemas/Reject/properties/error/properties/code"
+        self.props.clear()
+        self.props["error"] = {"type": "object", "properties": {"code": {"type": "string", "enum": ["DENIED"]}}}
+        for origin in ("authored", "imported"):
+            with self.subTest(origin=origin):
+                registry = self.registry(origin=origin, field="—")
+                self.assertIn(f"name the exact business code field ['{nested}']", str(registry.errors))
+                self.assertEqual(registry.unassigned, {"preview": {nested: {"DENIED"}}})
+                none = self.registry(codes="N/A", origin=origin, field="—")
+                self.assertEqual((none.errors, none.unassigned), ([], {}))
+        self.assertEqual(self.registry(field=nested).errors, [])
+        self.reject["not"] = {"properties": {"code": {"enum": ["OTHER"]}}}
+        self.assertEqual(self.registry(field="—").unassigned, {"preview": {nested: {"DENIED"}}})
+        del self.reject["not"]
+        self.props["error"]["properties"]["code"] = {"type": "object", "enum": [{"state": 1}]}
+        self.assertEqual(self.registry(field="—").contract_errors, [])
+        self.props["code"] = {"type": "string"}
+        same = self.registry(origin="authored", field="—")
+        self.assertEqual((same.errors, same.unassigned), ([], {}))
+
+    def test_imported_numeric_codes_match_their_markdown_text(self):
+        code = self.props["code"] = {"type": "integer", "enum": [10, 20]}
+        self.assertEqual(self.registry("10, 20").errors, [])
+        self.assertIn(f"preview {CODE}: 20 missing from Markdown", self.registry("10").errors)
+        code["maximum"] = 15
+        self.assertEqual(self.registry("10").errors, [])
+        code.update(type="string", enum=["10"])
+        del code["maximum"]
+        self.assertEqual(self.registry("10").errors, [])
+        code.update(type="number", enum=[1000.0, 1.5])
+        self.assertEqual(self.registry("1e3, 1.50").errors, [])
+        code["enum"] = [1000]
+        self.assertEqual(self.registry("1e3").errors, [])
+        self.assertIn("1000 missing from Markdown", str(self.registry("1000.00000000000000001").errors))
+        for value in (True, None):
+            code["enum"] = [value]
+            self.assertIn("invalid enum", str(self.registry(json.dumps(value)).errors))
+        code.update(type="string", enum=["1.5"])
+        self.assertEqual(self.registry("1.5").errors, [])
+        self.assertIn("1.50 missing from contract", str(self.registry("1.50").errors))
+        code["enum"] = [["10"]]
+        self.assertIn("invalid enum", str(self.registry("10").errors))
+        code.update(type="integer", enum=[10])
+        self.assertIn("must be a string", str(self.registry("10", origin="authored").contract_errors))
+        self.props["code"] = {"enum": ["DENIED", 1], "not": {"const": 1}}
+        self.assertIn("must be a string", str(self.registry(origin="authored").contract_errors))
+
     def test_authored_code_is_a_response_field_with_optional_explicit_address(self):
         status = {"type": "object", "properties": {"code": {"type": "string", "enum": ["WAIT"]}}}
         self.props["code"] = {"type": "string"}

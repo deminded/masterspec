@@ -352,23 +352,24 @@ class SnapshotContract(_References):
                         yield operation.get("operationId"), operation
 
     def fields(self, operation):
-        """Yield property address, resolved schema and default business-code status.
+        """Yield property address, resolved schema, default business-code status and body.
 
         A referenced nested object can live at a document root. Track its
         position in the response independently of the schema's source path.
+        The body token separates responses: a code in one says nothing about another.
         """
-        pending = [(operation, "api", True)]
+        pending = [(operation, "api", True, None)]
         while pending:
-            node, role, top = pending.pop()
+            node, role, top, body = pending.pop()
             if isinstance(node, list):
-                pending.extend((value, role, top) for value in node)
+                pending.extend((value, role, top, body) for value in node)
                 continue
             if not isinstance(node, dict):
                 continue
             if role == "schema" and isinstance(node.get("properties"), dict):
                 properties = node["properties"]
                 for name, field in properties.items():
-                    yield self.location(properties, name), field, top and name == "code"
+                    yield self.location(properties, name), field, top and name == "code", body
             for key, child, child_role in _children(node, role):
                 if node is operation and "openapi" in self.document and key != "responses":
                     continue
@@ -376,13 +377,16 @@ class SnapshotContract(_References):
                     continue
                 if child_role == "data" or (role == "schema" and key in {"$defs", "definitions"}):
                     continue
+                if role == "schema" and key in {"not", "if"}:
+                    continue  # A condition describes no field of the response.
                 if role == "api" and key == "channel" and "messages" in node:
                     # In AsyncAPI 3 the channel supplies defaults only when the selection is absent.
                     continue
                 # Composition branches constrain the same object. Descending
                 # into a property or an array item changes the response level.
                 same = role != "schema" or key in {"allOf", "oneOf", "anyOf", "then", "else", "dependentSchemas"}
-                pending.append((child, child_role, top and same))
+                inner = object() if child_role == "schema" and role not in {"schema", "schema-map"} else body
+                pending.append((child, child_role, top and same, inner))
 
 
 def _schema_errors(validator, document, sidecar, origins=None, uses=None):

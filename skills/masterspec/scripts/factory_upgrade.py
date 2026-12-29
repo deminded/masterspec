@@ -116,6 +116,11 @@ def _api_companions(snapshot):
             yield path, meta, Path(path).with_name(machine).as_posix()
 
 
+def _dismissed(error, operations):
+    """The contract never carried these codes: a gap to fix when the API is next changed."""
+    return any(error.startswith(f"{op}: no code at the response root") for op in operations)
+
+
 def _contracts(snapshot, decisions, report, edits):
     for path, meta, address in _api_companions(snapshot):
         slug = Path(path).stem
@@ -124,28 +129,48 @@ def _contracts(snapshot, decisions, report, edits):
         if not raw:
             report["blockers"].append(f"{slug}: missing contract {address}")
             continue
-        registry = read_codes(data.decode("utf-8-sig"), raw, path=address, snapshot=snapshot)
+        choice = decisions.get(slug, {})
+        # Only the owner knows whether a nested code is a rejection or, say, a status.
+        named = choice.get("fields", {})
+        chosen = {op: pointer.removeprefix("#") for op, pointer in named.items() if pointer != "—"}
+        registry = read_codes(data.decode("utf-8-sig"), raw, path=address, snapshot=snapshot, chosen=chosen)
         report["blockers"].extend(f"{slug}: {error}" for error in registry.contract_errors)
         enums = {op: {key: sorted(values) for key, values in pointers.items()}
                  for op, pointers in (registry.enums | registry.missing_ids).items() if pointers}
+        unassigned = {op: {key: sorted(values) for key, values in pointers.items()}
+                      for op, pointers in registry.unassigned.items()}
         authored = meta.get("contract_origin", "authored") == "authored"
-        if registry.legacy is None and not enums:
-            continue
-        choice = decisions.get(slug, {})
+        noted = set(unassigned)
+        if registry.legacy is None:
+            # Migration converts the old line only. A current table stays the owner's to edit.
+            report["debt"].extend(f"{slug}: {op} has nested code enums {sorted(pointers)}, "
+                                  "name the business code field or use N/A when the API is next changed"
+                                  for op, pointers in unassigned.items())
+            unassigned = {}
+            if not enums:
+                continue
         operations = sorted(registry.operations)
         report["contracts"][slug] = dict(operations=operations, enums=enums, authored=authored,
                                          legacy=sorted(registry.legacy) if registry.legacy is not None else None)
+        if unassigned:
+            report["contracts"][slug]["unassigned_enums"] = unassigned
         if registry.missing_ids:
             missing = sorted(registry.missing_ids)
             report["contracts"][slug]["missing_operation_ids"] = missing
             # A location identifies an old operation for review, never a new registry row.
-            if enums:
+            if enums or unassigned:
                 report["blockers"].append(f"{slug}: assign operationId at {missing} before deciding on enums")
             else:
                 report["debt"].append(f"{slug}: assign operation IDs at {missing} when touched")
             continue
         if not operations:
             report["debt"].append(f"{slug}: assign operation IDs when touched")
+            continue
+        pending = [f"{slug}: {op} has nested code enums {sorted(pointers)}, "
+                   "name the business code field in decisions or use —"
+                   for op, pointers in unassigned.items() if named.get(op) != "—"]
+        if pending:
+            report["blockers"].extend(pending)
             continue
         retain = enums and authored and not set(enums) <= set(meta.get("legacy_code_enum", []))
         if retain:
@@ -156,7 +181,7 @@ def _contracts(snapshot, decisions, report, edits):
             codes = choice.get("codes")
             if codes is None and len(operations) == 1:
                 codes = {operations[0]: sorted(registry.legacy)}
-            if codes is None and not enums:
+            if codes is None and not enums and not chosen:
                 report["debt"].append(f"{slug}: owner must allocate codes on first affected change")
                 continue
             if (not isinstance(codes, dict) or sorted(codes) != operations or
@@ -167,7 +192,7 @@ def _contracts(snapshot, decisions, report, edits):
             rows = ["| operationId | Коды | Поле enum |", "|---|---|---|"]
             for op in operations:
                 pointers = list(enums.get(op, {}))
-                field = choice.get("fields", {}).get(op, pointers[0] if len(pointers) == 1 else "—")
+                field = chosen.get(op) or (pointers[0] if len(pointers) == 1 else "—")
                 rows.append(f"| {op} | {', '.join(codes[op]) or 'N/A'} | {field} |")
             newline = "\r\n" if b"\r\n" in data else "\n"
             replacement = newline.join(rows)
@@ -184,7 +209,8 @@ def _contracts(snapshot, decisions, report, edits):
         if retain:
             data = _header(data, legacy_code_enum=sorted(enums))
         issues = read_codes(data.decode("utf-8-sig"), raw, path=address, snapshot=snapshot).errors
-        report["blockers"].extend(f"{slug}: {error}" for error in issues)
+        for error in issues:
+            report["debt" if _dismissed(error, noted) else "blockers"].append(f"{slug}: {error}")
         if data != snapshot[path]:
             edits[path] = data
 

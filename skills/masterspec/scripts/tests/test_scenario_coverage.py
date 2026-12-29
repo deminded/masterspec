@@ -337,7 +337,8 @@ class ScenarioCoverage(unittest.TestCase):
                 self.assertIn(f"{line}: unsupported workflow edge", str(check_completeness(tree)[0]))
         tree = workflow('A & B -->|"[outcome:done] -> rules-send#R-1"| C') | {RULES: b"R-1: send"}
         self.assertEqual(affected_scenarios(tree, tree, [RULES]), {SCENARIO})
-        for line in ('C["A & B --> C"]', 'C{A --> B}', 'click C "link" "A --> B"', "%% A --> B", "---"):
+        for line in ('C["A & B --> C"]', 'C{A --> B}', 'click C "link" "A --> B"', "%% A --> B", "---",
+                     "accTitle: A --> B", "accDescr: A -->|[outcome:done]| B", "accDescr {\nA --> B\nB & C --> D\n}"):
             with self.subTest(line=line):
                 self.assertFalse(check_completeness(workflow(line))[0])
 

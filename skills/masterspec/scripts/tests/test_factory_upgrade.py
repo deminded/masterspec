@@ -8,6 +8,7 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("upgrade_fixture", Path(__file__).with_name("test_workflow_v4.py"))
 fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
+from operation_codes import read_codes
 from algorithm_basis import check_algorithms, fields
 from change_projection import update_ownership
 import factory_upgrade as upgrade
@@ -426,6 +427,109 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.plan(approve=repaired["fingerprint"], decisions=choice)["result"], "applied")
         self.assertIn("| ask | OLD |", api.read_text())
         self.assertEqual(fields(api.read_bytes())["legacy_code_enum"], ["ask"])
+
+    def test_nested_legacy_enum_waits_for_the_owner(self):
+        c = self.c
+        api = c.specs / "02-specifications/04-apis/external/api-demo.md"
+        machine = api.with_suffix(".openapi.yaml")
+        head = "---\ntype: api\ncontract_origin: authored\nschema: {format: openapi-3.1, file: api-demo.openapi.yaml}\n---\n"
+        c.write(api, head + "## Business-reject codes\n- **Business-reject codes:** OLD\n")
+        c.write(machine, "openapi: 3.1.0\npaths:\n  /ask:\n    get:\n      operationId: ask\n      responses:\n"
+                "        '400':\n          description: Rejected\n          content:\n            application/json:\n"
+                "              schema:\n                type: object\n                properties:\n"
+                "                  error: {type: object, properties: {code: {type: string, enum: [OLD]}}}\n")
+        c.commit("Legacy API with a nested code")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        pointer = ("/paths/~1ask/get/responses/400/content/application~1json/schema"
+                   "/properties/error/properties/code")
+        plan = self.plan()
+        self.assertEqual(plan["contracts"]["api-demo"]["unassigned_enums"], {"ask": {pointer: ["OLD"]}})
+        self.assertIn("ask has nested code enums", str(plan["blockers"]))
+
+        dismissed = self.plan(decisions={"contracts": {"api-demo": {"fields": {"ask": "—"}}}})
+        self.assertFalse(dismissed["blockers"])
+        self.assertIn("no code at the response root", str(dismissed["debt"]))
+
+        choice = {"fields": {"ask": pointer}}
+        decisions = {"contracts": {"api-demo": choice}}
+        self.assertIn("retain or remove", str(self.plan(decisions=decisions)["blockers"]))
+        choice["keep_enum"] = ["ask"]
+        named = self.plan(decisions=decisions)
+        self.assertFalse(named["blockers"])
+        self.assertEqual(self.plan(approve=named["fingerprint"], decisions=decisions)["result"], "applied")
+        self.assertIn(f"| ask | OLD | {pointer} |", api.read_text(encoding="utf-8"))
+
+    def nested_api(self, body):
+        """Two operations: a root code in 200 must not hide the nested code in 400."""
+        c = self.c
+        api = c.specs / "02-specifications/04-apis/external/api-demo.md"
+        c.write(api, "---\ntype: api\ncontract_origin: authored\nsidecar_format: openapi-3.1\n"
+                "sidecar: api-demo.openapi.yaml\n---\n" + body)
+
+        def answer(properties):
+            return {"description": "Answer", "content": {"application/json": {"schema": {"properties": properties}}}}
+
+        text = {"type": "string"}
+        nested = {"properties": {"code": text | {"enum": ["OLD"]}, "reason": text}}
+        ask = {"operationId": "ask", "responses": {"200": answer({"code": text}), "400": answer({"error": nested})}}
+        find = {"operationId": "find", "responses": {"200": answer({"code": text})}}
+        c.write(api.with_suffix(".openapi.yaml"), json.dumps(
+            {"openapi": "3.1.0", "paths": {"/ask": {"get": ask}, "/find": {"get": find}}}))
+        c.commit("API with nested codes")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        base = "/paths/~1ask/get/responses/400/content/application~1json/schema/properties/error/properties/"
+        return api, base
+
+    def test_current_registry_reports_nested_enum_without_rewriting_it(self):
+        table = ("## Business-reject codes\n| operationId | Коды | Поле enum |\n|---|---|---|\n"
+                 "| find | N/A | — |\n| ask | STALE | — |\n")
+        api, base = self.nested_api(table)
+        for decisions in ({}, {"contracts": {"api-demo": {"fields": {"ask": base + "code"}, "codes": {"ask": ["OLD"]}}}}):
+            with self.subTest(decisions=decisions):
+                plan = self.plan(decisions=decisions)
+                self.assertEqual(plan["blockers"], [])
+                self.assertIn(f"ask has nested code enums ['{base}code']", str(plan["debt"]))
+        before = api.read_bytes()
+        self.assertEqual(self.plan(approve=self.plan()["fingerprint"])["result"], "applied")
+        self.assertEqual(api.read_bytes(), before)
+
+    def test_valid_neighbour_enum_does_not_turn_the_note_into_a_dead_end(self):
+        api, base = self.nested_api("## Business-reject codes\n| operationId | Коды | Поле enum |\n|---|---|---|\n")
+        machine = api.with_suffix(".openapi.yaml")
+        doc = json.loads(machine.read_text())
+        doc["paths"]["/ask"]["get"]["responses"].pop("200")
+        field = doc["paths"]["/find"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        field["properties"]["code"]["enum"] = ["BUSY"]
+        raw = json.dumps(doc).encode()
+        pointer = "/paths/~1find/get/responses/200/content/application~1json/schema/properties/code"
+        head = f"---\ncontract_origin: imported\ncontract_source: {{sha256: {upgrade.work.digest(raw)}}}\n"
+        text = (head + "sidecar_format: openapi-3.1\nsidecar: api-demo.openapi.yaml\n---\n## Business-reject codes\n"
+                f"| operationId | Коды | Поле enum |\n|---|---|---|\n| ask | OLD | — |\n| find | BUSY | {pointer} |\n")
+        report, edits = dict(blockers=[], debt=[], contracts={}), {}
+        name = "02-specifications/04-apis/external/api-demo.md"
+        upgrade._contracts({name: text.encode(), name[:-2] + "openapi.yaml": raw}, {}, report, edits)
+        self.assertEqual((report["blockers"], edits), ([], {}))
+        self.assertIn("ask has nested code enums", str(report["debt"]))
+
+    def test_nested_enum_without_any_registry_is_not_skipped(self):
+        self.nested_api("## Описание\nБез таблицы.\n")
+        plan = self.plan()
+        self.assertEqual(plan["blockers"], [])
+        self.assertIn("ask has nested code enums", str(plan["debt"]))
+
+    def test_success_root_code_does_not_hide_a_nested_reject(self):
+        api, base = self.nested_api("## Business-reject codes\n- **Business-reject codes:** OLD\n")
+        self.assertIn("ask has nested code enums", str(self.plan()["blockers"]))
+        choice = {"codes": {"ask": ["OLD"], "find": []}, "fields": {"ask": "#" + base + "reason"}}
+        decisions = {"contracts": {"api-demo": choice}}
+        plan = self.plan(decisions=decisions)
+        self.assertEqual(plan["blockers"], [])
+        self.assertEqual(self.plan(approve=plan["fingerprint"], decisions=decisions)["result"], "applied")
+        text = api.read_text(encoding="utf-8")
+        self.assertIn(f"| ask | OLD | {base}reason |", text)
+        self.assertEqual(read_codes(text, api.with_suffix(".openapi.yaml").read_bytes()).errors, [])
 
     def test_imported_id_repair_accepts_only_the_new_contract_digest(self):
         c = self.c

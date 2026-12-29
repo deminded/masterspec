@@ -105,6 +105,8 @@ _ARROW = r'(?:<?[-=.]+>+|<-+|o--o)'
 # operators outside node labels and quoted text such as click tooltips.
 _WORKFLOW_LITERAL = re.compile(rf'{_SHAPE}|{_QUOTED}')
 _WORKFLOW_OPERATOR = re.compile(rf'{_ARROW}|--\s|---|~~~|[ox]?--[ox]')
+# Accessibility text is prose, even when it contains an arrow.
+_WORKFLOW_TEXT = re.compile(r"^acc(?:Title|Descr)\s*:")
 _WORKFLOW = re.compile(
     rf'^{_NODE}\s*(?:{_ARROW}\s*(?:\|(?P<label>[^|]*)\|)?'
     rf'|--\s+(?P<text>.+?)\s+-->)\s*{_NODE}\s*;?$'
@@ -120,6 +122,8 @@ def _diagram(kind: str, raw: str, result: Scenario) -> None:
     if not raw.strip():
         result.errors.append(f"{kind}: missing diagram")
     raw = re.sub(r"/'.*?'/", "", raw, flags=re.S)  # PlantUML block comments
+    if kind == "workflow":
+        raw = re.sub(r"(?m)^[ \t]*accDescr\s*\{[^}]*\}", "", raw)
     note = False
     for line in raw.splitlines():
         line = line.partition("%%")[0].strip()
@@ -129,7 +133,7 @@ def _diagram(kind: str, raw: str, result: Scenario) -> None:
         if kind == "sequence" and re.match(r"^note\s+(?:left|right|over)\b", line, re.I):
             note = ":" not in line
             continue
-        if line.startswith(("'", "//")):
+        if line.startswith(("'", "//")) or (kind == "workflow" and _WORKFLOW_TEXT.match(line)):
             continue
         decision = kind == "sequence" and _DECISION.match(line)
         if decision:
