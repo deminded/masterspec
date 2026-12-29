@@ -498,14 +498,20 @@ def inspect_commit(root, repo, name, item, sha, members, decisions, *, carried=F
 def scan(root, cfg, members=None):
     project = project_revision(root, cfg)
     previous = latest(root, cfg, project)
-    if members is None:
-        members = published(root, project)
     report = dict(status="scanned", at=datetime.now(timezone.utc).isoformat(),
                   roots={}, debt=[], unassigned=[], closed=[], unchecked=[])
+    ledger_error = None
+    if members is None:
+        try:
+            members = published(root, project)
+        except kernel().MissingSyncBaseline as exc:
+            # Every root depends on the same ledger of published packages.
+            ledger_error = str(exc)
     for name, item in cfg["roots"].items():
         checkpoint = previous.get(name, {})
         start = checkpoint.get("head", item["start"])
         try:
+            require(ledger_error is None, ledger_error)
             repo, head = checkout(root, item)
             decisions, updated = decision_files(root, name, project, checkpoint)
             pending = set(checkpoint.get("open", []))

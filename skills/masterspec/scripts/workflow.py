@@ -34,7 +34,7 @@ REPORT = {"test-plan": "test-plan.md", "review": "verify-report.md", "verify": "
 SCRIPTS = Path(__file__).resolve().parent
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
-from change_projection import SCOPE as scope, checked_review_plan, declared_review_sidecar
+from change_projection import SCOPE as scope, checked_review_plan, declared_review_sidecar, review_files_match
 from norm_coverage import NORM_PREFIXES, norm_content, step_dependencies
 from route_run import inspect_route
 import change_summary
@@ -269,12 +269,23 @@ def git_output(root, *args):
     return proc.stdout
 
 
+class MissingSyncBaseline(ValueError):
+    """The commit needed to replay a published change is unavailable."""
+
+
 def sync_baseline(root, receipt, path, prefix):
     sha = receipt["baseline_sha"]
     ensure(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha), "Invalid sync baseline revision")
     spec = f"{sha}:{prefix}openspec/specs/{path}"
     expected = receipt["before"][path]
-    data = git_output(root, "cat-file", "--filters", spec)
+    try:
+        data = git_output(root, "cat-file", "--filters", spec)
+    except ValueError:
+        # A missing path in an available commit is a different error. Drift
+        # can replay this in a temporary Git repository using alternates.
+        if release.git(root, "cat-file", "-e", sha + "^{commit}", allow_failure=True).returncode:
+            raise MissingSyncBaseline(f"Missing sync baseline {sha}. Fetch full history (fetch-depth: 0)") from None
+        raise
     if digest(data) == expected:
         return data
     # A different checkout may have normalized the original line endings.
@@ -548,6 +559,7 @@ class Workflow:
     def inputs(self, *, strict=True):
         change = child(self.change, "change.md")
         canonical = optional(change)
+        self.draft_hashes = {"change.md": digest(canonical)}
         self.has_change = bool(canonical.strip())
         self.change_text = canonical.decode("utf-8-sig")
         header = re.split(rb"(?m)^##\s", canonical, maxsplit=1)[0]
@@ -572,6 +584,8 @@ class Workflow:
                   for p in files(child(self.change, "new"))]
         evidence = [(p, digest(v)) for p in ("import-map.json", "source-inventory.json", "import-review.md")
                     if (v := optional(child(self.change, p)))]
+        self.draft_hashes.update(staged)
+        self.draft_hashes.update((p, h) for p, h in evidence if p != "import-review.md")
         self.delta = key(self.route, digest(canonical), digest(proposal), staged, evidence)
         self.master_files, self.passports = {}, {}
         for folder in ("00-masterspec-index.md", "00-glossary.md", "01-requirements", "02-specifications", "04-decisions"):
@@ -1611,13 +1625,10 @@ class Workflow:
                 checks["test_plan"] = "stale"
         summary = self.summary_status()
         red = self.needs_red()
-        if preparation and (prior or self.state.get("green-tests") or self.state.get("red-tests")):
-            # propose stops once the review has been consumed. Never infer the
-            # freshness of code or return a previously cached GREEN as current.
-            return dict(change=self.name, schema=self.schema, route=self.route, next="continue",
-                        checks=checks, code_roots=self.code_roots, summary=summary, branch_role=role,
-                        reason="Preparation complete. Run /mspx-continue for a full implementation check.")
-        if red:
+        # A receipt lets preparation skip code reads. The documents that led
+        # to it can still be missing or stale, so route those steps first.
+        resume = preparation and bool(prior or self.state.get("green-tests") or self.state.get("red-tests"))
+        if red and not resume:
             checks["feature_pr"] = self.result("feature-pr", self.feature_input())
             checks["red_tests"] = self.red_status()
             checks["green_tests"] = "missing"
@@ -1650,6 +1661,11 @@ class Workflow:
             step = "design"
         elif not prior and checks["tasks"] != "pass":
             step = "tasks"
+        elif resume:
+            return dict(change=self.name, schema=self.schema, route=self.route, next="continue",
+                        checks=checks, code_roots=self.code_roots, test_bases=self.test_bases,
+                        summary=summary, branch_role=role,
+                        reason="Preparation complete. Run /mspx-continue for a full implementation check.")
         elif role == "feature":
             if not red or checks["feature_pr"] != "pass" or summary["state"] != "current":
                 step = "feature-pr"
@@ -1806,8 +1822,10 @@ class Workflow:
         from norm_coverage import check_coverage, coverage_keys
         ensure("sync" not in self.state and "sync_ticket" not in self.state,
                "Check change coverage before synchronization")
-        _, _, before, after = checked_review_plan(self.change, self.specs, expected_change=self.change_text,
-                                                  full_snapshot=True)
+        draft, _, before, after = checked_review_plan(self.change, self.specs, expected_change=self.change_text,
+                                                      full_snapshot=True)
+        ensure({name: digest(data) for name, data in draft.items()} == self.draft_hashes and
+               review_files_match(self.master_files, before, after), "Inputs changed during review; begin again")
         completeness = release_scope.assessment(self, before, after)
         errors = self.route_run["errors"].copy() + completeness["errors"]
         warnings = completeness["debt"].copy()

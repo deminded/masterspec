@@ -185,7 +185,7 @@ class _References:
 
     def _read_local(self, uri_path):
         path = Path(url2pathname(uri_path)).resolve()
-        return path, path.read_text(encoding="utf-8")
+        return path, yaml.safe_load(path.read_text(encoding="utf-8"))
 
     def resolve(self, ref, scope):
         uri, fragment = urldefrag(_join(scope, ref))
@@ -194,8 +194,7 @@ class _References:
             if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
                 raise ValueError(f"reference {ref!r} is unavailable offline (remote retrieval disabled)")
             try:
-                path, content = self._read_local(parsed.path)
-                document = yaml.safe_load(content)
+                path, document = self._read_local(parsed.path)
             except (OSError, UnicodeError, yaml.YAMLError) as exc:
                 raise ValueError(f"unresolved reference {ref!r}: {exc.__class__.__name__}") from exc
             if error := _json_shape(document):
@@ -312,7 +311,8 @@ class SnapshotContract(_References):
         self.dependencies.add(key)
         if key not in self.snapshot:
             raise ValueError(f"unresolved reference: {key} missing from specification snapshot")
-        return path, self.snapshot[key].decode("utf-8-sig")
+        from case_yaml import load_yaml
+        return path, load_yaml(self.snapshot[key].decode("utf-8-sig"), typed_contract=True)
 
     def location(self, node, *suffix):
         """Address the declared property, even if its value is a shared schema."""
@@ -352,26 +352,41 @@ class SnapshotContract(_References):
                         yield operation.get("operationId"), operation
 
     def fields(self, operation):
-        """Visit active schema properties in the operation's own message set."""
-        pending = [(operation, "api")]
+        """Yield property address, resolved schema, default business-code status and body.
+
+        A referenced nested object can live at a document root. Track its
+        position in the response independently of the schema's source path.
+        The body token separates responses: a code in one says nothing about another.
+        """
+        pending = [(operation, "api", True, None)]
         while pending:
-            node, role = pending.pop()
+            node, role, top, body = pending.pop()
             if isinstance(node, list):
-                pending.extend((value, role) for value in node)
+                pending.extend((value, role, top, body) for value in node)
                 continue
             if not isinstance(node, dict):
                 continue
             if role == "schema" and isinstance(node.get("properties"), dict):
                 properties = node["properties"]
                 for name, field in properties.items():
-                    yield self.location(properties, name), field
+                    yield self.location(properties, name), field, top and name == "code", body
             for key, child, child_role in _children(node, role):
+                if node is operation and "openapi" in self.document and key != "responses":
+                    continue
+                if role in {"api", "message"} and key == "headers":
+                    continue
                 if child_role == "data" or (role == "schema" and key in {"$defs", "definitions"}):
                     continue
+                if role == "schema" and key in {"not", "if"}:
+                    continue  # A condition describes no field of the response.
                 if role == "api" and key == "channel" and "messages" in node:
                     # In AsyncAPI 3 the channel supplies defaults only when the selection is absent.
                     continue
-                pending.append((child, child_role))
+                # Composition branches constrain the same object. Descending
+                # into a property or an array item changes the response level.
+                same = role != "schema" or key in {"allOf", "oneOf", "anyOf", "then", "else", "dependentSchemas"}
+                inner = object() if child_role == "schema" and role not in {"schema", "schema-map"} else body
+                pending.append((child, child_role, top and same, inner))
 
 
 def _schema_errors(validator, document, sidecar, origins=None, uses=None):

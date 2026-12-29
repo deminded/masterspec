@@ -84,6 +84,11 @@ class OpenApiCodes(unittest.TestCase):
         unknown = read_codes(md, raw(self.doc))
         self.assertIn("missing operationId", str(unknown.errors))
         self.assertFalse(unknown.contract_errors)
+        self.assertEqual(unknown.missing_ids, {"/paths/~1preview/get": {CODE: {"DENIED"}}})
+        self.assertFalse(unknown.operations)
+        self.assertFalse(unknown.enums)
+        self.props["code"] = {"type": "string"}
+        self.assertEqual(read_codes(md, raw(self.doc)).missing_ids, {"/paths/~1preview/get": {}})
 
     def test_empty_api_sections_are_distinct_from_unreadable_sections(self):
         for fmt, section in (("openapi-3.1", "paths"), ("openapi-3.1", "webhooks"),
@@ -128,12 +133,140 @@ class OpenApiCodes(unittest.TestCase):
         self.props["code"] = {"allOf": [{"type": "string"}, {"maxLength": 8}]}
         self.assertEqual(self.registry(origin="authored", field="—").errors, [])
 
+    def test_conditional_enum_is_checked_in_both_branches(self):
+        for keyword, condition in (("then", {}), ("else", False)):
+            with self.subTest(keyword=keyword):
+                self.props["code"] = {"type": "string", "if": condition, keyword: {"enum": ["DENIED"]}}
+                self.assertIn("without enum", str(self.registry(origin="authored", field="—").errors))
+                self.assertFalse(self.registry().errors)
+        self.props["code"] = {"type": "string", "if": {"enum": ["DENIED"]}, "then": True, "else": False}
+        self.assertIn("without enum", str(self.registry(origin="authored", field="—").errors))
+        self.assertFalse(self.registry().errors)
+        self.props["code"]["else"] = True
+        self.assertFalse(self.registry(origin="authored", field="—").errors)
+        self.props["code"] = {"type": "string", "if": {"pattern": "^D"},
+                              "then": {"enum": ["DENIED", "NO"]}, "else": {"enum": ["DECLINED", "FULL"]}}
+        registry = self.registry(codes="DENIED, FULL")
+        self.assertEqual(registry.errors, [])
+        self.assertEqual(registry.enums["preview"][CODE], {"DENIED", "FULL"})
+
+    def test_schema_scalars_preserve_boolean_schemas_and_string_identifiers(self):
+        machine = b"""openapi: 3.1.0
+paths:
+  /ask:
+    get:
+      operationId: on
+      responses:
+        400:
+          content:
+            application/json:
+              schema:
+                properties:
+                  code: {type: string, if: false, else: {enum: [NO, '123']}}
+"""
+        address = "/paths/~1ask/get/responses/400/content/application~1json/schema/properties/code"
+        md = companion(machine, [("on", "NO, 123", address)])
+        self.assertEqual(read_codes(md, machine).errors, [])
+        malformed = machine.replace(b"if: false", b"if: 'false'")
+        registry = read_codes(companion(malformed, [("on", "NO, 123", address)]), malformed)
+        self.assertIn("invalid business code schema", str(registry.contract_errors))
+
+    def test_one_of_excludes_candidates_that_match_two_branches(self):
+        code = self.props["code"] = {"type": "string", "oneOf": [
+            {"enum": ["DENIED", "RETRY"]}, {"enum": ["RETRY"]}]}
+        registry = self.registry()
+        self.assertEqual(registry.errors, [])
+        self.assertEqual(registry.enums["preview"][CODE], {"DENIED"})
+        self.assertIn(f"preview {CODE}: RETRY missing from contract", self.registry("DENIED, RETRY").errors)
+        code["anyOf"] = code.pop("oneOf")
+        self.assertIn(f"preview {CODE}: RETRY missing from Markdown", self.registry().errors)
+
+    def test_one_of_honors_snapshot_references_and_non_enum_constraints(self):
+        self.data[SCHEMA] = raw({"$defs": {"codes": {"enum": ["DENIED", "RETRY", "LONGERNAME"]}}})
+        self.props["code"] = {"type": "string", "maxLength": 6, "oneOf": [
+            {"$ref": "../../05-data/data-reject.json#/$defs/codes"}, {"pattern": "^RE"}]}
+        self.assertEqual(self.registry().errors, [])
+        self.assertIn("without enum", str(self.registry(origin="authored", field="—").errors))
+        del self.data[SCHEMA]
+        self.assertIn("missing from specification snapshot", str(self.registry().contract_errors))
+        self.props["code"]["oneOf"] = [{"$ref": "https://example.invalid/reasons.json"}, {"enum": ["DENIED"]}]
+        self.assertIn("remote retrieval disabled", str(self.registry().contract_errors))
+
+    def test_declared_codes_need_an_address_when_only_nested_enum_exists(self):
+        nested = "/components/schemas/Reject/properties/error/properties/code"
+        self.props.clear()
+        self.props["error"] = {"type": "object", "properties": {"code": {"type": "string", "enum": ["DENIED"]}}}
+        for origin in ("authored", "imported"):
+            with self.subTest(origin=origin):
+                registry = self.registry(origin=origin, field="—")
+                self.assertIn(f"name the exact business code field ['{nested}']", str(registry.errors))
+                self.assertEqual(registry.unassigned, {"preview": {nested: {"DENIED"}}})
+                none = self.registry(codes="N/A", origin=origin, field="—")
+                self.assertEqual((none.errors, none.unassigned), ([], {}))
+        self.assertEqual(self.registry(field=nested).errors, [])
+        self.reject["not"] = {"properties": {"code": {"enum": ["OTHER"]}}}
+        self.assertEqual(self.registry(field="—").unassigned, {"preview": {nested: {"DENIED"}}})
+        del self.reject["not"]
+        self.props["error"]["properties"]["code"] = {"type": "object", "enum": [{"state": 1}]}
+        self.assertEqual(self.registry(field="—").contract_errors, [])
+        self.props["code"] = {"type": "string"}
+        same = self.registry(origin="authored", field="—")
+        self.assertEqual((same.errors, same.unassigned), ([], {}))
+
+    def test_imported_numeric_codes_match_their_markdown_text(self):
+        code = self.props["code"] = {"type": "integer", "enum": [10, 20]}
+        self.assertEqual(self.registry("10, 20").errors, [])
+        self.assertIn(f"preview {CODE}: 20 missing from Markdown", self.registry("10").errors)
+        code["maximum"] = 15
+        self.assertEqual(self.registry("10").errors, [])
+        code.update(type="string", enum=["10"])
+        del code["maximum"]
+        self.assertEqual(self.registry("10").errors, [])
+        code.update(type="number", enum=[1000.0, 1.5])
+        self.assertEqual(self.registry("1e3, 1.50").errors, [])
+        code["enum"] = [1000]
+        self.assertEqual(self.registry("1e3").errors, [])
+        self.assertIn("1000 missing from Markdown", str(self.registry("1000.00000000000000001").errors))
+        for value in (True, None):
+            code["enum"] = [value]
+            self.assertIn("invalid enum", str(self.registry(json.dumps(value)).errors))
+        code.update(type="string", enum=["1.5"])
+        self.assertEqual(self.registry("1.5").errors, [])
+        self.assertIn("1.50 missing from contract", str(self.registry("1.50").errors))
+        code["enum"] = [["10"]]
+        self.assertIn("invalid enum", str(self.registry("10").errors))
+        code.update(type="integer", enum=[10])
+        self.assertIn("must be a string", str(self.registry("10", origin="authored").contract_errors))
+        self.props["code"] = {"enum": ["DENIED", 1], "not": {"const": 1}}
+        self.assertIn("must be a string", str(self.registry(origin="authored").contract_errors))
+
+    def test_authored_code_is_a_response_field_with_optional_explicit_address(self):
+        status = {"type": "object", "properties": {"code": {"type": "string", "enum": ["WAIT"]}}}
+        self.props["code"] = {"type": "string"}
+        self.props["status"] = status
+        self.path_item["get"]["requestBody"] = {"content": {"application/json": {"schema": status}}}
+        self.assertEqual(self.registry(origin="authored", field="—").errors, [])
+        self.doc["components"]["schemas"]["Status"] = status
+        self.props["status"] = {"$ref": "#/components/schemas/Status"}
+        self.assertEqual(self.registry(origin="authored", field="—").errors, [])
+        self.assertEqual(self.registry(origin="authored").errors, [])
+        self.assertIn("no reachable", str(self.registry(origin="authored", field="/unknown").errors))
+        self.props["error"] = {"type": "object", "properties": {"reason": {"type": "string"}}}
+        pointer = "/components/schemas/Reject/properties/error/properties/reason"
+        self.assertEqual(self.registry(origin="authored", field=pointer).errors, [])
+        self.props["error"]["properties"]["reason"]["enum"] = ["DENIED"]
+        self.assertIn("without enum", str(self.registry(origin="authored", field=pointer).errors))
+
     def test_exact_imported_field_ignores_nested_status_code(self):
         self.props["status"] = {"properties": {"code": {"type": "string", "enum": ["WAIT"]}}}
         self.assertEqual(self.registry().errors, [])
         self.assertEqual(self.registry("STALE").errors, [
             f"preview {CODE}: DENIED missing from Markdown", f"preview {CODE}: STALE missing from contract"])
         self.assertIn("no reachable enum", str(self.registry(field="/unrelated").errors))
+        nested = "/components/schemas/Reject/properties/status/properties/code"
+        explicit = self.registry(codes="WAIT", field=nested)
+        self.assertEqual(explicit.errors, [])
+        self.assertEqual(explicit.enums, {"preview": {nested: {"WAIT"}}})
 
     def test_path_item_references_preserve_case_surface_and_code_address(self):
         self.doc["components"]["pathItems"] = {"Check": self.path_item}
@@ -164,6 +297,8 @@ class OpenApiCodes(unittest.TestCase):
         changed = {**self.data, reason: b"Reason: {type: string}\n"}
         self.assertEqual(affected_scenarios(self.data, changed), {"scn-label"})
         self.assertEqual(check_completeness(changed), ([], []))
+        self.data[reason] = b"Reason: {type: string, enum: [NO]}\n"
+        self.assertEqual(self.registry(codes="NO", field=field).errors, [])
         del self.data[reason]
         self.assertIn("missing from specification snapshot", str(self.registry(field=field).contract_errors))
 

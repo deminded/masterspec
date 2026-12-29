@@ -97,6 +97,75 @@ def _classify(location, markers, errors, links):
             errors.append(f"{location}: mspx:unit-only requires a specific reason and cannot accompany a TC")
 
 
+# Scan committed text without loading test modules or requiring a JS runtime.
+_JS_TOKEN = re.compile(
+    r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|[\w$]+|\+\+|--|\S"""
+)
+_JS_TEMPLATE = re.compile(r"\\[\s\S]|\$\{|`")
+_JS_REGEX = re.compile(r"/(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\[\n])+/[A-Za-z]*")
+_JS_EXPRESSION = frozenset("return throw case yield await void typeof delete new else do in of instanceof default".split())
+
+
+def _js_markers(source):
+    """Read standalone // comments in JS code, including template expressions."""
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    expressions = []  # Open braces inside each nested template interpolation.
+    template = False
+    expression_start = True
+    control = False
+    parens = []
+    pos = last = 0
+    line = 1
+    while match := (_JS_TEMPLATE if template else _JS_TOKEN).search(source, pos):
+        token = match[0]
+        pos = match.end()
+        if template:
+            if token == "`":
+                template = expression_start = False
+            elif token == "${":
+                expressions.append(0)
+                template = False
+                expression_start = True
+            continue
+        if token.startswith("//"):
+            start = match.start()
+            marker = MARKER.fullmatch(token)
+            if marker and marker[1] == "tc" and not source[source.rfind("\n", 0, start) + 1:start].strip():
+                line += source.count("\n", last, start)
+                last = start
+                yield line, marker[2].strip()
+            continue
+        if token.startswith("/*"):
+            continue
+        if token == "`":
+            control = False
+            template = True
+            continue
+        # A slash following an operand divides. At the start of an expression
+        # consume the whole regex, including escape sequences and character sets.
+        if token == "/" and expression_start and (regex := _JS_REGEX.match(source, match.start())):
+            pos = regex.end()
+            expression_start = False
+            continue
+        if expressions:
+            if token == "{":
+                expressions[-1] += 1
+            elif token == "}":
+                if expressions[-1]:
+                    expressions[-1] -= 1
+                else:
+                    expressions.pop()
+                    template = True
+        expression_start = token in _JS_EXPRESSION or token in "([{=:;,!?&|+-*/%~^<>"
+        # After if (condition) a regex can start the next statement. After
+        # a call or parenthesized expression the same slash is division.
+        if token == "(":
+            parens.append(control)
+        elif token == ")" and parens:
+            expression_start = parens.pop()
+        control = token in ("if", "while", "for", "with")
+
+
 def _markers(path, source):
     if path.name.endswith("_test.go"):
         for test, (_, markers) in _go_tests(source).items():
@@ -114,15 +183,8 @@ def _markers(path, source):
             raise ValueError(f"{path}: cannot parse test links: {exc}") from exc
         return
     if path.suffix in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}:
-        # Keep newlines and offsets. Quoted examples, template strings and
-        # block comments cannot declare a line-comment marker.
-        tokens = re.compile(r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`(?:\\[\s\S]|[^`\\])*(?:`|\Z)|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'""")
-        for token in tokens.finditer(source):
-            start = token.start()
-            if token[0].startswith("//") and not source[source.rfind("\n", 0, start) + 1:start].strip():
-                if match := MARKER.fullmatch(token[0].rstrip()):
-                    if match[1] == "tc":
-                        yield f"{path.as_posix()}:{source.count(chr(10), 0, start) + 1}", match[2].strip()
+        for number, step in _js_markers(source):
+            yield f"{path.as_posix()}:{number}", step
         return
     for number, line in enumerate(source.splitlines(), 1):
         if match := COMMENT.fullmatch(line):

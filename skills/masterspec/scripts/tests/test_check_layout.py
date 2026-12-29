@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -66,6 +68,53 @@ class RoutingTableParseTest(unittest.TestCase):
 class LayoutCheckerTest(unittest.TestCase):
     """(1)-(4): построение мини-фабрики с артефактами ВАЛОМ в корне слоя + уже разложенными,
     проверка check/fix/apply/идемпотентность."""
+
+    def test_first_review_can_check_both_projections_before_the_index_exists(self):
+        with tempfile.TemporaryDirectory() as d:
+            project = Path(d).resolve()
+            specs = project / "openspec/specs"
+            specs.mkdir(parents=True)
+            change = project / "openspec/changes/first"
+            _write(change, "new/fn-start.md", _fm("function", "fn-start"))
+            (change / "change.md").write_text(
+                "# Change: first\n> **Область**: spec-only\n## 2. Затронутые артефакты\n"
+                "### 2.1. MODIFIED\nНет изменений.\n### 2.2. ADDED\n"
+                "| # | Тип | Slug | Путь | Описание |\n|---|---|---|---|---|\n"
+                "| 1 | function | fn-start | `01-requirements/02-functions/fn-start.md` | Start |\n"
+                "### 2.3. REMOVED\nНет изменений.\n## 4. MODIFIED\nНет изменений.\n"
+                "## 5. ADDED\n- `new/fn-start.md` — start\n", encoding="utf-8")
+            output = subprocess.run([sys.executable, str(SCRIPT.with_name("change_projection.py")), str(change)],
+                                    capture_output=True, encoding="utf-8")
+            self.assertEqual(output.returncode, 0, output.stderr)
+            projection = json.loads(output.stdout)
+
+            def check(path):
+                return subprocess.run([sys.executable, str(SCRIPT), str(path), "--check", "--scope", "spec-only"],
+                                      capture_output=True, encoding="utf-8")
+
+            for label, count in (("baseline", 0), ("after", 1)):
+                with self.subTest(label=label):
+                    snapshot = Path(projection[label])
+                    self.assertFalse((snapshot / "00-masterspec-index.md").exists())
+                    report = check(snapshot)
+                    self.assertEqual(report.returncode, 0, report.stderr)
+                    self.assertIn(f"checked: {count}, misplaced: 0", report.stdout)
+            after = Path(projection["after"])
+            relative = check(Path(projection["baseline"]) / "../after")
+            self.assertEqual(relative.returncode, 0, relative.stderr + relative.stdout)
+            _write(after, "02-specifications/cmp-wrong.md", _fm("component", "cmp-wrong"))
+            mismatch = check(after)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("cmp-wrong.md", mismatch.stdout)
+            # An arbitrary unindexed directory or a relocated snapshot still fails.
+            self.assertNotEqual(check(specs).returncode, 0)
+            with self.assertRaises(SystemExit):
+                CHECKER.run(after, fix=True, apply=False)
+            with self.assertRaises(ValueError):
+                CHECKER.resolve_roots(project)
+            projection["after"] = str(project / "somewhere-else")
+            (after.parent / "projection.json").write_text(json.dumps(projection), encoding="utf-8")
+            self.assertIn("no MasterSpec index", check(after).stderr)
 
     def _build_factory(self, root: Path) -> Path:
         _write(root, "00-masterspec-index.md", _fm("masterspec-index", "idx"))

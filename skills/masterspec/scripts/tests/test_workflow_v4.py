@@ -376,6 +376,59 @@ def down(run_id): pass
         self.assertEqual(len(list((self.changes / "archive").glob("*-send"))), 1)
         self.assertIn("Реализовано", self.git("show", "release/one:openspec/changes/send/change.md"))
 
+    def test_review_rejects_an_unchanged_modified_target_before_approval(self):
+        self.staged(outcome="Pending")
+        self.write_route()
+        self.start_review()
+        self.write_review()
+        error = self.cli("record", "review", ok=False)["error"]
+        self.assertIn("MODIFIED target is unchanged", error)
+        self.assertEqual(self.cli("status")["next"], "review")
+
+    def test_pass_requires_the_same_reviewed_inputs_even_if_bytes_are_restored(self):
+        self.staged()
+        target = self.specs / TARGET
+        dependency = self.specs / "01-requirements/01-system/as-demo.md"
+        self.write(dependency, dependency.read_text(encoding="utf-8") + "-> fn-send\n")
+        added = self.change / "new/fn-extra.md"
+        self.write(added, ORIGINAL.replace("fn-send", "fn-extra"))
+        draft = self.change / "change.md"
+        text = draft.read_text(encoding="utf-8").replace(
+            "### 2.3.", "| 1 | function | fn-extra | 01-requirements/02-functions/fn-extra.md | Add |\n### 2.3."
+        ).replace("Нет изменений.", "- `new/fn-extra.md`")
+        self.write(draft, text)
+        self.write_route("fn-send", "fn-extra")
+        self.start_review("fn-send, fn-extra")
+        self.write_review()
+        original = flow.checked_review_plan
+        for path in (target, added, draft, dependency):
+            with self.subTest(path=path):
+                data = path.read_bytes()
+
+                def substitute(*args, **kwargs):
+                    if path == dependency:
+                        path.unlink()
+                    else:
+                        path.write_bytes(data + b"\n")
+                    try:
+                        return original(*args, **kwargs)
+                    finally:
+                        path.write_bytes(data)
+
+                with patch.object(flow, "checked_review_plan", side_effect=substitute):
+                    self.assertIn("Inputs changed during review", self.cli("record", "review", ok=False)["error"])
+                self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(self.cli("record", "review")["next"], "approval")
+
+    def test_review_requires_regular_files_across_the_full_projection(self):
+        self.staged()
+        self.write_route()
+        self.start_review()
+        self.write_review()
+        dependency = self.specs / "01-requirements/01-system/as-demo.md"
+        os.link(dependency, self.root.parent / "other.md")
+        self.assertIn("hard-linked", self.cli("record", "review", ok=False)["error"])
+
     def test_changed_review_inputs_and_contradictory_verdict(self):
         self.staged()
         change = self.change / "change.md"

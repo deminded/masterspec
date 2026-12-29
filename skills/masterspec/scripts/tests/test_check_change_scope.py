@@ -76,6 +76,44 @@ class ScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "openspec/changes"):
             CHECKER.check(other)
 
+    def test_missing_first_factory_accepts_equivalent_relative_and_absolute_paths(self):
+        self.factory.rmdir()
+        self.artifact("changes/send/new/fn-send.md")
+        self.document(added=[("fn", "fn-send", FN)])
+        project = self.factory.parent.parent
+        config = project / "openspec/config.yaml"
+        config.write_text("schema: masterspec-v4\n", encoding="utf-8")
+        schema = project / "openspec/schemas/masterspec-v4/schema.yaml"
+        schema.parent.mkdir(parents=True)
+        schema.write_text("name: masterspec-v4\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        subprocess.run(["git", "-C", str(project), "-c", "user.name=Tester", "-c", "user.email=t@example.org",
+                        "commit", "-qm", "Initial", "--allow-empty"], check=True)
+
+        def run(factory):
+            return subprocess.run([sys.executable, str(SCRIPT), "send", "--factory", factory],
+                                  cwd=self.change.parent, capture_output=True, encoding="utf-8")
+
+        for factory in (str(self.factory), "../specs"):
+            with self.subTest(factory=factory):
+                result = run(factory)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(self.factory.exists())
+        wrong = run("../other")
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("missing specification directory", wrong.stderr)
+
+    def test_modified_targets_read_section_four_fields_without_payload_examples(self):
+        for label in ("Файл:", "**Файл**:", "- **Файл:**"):
+            with self.subTest(label=label):
+                document = (f"## 4. MODIFIED\n### 4.1. Change\n{label} `{FN}`\nПОСЛЕ:\n"
+                            f"```markdown\n**Файл**: `{API}`\n```\n## 5. ADDED\n")
+                targets = CHECKER.modified_targets(CHECKER.markdown_lines(document))
+                self.assertEqual({name.as_posix() for name in targets}, {FN})
+                duplicate = document.replace("ПОСЛЕ:", f"**Файл**: `{API}`\nПОСЛЕ:")
+                with self.assertRaisesRegex(ValueError, "one Файл target"):
+                    CHECKER.modified_targets(CHECKER.markdown_lines(duplicate))
+
     def test_new_api_pair_and_existing_sidecar_replacement(self):
         machine = "api-send.openapi.yaml"
         self.artifact("changes/send/new/api-send.md", "api", "api-send",

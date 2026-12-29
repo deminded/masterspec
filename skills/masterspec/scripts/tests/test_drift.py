@@ -5,6 +5,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -190,7 +191,7 @@ class DriftTests(unittest.TestCase):
         self.assertFalse(drift.cache_file(self.root).exists())
         self.assertEqual([r["sha"] for r in self.cli()["debt"]], [self.c.git("rev-parse", "HEAD")])
 
-    def test_hotfix_on_main_after_the_certified_release(self):
+    def shipped_hotfix(self):
         c = self.c
         main, = [name for name in c.git("branch", "--format=%(refname:short)").splitlines()
                  if not name.startswith(("feature/", "release/"))]
@@ -210,6 +211,30 @@ class DriftTests(unittest.TestCase):
         self.configure()
         c.commit("Monitor main")
         sha = self.code("sales/fix", "Hotfix after shipping the release")
+        return main, release, cert, sha
+
+    def test_shallow_history_preserves_the_unchecked_cursor_until_fetch(self):
+        main, _, cert, sha = self.shipped_hotfix()
+        repo = flow.repo_root(self.root)
+        with tempfile.TemporaryDirectory() as temp:
+            copy = Path(temp) / "copy"
+            subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", main,
+                            repo.as_uri(), str(copy)], check=True)
+            self.root = copy / self.root.relative_to(repo)
+            report = self.cli()
+            self.assertEqual(report["roots"], {})
+            row, = report["unchecked"]
+            self.assertEqual((row["repo"], row["start"]), ("app", cert["code_revisions"][0]["commit"]))
+            self.assertIn("fetch-depth: 0", row["error"])
+            self.assertIn("full history", row["error"])
+            flow.git_output(copy, "fetch", "--unshallow")
+            report = self.cli()
+            self.assertFalse(report["unchecked"])
+            self.assertEqual([r["sha"] for r in report["debt"]], [sha])
+
+    def test_hotfix_on_main_after_the_certified_release(self):
+        c = self.c
+        main, release, cert, sha = self.shipped_hotfix()
         for _ in range(2):
             report = self.cli()
             self.assertFalse(report["unchecked"])
