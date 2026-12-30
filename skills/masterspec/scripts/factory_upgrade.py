@@ -1,5 +1,6 @@
 """Reviewed, release-bound migration of the last legacy factory snapshot."""
 from datetime import date
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from algorithm_basis import check_algorithms, fields, references
 from case_yaml import mapping
 from change_projection import spec_slice, visible_lines
 from evidence_markdown import parser
+from norm_coverage import case_path, check_step
 from operation_codes import read_codes
 import test_links
 import workflow as work
@@ -215,7 +217,7 @@ def _contracts(snapshot, decisions, report, edits):
             edits[path] = data
 
 
-def _index_without_map(data):
+def _index_without_map(data, *, keep_line_numbers=False):
     lines = data.splitlines(keepends=True)
     visible = visible_lines(data.decode("utf-8-sig"))[1]
     result = []
@@ -225,6 +227,8 @@ def _index_without_map(data):
             skipping = bool(re.match(r"^ {0,3}##\s+5(?:\.|\s|$)", visible[i]))
         if not skipping:
             result.append(line)
+        elif keep_line_numbers:
+            result.append(b"\n")
     return b"".join(result)
 
 
@@ -370,8 +374,9 @@ def _map(root, specs, snapshot, decisions, report, edits):
         edits[INDEX] = cleaned
     report["warnings"] = []
     for name, data in snapshot.items():
-        report["blockers"].extend(_references(name, edits.get(name, data), report["remove"],
-                                              warnings=report["warnings"]))
+        # Diagnose the original index before removing §5 or adding repository gaps to §7.
+        source = _index_without_map(data, keep_line_numbers=True) if name == INDEX else edits.get(name, data)
+        report["blockers"].extend(_references(name, source, report["remove"], warnings=report["warnings"]))
     _check_traces(root, snapshot, decisions, report, traces)
 
 
@@ -382,6 +387,25 @@ def _check_traces(root, snapshot, decisions, report, traces):
         report["test_links"] = {}
         from scenario_coverage import steps_by_scenario
         direct = steps_by_scenario(snapshot)
+
+        @cache
+        def committed_case(path):
+            # Ignored files and assume-unchanged edits can survive a clean status.
+            result = RELEASE.git(root, "cat-file", "blob", f"HEAD:./openspec/specs/{path}", allow_failure=True)
+            return result.stdout if not result.returncode else None
+
+        @cache
+        def step_errors(step):
+            errors = check_step(snapshot, step)
+            if errors:
+                return errors
+            path = case_path(step.partition("#")[0])
+            committed = committed_case(path)
+            if committed is None:
+                return [f"{step}: commit the untracked test case {path}"]
+            if committed != snapshot[path]:
+                return [f"HEAD: {issue}" for issue in check_step({path: committed}, step)]
+            return []
 
         def location_matches(location, path):
             filename = re.sub(r"(?:::[^:]*|:\d+)$", "", location.replace("\\", "/"))
@@ -398,18 +422,28 @@ def _check_traces(root, snapshot, decisions, report, traces):
                           for step in steps.get(facet, ())}
                 if linked or not chosen:
                     candidates &= linked
-            found = {step: [loc for loc in markers.get(step, []) if not paths or any(
-                         location_matches(loc, p) for p in paths)]
-                     for step in sorted(candidates)
-                     if not cases or step in cases or step.partition("#")[0] in cases}
-            found = {step: locations for step, locations in found.items() if locations}
+            # Keep test path repairs separate from errors in the target case.
+            matched, found = {}, {}
+            for step in sorted(candidates):
+                if cases and step not in cases and step.partition("#")[0] not in cases:
+                    continue
+                locations = [loc for loc in markers.get(step, [])
+                             if not paths or any(location_matches(loc, p) for p in paths)]
+                if not locations:
+                    continue
+                matched[step] = locations
+                if errors := step_errors(step):
+                    report["blockers"].extend(f"{address}: {loc}: mspx:tc {error}"
+                                              for loc in locations for error in errors)
+                else:
+                    found[step] = locations
             report["test_links"][address] = dict(cases=sorted(cases), facets=sorted(facets), files=paths, found=found)
-            missing = {p for p in paths if not any(location_matches(loc, p) for group in found.values() for loc in group)}
+            missing = {p for p in paths if not any(location_matches(loc, p) for group in matched.values() for loc in group)}
             broken = [i for i, cell in links.items() if not cell or missing.intersection(cell)]
             if broken:
                 report["test_links"][address].update(repair_columns=sorted(broken), missing_files=sorted(missing))
-            if (not found or missing
-                    or any(not any(key == case or key.partition("#")[0] == case for key in found) for case in cases)):
+            if (not matched or missing
+                    or any(not any(key == case or key.partition("#")[0] == case for key in matched) for case in cases)):
                 report["blockers"].append(f"Missing mspx:tc marker for {address} {sorted(cases | facets)} {paths}")
 
 

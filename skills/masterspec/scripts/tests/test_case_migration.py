@@ -264,6 +264,29 @@ class CaseMigrationTests(unittest.TestCase):
         payload = case_migration.marked_body(text, ids, {list(ids.values())[-1]: [key]})
         self.assertIn("итоговая сумма 0. -> " + key + "\n\n" + definition, payload)
 
+    def test_free_text_steps_report_the_original_line_and_required_shape(self):
+        source = self.original.decode("utf-8-sig")
+        before, steps = source.split("## Шаги выполнения")
+        after = "## Постусловия" + steps.split("## Постусловия")[1]
+        prose = "1. Отправить заказ с налогом 20 %, ответ 200.\n2. Проверить сумму налога.\n"
+        for heading in ("## Шаги", "Шаги\n---", "## Шаги выполнения"):
+            with self.subTest(heading=heading):
+                text = before + heading + "\n\n" + prose + "\n" + after
+                self.case.write_text(text, encoding="utf-8-sig")
+                original = self.case.read_bytes()
+                plan = self.migrate(TAXED)
+                self.assertEqual(plan["blocked"], [CASE])
+                issue, = plan["files"][0]["issues"]
+                if heading == "## Шаги выполнения":
+                    line = text.splitlines().index(prose.splitlines()[0]) + 1
+                    for field in ("1. **Действие:**", "**Тестовые данные:**", "**Ожидаемый результат:**"):
+                        self.assertIn(field, issue)
+                else:
+                    line = text.splitlines().index(heading.splitlines()[0]) + 1
+                    self.assertIn("## Шаги выполнения", issue)
+                self.assertIn(f"line {line}:", issue)
+                self.assertEqual(self.case.read_bytes(), original)
+
     def test_ambiguous_or_malformed_steps_block_the_batch_without_partial_writes(self):
         for old, replacement in (("Запросите расчёт предложения.", "Запросите. <!-- step:same -->"),
                                  ("1. **Действие:**", "1. Произвольный шаг"),
