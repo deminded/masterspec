@@ -15,6 +15,13 @@ import factory_upgrade as upgrade
 import workflow
 
 
+STEP = """## Шаги выполнения
+1. **Действие:** Отправить заказ. <!-- step:accepted -->
+   **Тестовые данные:** Заказ 42
+   **Ожидаемый результат:** Сервис вернул HTTP 201.
+"""
+
+
 class UpgradeTests(unittest.TestCase):
     def setUp(self):
         c = self.c = fixtures.WorkflowTest()
@@ -52,6 +59,26 @@ class UpgradeTests(unittest.TestCase):
         self.assertIn("- keep", self.index.read_text())
         self.assertFalse(self.map.parent.exists())
         self.assertEqual(self.plan(approve=original["fingerprint"])["result"], "already-applied")
+
+    def test_index_links_keep_source_lines_when_section_five_is_removed(self):
+        c = self.c
+        url = "https://git.corp/shop/blob/main/openspec/specs/03-codemap/00-repo-map.md"
+        head = "# Index\r\n- before 00-repo-map\r\n"
+        old = f"## 5. Code\r\n- 00-repo-map\r\n- {url}\r\n"
+        tail = f"## 7. Белые пятна\r\n- keep\r\n- after 00-repo-map\r\n- {url}\r\n"
+        self.index.write_bytes((head + old + tail).encode())
+        c.commit("Index links across the removed section")
+        workflow.release.start(c.root, "two")
+        c.commit("Open successor")
+        plan = self.plan(decisions={"unavailable": ["https://example.org/demo.git"]})
+        self.assertEqual(plan["blockers"], [
+            "00-masterspec-index.md:2: - before 00-repo-map",
+            "00-masterspec-index.md:8: - after 00-repo-map",
+        ])
+        self.assertEqual(plan["warnings"], [
+            f"00-masterspec-index.md:9: review remote link to the legacy map: {url}",
+        ])
+        self.assertEqual(upgrade._index_without_map(self.index.read_bytes()), (head + tail).encode())
 
     def test_owner_confirmed_alg_and_rule(self):
         c = self.c
@@ -175,6 +202,10 @@ class UpgradeTests(unittest.TestCase):
 
     def test_old_test_link_needs_matching_case_and_test_file(self):
         c = self.c
+        c.write(c.specs / "02-specifications/08-test-cases/tc-int-payment.md", STEP.replace("accepted", "retry"))
+        c.commit("Track the case")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
         trace = self.map.parent / "trace-demo.md"
         c.write(trace, "---\ntype: scenario-trace\n---\n| tc-int-payment#retry | tests/test_pay.py |\n")
         with patch.object(upgrade.test_links, "inventory", return_value={"tc-int-payment#other": ["tests/test_pay.py:5"]}):
@@ -183,6 +214,105 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn("tc-int-payment#retry", str(self.plan()["blockers"]))
         with patch.object(upgrade.test_links, "inventory", return_value={"tc-int-payment#retry": ["tests/test_pay.py:5"]}):
             self.assertFalse(self.plan()["blockers"])
+
+    def test_trace_cannot_confirm_a_missing_case_even_with_matching_test(self):
+        c = self.c
+        link = "tc-int-no-such-case#no-such-step"
+        trace = self.map.parent / "trace-orders.md"
+        c.write(trace, f"| Грань | Автотест |\n|---|---|\n| {link} | tests/test_orders.py |\n")
+        c.write(c.root / "tests/test_orders.py", f"# mspx:tc {link}\ndef test_orders(): pass\n")
+        c.commit("Matching marker without a case")
+        workflow.release.start(c.root, "two")
+        head = c.commit("Successor")
+        plan = self.plan()
+        self.assertIn(f"tests/test_orders.py:1: mspx:tc {link}", str(plan["blockers"]))
+        self.assertIn("missing test case", str(plan["blockers"]))
+        self.assertFalse(plan["test_links"]["03-codemap/trace-orders.md:3"]["found"])
+        with self.assertRaisesRegex(ValueError, "missing test case"):
+            self.plan(approve=plan["fingerprint"])
+        self.assertTrue(trace.is_file())
+        self.assertTrue(self.map.is_file())
+        self.assertEqual(c.git("rev-parse", "HEAD"), head)
+        self.assertEqual(c.git("status", "--short"), "")
+
+    def test_ignored_case_cannot_replace_the_committed_trace(self):
+        c = self.c
+        c.write(c.root / ".gitignore", "tc-int-orders.md\n")
+        c.write(c.specs / "02-specifications/08-test-cases/tc-int-orders.md", STEP)
+        c.write(self.map.parent / "trace-orders.md", "| tc-int-orders#accepted | tests/test_orders.py |\n")
+        c.write(c.root / "tests/test_orders.py", "# mspx:tc tc-int-orders#accepted\n")
+        c.commit("Trace and marker with a local-only case")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        plan = self.plan()
+        self.assertIn("tests/test_orders.py:1: mspx:tc tc-int-orders#accepted", str(plan["blockers"]))
+        with self.assertRaisesRegex(ValueError, "untracked test case"):
+            self.plan(approve=plan["fingerprint"])
+        self.assertTrue(self.map.exists())
+
+    def test_local_step_hidden_from_git_cannot_confirm_a_trace(self):
+        c = self.c
+        path = "openspec/specs/02-specifications/08-test-cases/tc-int-orders.md"
+        c.write(c.root / path, STEP.replace("accepted", "pending"))
+        c.write(self.map.parent / "trace-orders.md", "| tc-int-orders#accepted | tests/test_orders.py |\n")
+        c.write(c.root / "tests/test_orders.py", "# mspx:tc tc-int-orders#accepted\n")
+        c.commit("Step missing in the published case")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        c.git("update-index", "--assume-unchanged", path)
+        c.write(c.root / path, STEP)
+        self.assertEqual(c.git("status", "--short"), "")
+        plan = self.plan()
+        self.assertIn("HEAD", str(plan["blockers"]))
+        self.assertFalse(plan["test_links"]["03-codemap/trace-orders.md:1"]["found"])
+        with self.assertRaisesRegex(ValueError, "tc-int-orders#accepted"):
+            self.plan(approve=plan["fingerprint"])
+        self.assertTrue(self.map.exists())
+
+    def test_trace_steps_cannot_invent_a_step_or_use_an_unmarked_case(self):
+        c = self.c
+        case = c.specs / "01-requirements/08-test-cases/tc-acc-orders.md"
+        trace = self.map.parent / "trace-orders.md"
+        address = "03-codemap/trace-orders.md:3"
+        link = "tc-acc-orders#accepted"
+        decisions = {"trace_steps": {address: link}}
+        c.write(trace, "| Грань | Автотест |\n|---|---|\n| Подтверждение | tests/test_orders.py |\n")
+        c.write(c.root / "tests/test_orders.py", f"# mspx:tc {link}\ndef test_orders(): pass\n")
+        c.write(case, STEP)
+        c.commit("Prepare the named step before opening the successor")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        for body in (STEP.replace("accepted", "another"), STEP.replace("<!-- step:accepted -->", ""),
+                     "## Шаги\n1. Отправить заказ.\n", STEP + STEP):
+            with self.subTest(body=body):
+                c.write(case, body)
+                plan = self.plan(decisions=decisions)
+                self.assertIn(f"tests/test_orders.py:1: mspx:tc {link}", str(plan["blockers"]))
+                self.assertFalse(plan["test_links"][address]["found"])
+                if "accepted" not in body:
+                    self.assertIn("кейс есть, шаг не размечен", str(plan["blockers"]))
+        c.write(case, STEP)
+        plan = self.plan(decisions=decisions)
+        self.assertFalse(plan["blockers"])
+        self.assertEqual(plan["test_links"][address]["found"], {link: ["tests/test_orders.py:1"]})
+        self.assertEqual(self.plan(approve=plan["fingerprint"], decisions=decisions)["result"], "applied")
+        self.assertFalse(trace.exists())
+
+    def test_trace_validates_every_matching_marker_but_ignores_unrelated_tests(self):
+        c = self.c
+        c.write(c.specs / "02-specifications/08-test-cases/tc-int-orders.md", STEP)
+        c.write(self.map.parent / "trace-orders.md", "| tc-int-orders | tests/test_orders.py |\n")
+        c.write(c.root / "tests/test_orders.py",
+                "# mspx:tc tc-int-orders#accepted\n# mspx:tc tc-int-orders#absent\n")
+        c.write(c.root / "tests/test_elsewhere.py", "# mspx:tc tc-int-orders#unrelated\n")
+        c.commit("One real and one dangling target in the traced file")
+        workflow.release.start(c.root, "two")
+        c.commit("Successor")
+        plan = self.plan()
+        self.assertIn("tests/test_orders.py:2: mspx:tc tc-int-orders#absent", str(plan["blockers"]))
+        self.assertNotIn("unrelated", str(plan["blockers"]))
+        self.assertEqual(plan["test_links"]["03-codemap/trace-orders.md:1"]["found"],
+                         {"tc-int-orders#accepted": ["tests/test_orders.py:1"]})
 
     def test_interrupted_registry_write_resumes_only_the_approved_commit(self):
         c = self.c
@@ -350,6 +480,7 @@ class UpgradeTests(unittest.TestCase):
 
     def test_trace_repair_accepts_only_the_broken_test_cell_and_rechecks_markers(self):
         c = self.c
+        c.write(c.specs / "02-specifications/08-test-cases/tc-int-orders.md", STEP)
         trace = self.map.parent / "trace-orders.md"
         test = c.root / "tests/test_orders.py"
         case = "tc-int-orders#accepted"

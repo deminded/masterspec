@@ -598,13 +598,13 @@ def coverage_keys(baseline: Snapshot, after: Snapshot, *, legacy=False) -> list[
     return sorted(clause_changes(baseline, after, legacy=legacy))
 
 
-def _case_path(slug: str) -> str:
+def case_path(slug: str) -> str:
     directory = TC_DIRS[0] if slug.startswith("tc-acc-") else TC_DIRS[1]
     return directory + slug + ".md"
 
 
 def _test_case(after: Snapshot, slug: str) -> str:
-    path = _case_path(slug)
+    path = case_path(slug)
     if path not in after:
         raise ValueError(f"{slug}: missing test case in {path}")
     return after[path].decode("utf-8-sig")
@@ -652,6 +652,10 @@ def _result_item(document: Document, line: int) -> bool:
 def actions(text: str | Document, *, strict: bool = False):
     """Resolve real list items. Inventory and migration also flag malformed neighbours."""
     document = Document(text) if isinstance(text, str) else text
+    if strict and "Шаги выполнения" not in document.sections.values():
+        for index, title in document.sections.items():
+            if title == "Шаги":
+                raise ValueError(f"line {index + 1}: rename the heading «Шаги» to «## Шаги выполнения»")
     lines = document.lines
     for index, line in enumerate(lines):
         if index not in document.step_lines or not re.match(r"^\s*\d+[.)]\s+", line):
@@ -661,7 +665,9 @@ def actions(text: str | Document, *, strict: bool = False):
         prefix = re.match(r"^\s*\d+\.\s+(?=\*\*Действие:\*\*)", line)
         if index not in document.list_items or index not in document.paragraphs or not prefix:
             if strict:
-                raise ValueError("unrecognized numbered step, review Шаги выполнения")
+                raise ValueError(f"line {index + 1}: unrecognized numbered step in Шаги выполнения. "
+                                 "Split the step manually into three fields, one per line.\n"
+                                 "1. **Действие:** …\n   **Тестовые данные:** …\n   **Ожидаемый результат:** …")
             continue
         anchors = []
         for comment in document.item_comments.get(index, ()):
@@ -768,7 +774,8 @@ def _anchored_actions(text: str) -> dict[str, list[Action]]:
 
 def _resolved_result(matches: list[Action], *, plan=False) -> str:
     if len(matches) != 1:
-        raise ValueError(f"expected exactly one anchored action in Шаги выполнения, found {len(matches)}")
+        hint = " (кейс есть, шаг не размечен)" if not matches else ""
+        raise ValueError(f"expected exactly one anchored action in Шаги выполнения, found {len(matches)}{hint}")
     if len(matches[0].anchors) != 1:
         raise ValueError("expected one stable ID per action")
     return step_fields(matches[0].block, plan=plan)[2]
@@ -802,7 +809,7 @@ def _step_result(after: Snapshot, link: str, *, plan=False) -> str:
     if not target:
         raise ValueError("expected tc-int-<slug>#<id> or tc-acc-<slug>#<id>")
     text = _test_case(after, target[1])
-    with source_location(_case_path(target[1])):
+    with source_location(case_path(target[1])):
         grouped = _anchored_actions(text)
         return _resolved_result(grouped.get(target[2], []), plan=plan)
 
